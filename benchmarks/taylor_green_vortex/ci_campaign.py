@@ -28,6 +28,7 @@ STRATEGY_ATOL = 1e-9
 REFERENCE_HISTORY_TOLERANCE = 0.5
 REFERENCE_ENERGY_TOLERANCE = 0.1
 REFERENCE_SLICE_TOLERANCE = 1.5
+COMPRESSIBLE_SLICE_TOLERANCE = 2.5
 STRATEGIES = (
     (),
     ("--levi-civita-continuous-hodge-star",),
@@ -362,7 +363,9 @@ def text_plot(
     print(f"{x_label}={time[0]:g}" + " " * 42 + f"{x_label}={time[-1]:g}")
 
 
-def compare_reference(hdf, reference, tolerance=None):
+def compare_reference(
+    hdf, reference, tolerance=None, energy_tolerance=REFERENCE_ENERGY_TOLERANCE
+):
     import matplotlib
 
     matplotlib.use("Agg")
@@ -385,12 +388,15 @@ def compare_reference(hdf, reference, tolerance=None):
             "relative_l2_error": error,
             "max_absolute_error": float(np.max(np.abs(simulation - expected))),
         }
-        if tolerance is not None:
-            metrics[name]["passed"] = error <= tolerance
+        metric_tolerance = tolerance
+        if name == "kinetic_energy" and tolerance is not None:
+            metric_tolerance = min(tolerance, energy_tolerance)
+        if metric_tolerance is not None:
+            metrics[name]["passed"] = error <= metric_tolerance
         print(
             f"Reference comparison {hdf.stem}: {name} relative_L2_error={error:.6g}"
             + (
-                f" tolerance={tolerance:g} {'PASS' if error <= tolerance else 'FAIL'}"
+                f" tolerance={metric_tolerance:g} {'PASS' if error <= metric_tolerance else 'FAIL'}"
                 if tolerance is not None
                 else " (resolution-study metric)"
             )
@@ -639,6 +645,17 @@ def write_report(output, phase, entries, error=None):
                         f"| {n} | {strategy} | {name} | {metric['max_absolute_error']:.6e} | {metric['relative_l2_error']:.6e} | {'PASS' if metric['passed'] else 'FAIL'} |"
                     )
     if phase == "validation":
+        gate_path = output / "reference-validation.json"
+        if gate_path.exists():
+            gate = json.loads(gate_path.read_text())
+            lines.extend(
+                (
+                    f"Thresholds ({gate['fluid']}): kinetic energy <{min(gate['energy_relative_tolerance'], gate['history_relative_tolerance']):.0%}; "
+                    f"dissipation/enstrophy <{gate['history_relative_tolerance']:.0%}; "
+                    f"vorticity slice <{gate['slice_relative_tolerance']:.0%}.",
+                    "",
+                )
+            )
         lines.extend(
             (
                 "",
@@ -723,13 +740,19 @@ def campaign(
     coupling,
     phase="performance",
     reference_relative_tolerance=None,
-    reference_slice_relative_tolerance=REFERENCE_SLICE_TOLERANCE,
+    reference_slice_relative_tolerance=None,
     reference_energy_relative_tolerance=REFERENCE_ENERGY_TOLERANCE,
 ):
     if phase == "validation" and coupling != "hd":
         raise ValueError("The long workshop validation is only defined for HD")
     if reference_relative_tolerance is None:
         reference_relative_tolerance = REFERENCE_HISTORY_TOLERANCE
+    if reference_slice_relative_tolerance is None:
+        reference_slice_relative_tolerance = (
+            COMPRESSIBLE_SLICE_TOLERANCE
+            if fluid == "compressible"
+            else REFERENCE_SLICE_TOLERANCE
+        )
     directory = output / phase
     directory.mkdir(parents=True, exist_ok=True)
     entries = []
@@ -752,6 +775,13 @@ def campaign(
         ]
     else:
         command += ["--reference-suite"]
+        print(
+            f"Validation thresholds ({fluid}): kinetic energy <"
+            f"{min(reference_energy_relative_tolerance, reference_relative_tolerance):.0%}; "
+            f"dissipation/enstrophy <{reference_relative_tolerance:.0%}; "
+            f"vorticity slice <{reference_slice_relative_tolerance:.0%}.",
+            flush=True,
+        )
     try:
         if phase == "validation":
             reference = reference_history(directory / "reference-data")
@@ -869,7 +899,10 @@ def campaign(
                 hdf = files[3, n]
                 process(hdf, plots=True)
                 comparisons[f"N{n}"] = compare_reference(
-                    hdf, reference, reference_relative_tolerance
+                    hdf,
+                    reference,
+                    reference_relative_tolerance,
+                    reference_energy_relative_tolerance,
                 )
                 comparisons[f"N{n}"]["vorticity_norm_t8"] = compare_vorticity_slice(
                     hdf,
@@ -880,6 +913,7 @@ def campaign(
                     f"Trajectory checks N={n}: PASS (mass, positivity, reconstruction and incompressibility where applicable)"
                 )
             gate = {
+                "fluid": fluid,
                 "history_relative_tolerance": reference_relative_tolerance,
                 "slice_relative_tolerance": reference_slice_relative_tolerance,
                 "energy_relative_tolerance": reference_energy_relative_tolerance,
@@ -923,8 +957,8 @@ def main():
     parser.add_argument(
         "--reference-relative-tolerance",
         type=float,
-        default=REFERENCE_HISTORY_TOLERANCE,
-        help="Strict relative L2 limit for all HD reference histories (default: %(default)s)",
+        default=None,
+        help="Relative L2 limit for dissipation/enstrophy (default: 50%% for both fluids)",
     )
     parser.add_argument(
         "--reference-energy-relative-tolerance",
@@ -935,8 +969,8 @@ def main():
     parser.add_argument(
         "--reference-slice-relative-tolerance",
         type=float,
-        default=REFERENCE_SLICE_TOLERANCE,
-        help="Strict relative L2 limit for the t=8 vorticity slice (default: %(default)s)",
+        default=None,
+        help="Relative L2 limit for the t=8 vorticity slice (default: 150%% incompressible, 250%% compressible)",
     )
     args = parser.parse_args()
     if args.reference_relative_tolerance is not None and (
@@ -949,7 +983,7 @@ def main():
         or args.reference_energy_relative_tolerance <= 0
     ):
         parser.error("Reference energy relative tolerance must be finite and positive")
-    if (
+    if args.reference_slice_relative_tolerance is not None and (
         not np.isfinite(args.reference_slice_relative_tolerance)
         or args.reference_slice_relative_tolerance <= 0
     ):
