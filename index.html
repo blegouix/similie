@@ -131,10 +131,18 @@ $(function(){initNavTree('index.html',''); initResizable(true); });
 <div class="textblock"><p><a class="anchor" id="mainpage"></a></p>
 <h1><a class="anchor" id="autotoc_md0"></a>
 SimiLie</h1>
+<p> 
+<video controls playsinline preload="none" width="900" style="max-width: 100%;">
+  <source src="https://media.githubusercontent.com/media/blegouix/similie/refs/heads/main/docs/similie_talk/imgs/hamiltonian.mp4" type="video/mp4">
+</video>
+</p>
+<p><a href="https://media.githubusercontent.com/media/blegouix/similie/refs/heads/main/docs/similie_talk/imgs/hamiltonian.mp4">Open the full-resolution scalar field Hamiltonian movie (MP4)</a>.</p>
 <div class="image">
-<img src="scalar_field_hamiltonian.gif" alt=""/>
-</div>
-    <p><b>Github repo <a href="https://github.com/blegouix/similie">here</a>. Reference slides <a href="https://github.com/blegouix/similie/blob/main/docs/similie_talk/slides.pdf">here</a>.</b></p>
+<img src="tgv_anim.gif" alt=""/>
+<div class="caption">
+Taylor–Green vortex simulation</div></div>
+<p>See the <a class="el" href="scalar_field_example.html">scalar field example</a> and <a class="el" href="taylor_green_vortex.html">Taylor–Green vortex benchmark</a> for details.</p>
+<p><b>Github repo <a href="https://github.com/blegouix/similie">here</a>. Reference slides <a href="https://github.com/blegouix/similie/blob/main/docs/similie_talk/slides.pdf">here</a>.</b></p>
 <p>SimiLie is a performance-portable (CPU &amp; GPU) C++20 library aiming to extent the capabilities of <a href="https://github.com/kokkos/kokkos">Kokkos</a> and <a href="https://github.com/CExA-project/ddc">DDC</a> to offer a complete toolkit able to perform tensor calculus, differential calculus and solving PDE. A key paradigm is the exclusive support of structured meshes to avoid sparse linear algebra and produce mostly-embarrassing parallel code. It should be able to address any multiphysical problem on fixed grid from eventually-relativistic classical field theory (in particular: solid &amp; fluid mechanics, electromagnetism and gravitation).</p>
 <dl class="section important"><dt>Important</dt><dd>Absolute WIP, there is no guarantee for proper working. Only OPENMP and CUDA backends have been tested.</dd></dl>
 <h1><a class="anchor" id="autotoc_md1"></a>

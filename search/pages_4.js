@@ -1,5 +1,5 @@
 var searchData=
 [
-  ['module_0',['module',['../exterior_module.html',1,'The exterior module'],['../physics_module.html',1,'The physics module'],['../tensor_module.html',1,'The tensor module']]],
-  ['multidomains_20and_20potential_20flow_1',['Multidomains and potential flow',['../multidomains.html',1,'']]]
+  ['field_0',['2D scalar field',['../scalar_field_example.html',1,'similie_examples']]],
+  ['flow_1',['ONELAB potential flow',['../onelab_potential_flow_example.html',1,'similie_examples']]]
 ];

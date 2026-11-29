@@ -15,7 +15,7 @@ var searchData=
   ['magnetodynamics_12',['Magnetodynamics',['../classmagnetodynamics_1_1Magnetodynamics.html',1,'magnetodynamics']]],
   ['magnetodynamics_13',['magnetodynamics',['../namespacemagnetodynamics.html',1,'']]],
   ['magnetodynamicshamiltonian_14',['MagnetodynamicsHamiltonian',['../classmagnetodynamics_1_1MagnetodynamicsHamiltonian.html',1,'magnetodynamics']]],
-  ['magnetostatics_15',['Magnetostatics',['../physics_module.html#autotoc_md36',1,'']]],
+  ['magnetostatics_15',['Magnetostatics',['../physics_module.html#autotoc_md38',1,'']]],
   ['make_5fdual_5fhodge_5fcochain_16',['make_dual_hodge_cochain',['../namespacesil_1_1exterior.html#a3fdbfff7d9de43dd94f17892c21fbeb7',1,'sil::exterior']]],
   ['make_5fextrapolation_5frules_17',['make_extrapolation_rules',['../namespacesil_1_1tensor.html#a5958b3c430870260657dc6ea8b11e1d6',1,'sil::tensor::make_extrapolation_rules(ExtrapolationRule rule)'],['../namespacesil_1_1tensor.html#a228fc727f8ca5802241de2731127c142',1,'sil::tensor::make_extrapolation_rules(TensorType const &amp;, ExtrapolationRule rule)']]],
   ['make_5flaplacian_18',['make_laplacian',['../namespacesil_1_1exterior.html#a60e01e239e4ee42c85402b174d3687e5',1,'sil::exterior']]],
@@ -25,7 +25,7 @@ var searchData=
   ['make_5ftensor_5fwith_5fextrapolation_5frules_22',['make_tensor_with_extrapolation_rules',['../namespacesil_1_1tensor.html#af991274a4f6dba6a337578445214d481',1,'sil::tensor']]],
   ['map_5fboundary_23',['map_boundary',['../structsil_1_1tensor_1_1ExternalDomainBoundaryMap.html#af3201c074ade512b998798827b843ee6',1,'sil::tensor::ExternalDomainBoundaryMap']]],
   ['mass_24',['mass',['../classelectromagnetic__coupling_1_1ElectromagneticInteraction.html#af289681fb4129211b9ab9ac49ce0579e',1,'electromagnetic_coupling::ElectromagneticInteraction']]],
-  ['material_20hodge_20in_202d_25',['Local material Hodge in 2D',['../physics_module.html#autotoc_md38',1,'']]],
+  ['material_20hodge_20in_202d_25',['Local material Hodge in 2D',['../physics_module.html#autotoc_md40',1,'']]],
   ['matrix_26',['matrix',['../namespacesimilie_1_1solvers.html#a88cf46ac1cefd9f80bf45c58bdcef98a',1,'similie::solvers::AssembledLinearSystem']]],
   ['matrix_5fview_27',['matrix_view',['../namespacesil_1_1misc_1_1math.html#adb5148c0a1d1e4e05a9eaae8e25f0a92',1,'sil::misc::math']]],
   ['max_5fiterations_28',['max_iterations',['../namespacesimilie_1_1solvers.html#ade4cdbaae3f1c5df0d998c58c2ffc1b1',1,'similie::solvers::StrongFormulationSolverSettings']]],
@@ -50,7 +50,7 @@ var searchData=
   ['metricindex2_47',['MetricIndex2',['../structsil_1_1tensor_1_1MetricIndex2.html',1,'sil::tensor']]],
   ['metricprod_48',['MetricProd',['../structsil_1_1tensor_1_1MetricProd.html',1,'sil::tensor']]],
   ['minimize_5fstrong_5fformulation_5fresidual_49',['minimize_strong_formulation_residual',['../namespacesimilie_1_1solvers.html#acca3cfd2f519f41fa0a91b6cf8d3bd00',1,'similie::solvers::minimize_strong_formulation_residual(ExecSpace const &amp;exec, std::shared_ptr&lt; gko::matrix::Csr&lt; double, gko::int32 &gt; &gt; const &amp;matrix, std::vector&lt; RHSView &gt; const &amp;rhs, std::vector&lt; SolutionView &gt; const &amp;solutions, StrongFormulationSolverSettings settings={})'],['../namespacesimilie_1_1solvers.html#a4859575245fc1351acde9caaa677ec98',1,'similie::solvers::minimize_strong_formulation_residual(ExecSpace const &amp;exec_space, OperatorModel const &amp;operator_model, RHSViewType const &amp;rhs, SolutionViewType const &amp;solution, StrongFormulationSolverSettings settings={})']]],
-  ['module_50',['module',['../exterior_module.html',1,'The exterior module'],['../physics_module.html',1,'The physics module'],['../tensor_module.html',1,'The tensor module']]],
+  ['module_50',['module',['../domain_decomposition.html',1,'Domain decomposition module'],['../exterior_module.html',1,'The exterior module'],['../physics_module.html',1,'The physics module'],['../tensor_module.html',1,'The tensor module']]],
   ['moments_5fdiv_51',['moments_div',['../classsimilie_1_1physics_1_1DeDonderWeylEquations.html#aefe12a1471c82ecf390cffcf5fe8dc30',1,'similie::physics::DeDonderWeylEquations']]],
   ['momentstemporalderivative_52',['MomentsTemporalDerivative',['../namespacesimilie_1_1solvers.html#a4df37a982e48eea8d30f72d4cbad61c2a7c41a84635144979db5891d9a0113296',1,'similie::solvers']]],
   ['momentum_53',['momentum',['../classelectromagnetic__coupling_1_1ElectromagneticInteraction.html#a68f82d7d7c2c2c1f47a1ff8e56111c2b',1,'electromagnetic_coupling.ElectromagneticInteraction.momentum'],['../classnavier__stokes__fourier_1_1NavierStokesFourier.html#a6d7e55f684abe52999bd2cd347ae07ea',1,'navier_stokes_fourier.NavierStokesFourier.momentum']]],
@@ -59,6 +59,5 @@ var searchData=
   ['momentum_5fsource_56',['momentum_source',['../structsimilie_1_1physics_1_1coupling_1_1ElectromagneticExchange.html#a7a28ce7a9d6ec143ba35ad5ba32585d1',1,'similie::physics::coupling::ElectromagneticExchange']]],
   ['multidomain_57',['Multidomain',['../classsil_1_1multidomains_1_1Multidomain.html',1,'sil::multidomains::Multidomain&lt; N, Data &gt;'],['../classsil_1_1multidomains_1_1Multidomain.html#ad60d5c098e503efe92a619017ff1e632',1,'sil::multidomains::Multidomain::Multidomain()'],['../namespacesil_1_1multidomains.html#a29abe13100d3cd96f2e2ddb26bc3e28e',1,'sil::multidomains::Multidomain(Topology&lt; N &gt;, std::vector&lt; Data &gt;) -&gt; Multidomain&lt; N, Data &gt;']]],
   ['multidomainoperator_58',['MultidomainOperator',['../classsil_1_1multidomains_1_1MultidomainOperator.html',1,'sil::multidomains::MultidomainOperator&lt; Operator &gt;'],['../classsil_1_1multidomains_1_1MultidomainOperator.html#a08811ea656d5c8d3bad8bebe9ca7733a',1,'sil::multidomains::MultidomainOperator::MultidomainOperator()'],['../namespacesil_1_1multidomains.html#a7c56a6dee7288aef45cc75493718f39e',1,'sil::multidomains::MultidomainOperator()']]],
-  ['multidomains_20and_20potential_20flow_59',['Multidomains and potential flow',['../multidomains.html',1,'']]],
-  ['multigrid_60',['Multigrid',['../namespacesimilie_1_1solvers.html#abe2dd397f1ada9f78cdbf2166698ab4da3e418b9454f381f0f9dc17980803b03e',1,'similie::solvers']]]
+  ['multigrid_59',['Multigrid',['../namespacesimilie_1_1solvers.html#abe2dd397f1ada9f78cdbf2166698ab4da3e418b9454f381f0f9dc17980803b03e',1,'similie::solvers']]]
 ];

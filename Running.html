@@ -10,7 +10,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <meta http-equiv="X-UA-Compatible" content="IE=11"/>
 <meta name="generator" content="Doxygen 1.12.0"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>SimiLie: Running SimiLie</title>
+<title>SimiLie: Running</title>
 <link href="tabs.css" rel="stylesheet" type="text/css"/>
 <script type="text/javascript" src="jquery.js"></script>
 <script type="text/javascript" src="dynsections.js"></script>
@@ -125,7 +125,7 @@ $(function(){initNavTree('Running.html',''); initResizable(true); });
 </div>
 
 <div><div class="header">
-  <div class="headertitle"><div class="title">Running SimiLie</div></div>
+  <div class="headertitle"><div class="title">Running</div></div>
 </div><!--header-->
 <div class="contents">
 <div class="textblock"><p><a class="anchor" id="md_Running"></a></p>
@@ -149,7 +149,7 @@ Docker environement</h1>
 <div class="fragment"><div class="line">docker build -t similie_env_cpu --build-arg BACKEND=cpu --build-arg BASE_IMAGE=ubuntu:26.04 docker/similie_env</div>
 </div><!-- fragment --><p>For CPU and simply:</p>
 <div class="fragment"><div class="line">docker build -t similie_env docker/similie_env</div>
-</div><!-- fragment --><p>For GPU. It is then possible to compile and run things in the container (exposing the GPU requires the <a href="https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#with-apt-ubuntu-debian">NVIDIA Container Toolkir</a> and the <code>--gpus all</code> docker flags), but it would require mounting the proper folder, handling permissions etc. which can be tricky. For conveniance, we recommend using <code>distrobox</code> which basically does the same under the hood:</p>
+</div><!-- fragment --><p>For GPU. It is then possible to compile and run things in the container (exposing the GPU requires the <a href="https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#with-apt-ubuntu-debian">NVIDIA Container Toolkit</a> and the <code>--gpus all</code> docker flags), but it would require mounting the proper folder, handling permissions etc. which can be tricky. For conveniance, we recommend using <code>distrobox</code> which basically does the same under the hood:</p>
 <div class="fragment"><div class="line">sudo apt install distrobox</div>
 <div class="line">sudo mount --make-shared / &amp;&amp; sudo mount --make-shared /tmp </div>
 <div class="line">export DBX_CONTAINER_MANAGER=docker # Maybe put this is some .bashrc</div>

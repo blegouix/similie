@@ -9,7 +9,7 @@ var indexSectionsWithContent =
   6: "bcefps",
   7: "abcfgijlmprsu",
   8: "ot",
-  9: "aefimoprst",
+  9: "2adefilmoprstvw",
   10: "s"
 };
 

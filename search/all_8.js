@@ -16,7 +16,7 @@ var searchData=
   ['global_5findex_13',['global_index',['../structsil_1_1multidomains_1_1IndexedScalarField.html#a3a8b64c0577ba8460da27eb1229ce8a5',1,'sil::multidomains::IndexedScalarField::global_index()'],['../structsil_1_1multidomains_1_1DomainReference.html#ad7de20c2ce2357cc21a663d3ca5ce03c',1,'sil::multidomains::DomainReference::global_index()']]],
   ['gradient_14',['gradient',['../classsil_1_1exterior_1_1VertexReconstructedDerivative.html#af5740153e14afbec346488fdc95e5191',1,'sil::exterior::VertexReconstructedDerivative']]],
   ['gradients_15',['gradients',['../classsil_1_1exterior_1_1VertexReconstructedDerivative.html#aea5c61fd3054dbd479a97de5db607a95',1,'sil::exterior::VertexReconstructedDerivative']]],
-  ['graph_20and_20field_20ownership_16',['Domain graph and field ownership',['../multidomains.html#autotoc_md42',1,'']]],
+  ['graph_20and_20field_20ownership_16',['Domain graph and field ownership',['../domain_decomposition.html#autotoc_md34',1,'']]],
   ['grid_17',['Grid',['../classsil_1_1exterior_1_1VertexReconstructedDerivative.html#structsil_1_1exterior_1_1VertexReconstructedDerivative_1_1Grid',1,'sil::exterior::VertexReconstructedDerivative']]],
   ['grid_18',['grid',['../structsil_1_1multidomains_1_1IndexedScalarField.html#a311049fed3a94b2118c9db9ccc4ae2da',1,'sil::multidomains::IndexedScalarField']]]
 ];

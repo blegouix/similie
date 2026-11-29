@@ -1,4 +1,5 @@
 var searchData=
 [
-  ['onelab_20interface_0',['The ONELAB interface',['../onelab_interface.html',1,'']]]
+  ['inductor_0',['ONELAB inductor',['../onelab_inductor_example.html',1,'similie_examples']]],
+  ['interface_1',['ONELAB Interface',['../onelab_interface.html',1,'']]]
 ];

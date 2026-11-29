@@ -10,7 +10,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <meta http-equiv="X-UA-Compatible" content="IE=11"/>
 <meta name="generator" content="Doxygen 1.12.0"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>SimiLie: Multidomains and potential flow</title>
+<title>SimiLie: Domain decomposition module</title>
 <link href="tabs.css" rel="stylesheet" type="text/css"/>
 <script type="text/javascript" src="jquery.js"></script>
 <script type="text/javascript" src="dynsections.js"></script>
@@ -99,7 +99,7 @@ $(function() {
 </div>
 <script type="text/javascript">
 /* @license magnet:?xt=urn:btih:d3d9a9a6595521f9666a5e94cc830dab83b65699&amp;dn=expat.txt MIT */
-$(function(){initNavTree('multidomains.html',''); initResizable(true); });
+$(function(){initNavTree('domain_decomposition.html',''); initResizable(true); });
 /* @license-end */
 </script>
 <div id="doc-content">
@@ -125,12 +125,12 @@ $(function(){initNavTree('multidomains.html',''); initResizable(true); });
 </div>
 
 <div><div class="header">
-  <div class="headertitle"><div class="title">Multidomains and potential flow</div></div>
+  <div class="headertitle"><div class="title">Domain decomposition module</div></div>
 </div><!--header-->
 <div class="contents">
-<div class="textblock"><p><a class="anchor" id="md_multidomains"></a></p>
+<div class="textblock"><p><a class="anchor" id="md_domain__decomposition"></a></p>
 <dl class="section important"><dt>Important</dt><dd>This documentation is fully AI-generated.</dd></dl>
-<h1><a class="anchor" id="autotoc_md42"></a>
+<h1><a class="anchor" id="autotoc_md34"></a>
 Domain graph and field ownership</h1>
 <p><code><a class="el" href="classsil_1_1multidomains_1_1Topology.html" title="Runtime adjacency of aligned tensor domains of dimension N.">sil::multidomains::Topology</a>&lt;N&gt;</code> describes the adjacency of aligned structured patches at runtime. Each physical patch owns its nodes and has one connection per lower or upper face of each logical axis. A connection points to another patch face or to a boundary node. <code>connect()</code> records the inverse relation on the other patch automatically. <code>validate()</code> requires every face to be connected. The graph supports any runtime number of patches, including periodic links to the same patch. The dimension tags and ordering must agree across patches; interfaces must have matching tangential extents. The graph does not remesh or interpolate nonconforming faces.</p>
 <p>An interface can map coincident boundary traces (<code>shared_boundary=true</code>), or put the donor after the local last node (<code>shared_boundary=false</code>). Its affine trace relation is</p>
@@ -139,7 +139,7 @@ Domain graph and field ownership</h1>
 </p>
 <p>where <code>orientation</code> supplies \(s\) and <code>jump</code> supplies \(j\). The reverse connection has coefficients \(1/s\) and \(-j/s\). These numbers are sampling rules; they do not merge storage or assign global unknowns. When both patches store the shared trace, their global numbering must express the intended ownership or identification. The potential flow example uses disjoint ownership. <code>IndexedScalarField</code> maps local nodes to those global numbers. The caller keeps its index allocation alive while kernels or assembly use it.</p>
 <p><code>Multidomain</code> couples the topology to each patch's primal field, geometry, physics and optional flux field. <code>FieldRole</code> selects which field a boundary rule acts on. Physical boundaries can prescribe a scalar value, use natural or constant continuation, clamp, or set an exterior value. The default flux boundary is zero. <code>extrapolation_rules(id)</code> returns the ordinary tensor extrapolation API, so a differential operator samples across interfaces without changing its local formula. The graph stores metadata; donor views borrow their source allocations. Keep both the source and transformed bindings alive until their kernels finish. <code>DomainExecution</code> partitions the Kokkos execution space by patch and fences each partition at the end of a phase.</p>
-<h1><a class="anchor" id="autotoc_md43"></a>
+<h1><a class="anchor" id="autotoc_md35"></a>
 Differential operators and assembly</h1>
 <p>An exterior operator evaluates a local stencil with <code>value()</code> and a field value with <code>operator()</code>. <code>make_multidomain_operator(domains, operation)</code> copies a local operator to each physical patch; <code>MultidomainOperator&lt;Operator&gt;</code> forwards <code>value(id, ...)</code> and <code>operator()(id, ...)</code> to that patch's local operator and can run its bulk <code>operator()</code> over partitioned execution spaces. The caller supplies the local sampling rules and any geometry arguments required by the operator. Copy <code>operators[id]</code> into a device kernel for local pointwise calls. The assembly path in <code><a class="el" href="differential__operator_8hpp_source.html">multidomains/differential_operator.hpp</a></code> accepts a stencil factory that runs in device kernels and supplies the operator's <code>value()</code> arguments. It composes each local stencil coefficient with the input field's extrapolation basis, converting donor samples to global columns and prescribed values to a constant term. Output rows and input columns may have different component indices, as with a coboundary from scalar nodes to edges. This lets the same assembly path serve a coboundary, codifferential, or a composite operator when it provides a stencil-valued <code>value()</code> call. <code>StencilCoordinates::Absolute</code> uses entries as physical sample indices, as returned by <code>Coboundary::value()</code>. Select <code>StencilCoordinates::Relative</code> for stencils whose indices represent offsets plus one, with the center at one, as returned by the scalar dual-field <code>Codifferential::value()</code> overload. <code>FieldRole</code> selects the input field and its corresponding rules; primal is the default.</p>
 <p>The caller chooses a capacity large enough for the global columns after donor and lazy-cochain composition, and supplies globally numbered output and input domains. The matrix may be rectangular. Every output row needs a unique owner, and each output component needs its own global row number; <code>IndexedScalarField</code> supplies numbering only for scalars. For a field \(u\), assembly gives \(F(u)=Au+c\) and returns the load \(b=-c\), so homogeneous differential equations read \(Au=b\). Empty rows are retained, with unit scaling when normalization is requested. The public generic assembler does not impose physical Dirichlet rows; operators needing those constraints add them before finalization.</p>
@@ -170,46 +170,8 @@ Differential operators and assembly</h1>
 <div class="ttc" id="anamespacesil_1_1multidomains_html_a1a510159383b08916f4f8456d40a8b8e"><div class="ttname"><a href="namespacesil_1_1multidomains.html#a1a510159383b08916f4f8456d40a8b8e">sil::multidomains::make_multidomain_operator</a></div><div class="ttdeci">MultidomainOperator&lt; Operator &gt; make_multidomain_operator(Domains const &amp;domains, Operator operation)</div><div class="ttdoc">Replicate a local differential operator for each physical domain.</div><div class="ttdef"><b>Definition</b> <a href="multidomain__operator_8hpp_source.html#l00077">multidomain_operator.hpp:77</a></div></div>
 <div class="ttc" id="anamespacesil_1_1multidomains_html_a2a37a038a332a8b08a620816151c7bc7"><div class="ttname"><a href="namespacesil_1_1multidomains.html#a2a37a038a332a8b08a620816151c7bc7">sil::multidomains::assemble_multidomain_differential_operator</a></div><div class="ttdeci">similie::solvers::AssembledLinearSystem assemble_multidomain_differential_operator(Kokkos::DefaultExecutionSpace const &amp;exec, OutputDomains const &amp;output_domains, InputDomains const &amp;input_domains, MultidomainOperator&lt; Operator &gt; const &amp;operators, StencilFactory stencil_factory, std::size_t rows, std::size_t columns, bool normalize=true)</div><div class="ttdoc">Assemble any local differential operator with a stencil-producing value().</div><div class="ttdef"><b>Definition</b> <a href="differential__operator_8hpp_source.html#l00123">differential_operator.hpp:123</a></div></div>
 </div><!-- fragment --><p>The scalar Laplacian adapter constructs a lazy dual flux \(\star d\phi\) on each patch, with the material diffusivity in the constitutive Hodge map, then applies transposed incidence and inverse dual volume to assemble the scalar Laplacian. The local Hodge pairing uses the full cell Jacobian, so skew cells can couple derivatives along different logical axes. A complementary stabilization term vanishes on constant physical forms. Flux samples across an interface use the donor patch's geometry and material. The matrix stores the linear response to unknowns, while interface jumps and prescribed boundary values contribute to the right-hand side. Dirichlet nodes become identity rows. <code>assemble_multidomain_laplacian_rhs()</code> recomputes a load with the saved row scales and matrix; it requires unchanged geometry, material, ownership and boundary kinds. Matrix normalization scales each row by its largest absolute coefficient.</p>
-<h1><a class="anchor" id="autotoc_md44"></a>
-ONELAB potential flow example</h1>
-<p>The <a href="https://github.com/blegouix/similie/tree/main/examples/onelab_potential_flow">potential flow example</a> uses mapped quadrilateral patches around a cylinder or NACA airfoil. Gmsh supplies a complete annular quad mesh with physical tags for the body, upstream and downstream outer boundaries, and wake cut. The ONELAB client checks mesh connectivity and groups ring columns into patches whenever the material region, outer boundary law or wake relation changes. A nonconforming mesh or missing physical boundary is rejected.</p>
-<p>For steady, incompressible, irrotational flow the velocity derives from a potential, and continuity gives</p>
-<p class="formulaDsp">
-\[ \mathbf v = \nabla\phi, \qquad \nabla\cdot(\rho\nabla\phi)=0. \]
-</p>
-<p>The code obtains velocity components through the free scalar field Hamiltonian and reconstructs \(d\phi\) with the exterior derivative. The body has zero normal flux. Upstream potential is zero; downstream potential is prescribed from the incoming velocity and air-box size. The wake cut carries a potential jump corresponding to circulation. The mapped quad geometry enters the Hodge flux and the conversion from logical differences to Cartesian velocity.</p>
-<p>The solver assembles one matrix and two right-hand sides: a base solve with no cut jump and a unit-jump response. Linearity then gives</p>
-<p class="formulaDsp">
-\[ \phi = \phi_0 + \Gamma\phi_1. \]
-</p>
-<p>The oriented wake relation is \(\phi_A-\phi_B=-\Gamma\) for the connection from the preceding patch's upper face to the cut patch's lower face. For an imposed circulation, \(\Gamma\) is the signed input. For the cylinder it is chosen to match the requested mass flow through the cut. For the airfoil it is chosen so the reconstructed velocity satisfies a Kutta condition near the trailing edge. The example exports potential, velocity, and the Bernoulli pressure difference from stagnation pressure, \(-\rho|\mathbf v|^2/2\), as Gmsh <code>.pos</code> views. Its diagnostics include circulation, mass flow, lift from the Kutta–Joukowski relation \(L=-\rho V\Gamma\), and maximum speed. The example uses the default constant density of 1.225 kg/m³.</p>
-<p>The example's <code>potential_flow.silpro</code> names the ONELAB model inputs and solver settings. The Gmsh model exposes these controls:</p>
-<table class="markdownTable">
-<tr class="markdownTableHead">
-<th class="markdownTableHeadNone">Parameter   </th><th class="markdownTableHeadNone">Meaning    </th></tr>
-<tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>Model/Object</code>   </td><td class="markdownTableBodyNone"><code>0</code> for cylinder, <code>1</code> for airfoil    </td></tr>
-<tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><code>Model/V</code>   </td><td class="markdownTableBodyNone">Incoming speed in km/h    </td></tr>
-<tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>Model/Air box size [m]</code>   </td><td class="markdownTableBodyNone">Length of the surrounding flow box in meters    </td></tr>
-<tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><code>Model/Angle of attack [deg]</code>   </td><td class="markdownTableBodyNone">Airfoil incidence in degrees    </td></tr>
-<tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>Model/Impose circulation</code>   </td><td class="markdownTableBodyNone"><code>1</code> to use <code>Model/Circ</code>; <code>0</code> to infer circulation    </td></tr>
-<tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><code>Model/Circ</code>   </td><td class="markdownTableBodyNone">Circulation control in m²/s; the client sets \(\Gamma=-\mathrm{Model/Circ}\)    </td></tr>
-<tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>Model/Dmdt</code>   </td><td class="markdownTableBodyNone">Requested cylinder cut mass flow in kg/s when circulation is inferred   </td></tr>
-</table>
-<p>From a configured build directory, set <code>SIMILIE_ONELAB_BUILD_DIR</code> to that directory and invoke <code>examples/onelab_potential_flow/run_similie_onelab.sh</code>. The potential flow adapter uses an assembled matrix. The script accepts Gmsh <code>-setnumber</code> arguments, <code>--assembled-matrix</code>, and <code>--solver=getdp</code> for the reference solve. Put <code>SIMILIE_ONELAB_MESH_FILE</code> in a writable output directory; the script writes <code>similie_potential_flow.pos</code> beside it. The checks in <code>check_reference.py</code> and <code>check_fields.py</code> compare diagnostics and exported fields with GetDP.</p>
-<p>For a cylinder with imposed circulation, the following commands keep the mesh, solver logs and views in the build directory. Run them inside the chosen SimiLie Docker environment, after configuration and compilation:</p>
-<div class="fragment"><div class="line">cd /path/to/similie/agent_build_cpu</div>
-<div class="line">SIMILIE_ONELAB_BUILD_DIR=&quot;$PWD&quot; \</div>
-<div class="line">  ../examples/onelab_potential_flow/run_similie_onelab.sh \</div>
-<div class="line">  --assembled-matrix -setnumber &quot;Model/Object&quot; 0 \</div>
-<div class="line">  -setnumber &quot;Model/Impose circulation&quot; 1</div>
-</div><!-- fragment --> </div></div><!-- contents -->
+<p>See the <a class="el" href="onelab_potential_flow_example.html">ONELAB potential flow example</a> for a complete application using mapped patches with a circulation cut. </p>
+</div></div><!-- contents -->
 </div><!-- PageDoc -->
 </div><!-- doc-content -->
 <!--
@@ -220,6 +182,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <!-- start footer part -->
 <div id="nav-path" class="navpath"><!-- id is needed for treeview function! -->
   <ul>
+    <li class="navelem"><a class="el" href="similie_library.html">Library</a></li>
     <li class="footer">Generated by <a href="https://www.doxygen.org/index.html"><img class="footer" src="doxygen.svg" width="104" height="31" alt="doxygen"/></a> 1.12.0 </li>
   </ul>
 </div>

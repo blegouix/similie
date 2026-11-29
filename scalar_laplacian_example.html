@@ -10,7 +10,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <meta http-equiv="X-UA-Compatible" content="IE=11"/>
 <meta name="generator" content="Doxygen 1.12.0"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>SimiLie: taylor_green_vortex</title>
+<title>SimiLie: 2D scalar Laplacian</title>
 <link href="tabs.css" rel="stylesheet" type="text/css"/>
 <script type="text/javascript" src="jquery.js"></script>
 <script type="text/javascript" src="dynsections.js"></script>
@@ -99,7 +99,7 @@ $(function() {
 </div>
 <script type="text/javascript">
 /* @license magnet:?xt=urn:btih:d3d9a9a6595521f9666a5e94cc830dab83b65699&amp;dn=expat.txt MIT */
-$(function(){initNavTree('md_taylor__green__vortex.html',''); initResizable(true); });
+$(function(){initNavTree('scalar_laplacian_example.html',''); initResizable(true); });
 /* @license-end */
 </script>
 <div id="doc-content">
@@ -125,53 +125,20 @@ $(function(){initNavTree('md_taylor__green__vortex.html',''); initResizable(true
 </div>
 
 <div><div class="header">
-  <div class="headertitle"><div class="title">taylor_green_vortex</div></div>
+  <div class="headertitle"><div class="title">2D scalar Laplacian</div></div>
 </div><!--header-->
 <div class="contents">
-<div class="textblock"><h1><a class="anchor" id="taylor_green_vortex"></a>
-Taylor–Green vortex</h1>
+<div class="textblock"><p><a class="anchor" id="md_examples_2scalar__laplacian"></a></p>
 <dl class="section important"><dt>Important</dt><dd>This documentation is fully AI-generated.</dd></dl>
-<p>The Taylor–Green vortex starts from a smooth array of counter-rotating vortices in a periodic cube, \([-\pi,\pi]^3\). Their interaction transfers kinetic energy to smaller scales, where viscosity dissipates it. This makes the problem useful both for checking a discretization and for measuring its cost as the mesh is refined. The hydrodynamic case follows the <a href="../benchmarks/taylor_green_vortex/BS1_TaylorGreenVortexRe1600_0.pdf">Re=1600 workshop specification</a>. The electromagnetic cases are extensions for checking conservation and coupling; the workshop's reference histories apply only to hydrodynamics.</p>
-<h2><a class="anchor" id="autotoc_md39"></a>
-Fluid problem</h2>
-<p>With reference density and velocity equal to one, the initial velocity is   </p><p class="formulaDsp">
-\[
- u=(\sin x\cos y\cos z,-\cos x\sin y\cos z,0).
-\]
-</p>
-<p> The Reynolds number is 1600. Compressible flow uses a perfect gas with \(\gamma=1.4\), Mach number 0.1 and Prandtl number 0.71. Its initial pressure is    </p><p class="formulaDsp">
-\[
- p=p_0+\frac{(\cos 2x+\cos 2y)(\cos 2z+2)}{16},
- \qquad p_0=\frac{1}{\gamma(0.1)^2}.
-\]
-</p>
-<p> Temperature is initially uniform, so density follows from \(\rho=p/p_0\). Incompressible flow instead fixes \(\rho=1\) and obtains pressure from the momentum constraint. Both start with mean kinetic energy \(1/8\).</p>
-<h2><a class="anchor" id="autotoc_md40"></a>
-Electromagnetic extensions</h2>
-<p>Each field sector uses its Hamiltonian to obtain the constitutive fields: \(E=\partial H/\partial D\) and \(H_B=\partial H/\partial B\).</p>
-<table class="markdownTable">
-<tr class="markdownTableHead">
-<th class="markdownTableHeadNone">Selection   </th><th class="markdownTableHeadNone">Field model and coupling    </th></tr>
-<tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>--hd</code>   </td><td class="markdownTableBodyNone">Navier–Stokes without electromagnetic fields.    </td></tr>
-<tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><code>--ehd</code>   </td><td class="markdownTableBodyNone">Electric quasistatic limit: solve Gauss's law for the potential, advect charge, and apply the electric force. Magnetic feedback is omitted.    </td></tr>
-<tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>--mhd</code>   </td><td class="markdownTableBodyNone">Magnetic quasistatic limit: advance magnetic flux with Faraday's law and an Ohm-law electric field; omit displacement current and apply the magnetic force.    </td></tr>
-<tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><code>--fmhd</code>   </td><td class="markdownTableBodyNone">Full Maxwell evolution of electric displacement and magnetic induction, with charge conservation and the Lorentz force.   </td></tr>
-</table>
-<p>The benchmark uses \(\epsilon=\mu=1\). Electric cases start from \(\phi=0.1\cos x\cos y\cos z\); charge is initialized from discrete Gauss's law. Magnetic cases start from \(B=0.25e_z+\nabla\times(0,0,0.15\sin x\sin y\sin z)\).</p>
-<p><code>--ideal</code> means zero resistivity for MHD, and zero conductivity with advected charge for EHD and FMHD. <code>--resistive</code> adds Ohmic conduction: electrical resistivity is 0.001 for MHD and 10 for EHD and FMHD. The fluid viscosity and heat conduction remain active in both selections. Full Maxwell propagation remains active in ideal FMHD; its wave speed here is one.</p>
-<h2><a class="anchor" id="autotoc_md41"></a>
-Discretization and use</h2>
-<p><code>--N</code> selects the number of unique periodic nodes in each direction, with spacing \(2\pi/N\). The code stores vorticity and magnetic flux as two-cochains and calls the exterior module for reduction, reconstruction, exterior derivative, codifferential and Hodge Laplacian. Pointwise physics supplies material laws and forces. <code>NavierStokesFourier</code> supplies the centered two-point transport flux; the benchmark reduces its face samples and applies the codifferential. This flux conserves mass and total energy on the periodic grid, but does not enforce positivity. Incompressible velocity comes from the native two-form Hodge solve; its diagnostic Bernoulli pressure uses the scalar Hodge solve. Both use the library matrix-free solver.</p>
-<p>Fluid and field models are combined through <code>CoupledFluidElectromagnetism</code>, which composes the sectors and the generated electric and magnetic exchange laws with <code>CombinePhysics</code>. Select electric quasistatics, magnetic quasistatics, or full Maxwell dynamics by supplying the corresponding field model. The assembly accepts one spatially reduced current for force, power, and field updates; it adds no new degrees of freedom. With fluid energy as the state, exchange adds \(J\cdot E\) once. With fluid-plus-field energy, the flux contains Poynting transport instead. The benchmark uses fluid energy and pairs its electric work on the same edges as Ampere's law.</p>
-<p>The exterior operators and benchmark selection remain header-only. The final benchmark source instantiates its Laplacian choices directly; no separately compiled Laplacian implementations are linked.</p>
-<p>Build with <code>SIMILIE_BUILD_BENCHMARKS=ON</code>, then run the executable from the build directory, for example:</p>
-<div class="fragment"><div class="line">./benchmarks/taylor_green_vortex/taylor_green_vortex --N=64 --incompressible --ideal --hd</div>
-<div class="line">./benchmarks/taylor_green_vortex/taylor_green_vortex --N=64 --compressible --resistive --mhd</div>
-</div><!-- fragment --><p>The default is incompressible ideal HD. Select one flag from each model group; resistive HD is invalid. <code>--validate</code> performs the small-grid consistency checks. Google Benchmark controls repetitions and timing. Each timed iteration advances one adaptive step along a trajectory; inspect simulated time as well as timing when comparing cases. Use energy histories, dissipation, Gauss residuals and cochain closure errors to assess accuracy before drawing performance conclusions. </p>
+<p>The <a href="https://github.com/blegouix/similie/blob/main/examples/2d_laplacian.cpp">scalar Laplacian example</a> applies the <a class="el" href="exterior_module.html">discrete exterior calculus Laplacian</a> to a radial potential. The potential is quadratic inside a disk of radius 2 and logarithmic outside. Its Laplacian is constant inside the disk and zero outside, so the circular boundary is easy to identify in the result.</p>
+<div class="image">
+<img src="2d_laplacian.png" alt=""/>
+<div class="caption">
+Scalar Laplacian on the grid, with a line cut through the Laplacian and potential.</div></div>
+<p>From a configured build directory, build and run the example:</p>
+<div class="fragment"><div class="line">cmake --build . --target 2d_laplacian</div>
+<div class="line">./examples/2d_laplacian</div>
+</div><!-- fragment --><p>Open <code>2d_laplacian.xmf</code> in ParaView with <code>2d_laplacian.h5</code> in the same directory. </p>
 </div></div><!-- contents -->
 </div><!-- PageDoc -->
 </div><!-- doc-content -->
@@ -183,6 +150,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <!-- start footer part -->
 <div id="nav-path" class="navpath"><!-- id is needed for treeview function! -->
   <ul>
+    <li class="navelem"><a class="el" href="similie_examples.html">Examples</a></li>
     <li class="footer">Generated by <a href="https://www.doxygen.org/index.html"><img class="footer" src="doxygen.svg" width="104" height="31" alt="doxygen"/></a> 1.12.0 </li>
   </ul>
 </div>

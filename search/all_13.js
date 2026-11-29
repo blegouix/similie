@@ -39,5 +39,5 @@ var searchData=
   ['roadmap_36',['roadmap',['../index.html#autotoc_md3',1,'Long-term roadmap'],['../index.html#autotoc_md2',1,'Near-horizon roadmap']]],
   ['row_5fscales_37',['row_scales',['../namespacesimilie_1_1solvers.html#a8649cb47b3f5c3d03b3cd6b044af371b',1,'similie::solvers::AssembledLinearSystem']]],
   ['rules_38',['rules',['../structsil_1_1tensor_1_1TensorWithExtrapolationRules.html#a1e02776b289389ee86a22855c13206c5',1,'sil::tensor::TensorWithExtrapolationRules']]],
-  ['running_20similie_39',['Running SimiLie',['../Running.html',1,'']]]
+  ['running_39',['Running',['../Running.html',1,'']]]
 ];

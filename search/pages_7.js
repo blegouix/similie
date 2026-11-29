@@ -1,4 +1,4 @@
 var searchData=
 [
-  ['running_20similie_0',['Running SimiLie',['../Running.html',1,'']]]
+  ['module_0',['module',['../domain_decomposition.html',1,'Domain decomposition module'],['../exterior_module.html',1,'The exterior module'],['../physics_module.html',1,'The physics module'],['../tensor_module.html',1,'The tensor module']]]
 ];

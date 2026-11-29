@@ -1,5 +1,5 @@
 var searchData=
 [
-  ['physics_20module_0',['The physics module',['../physics_module.html',1,'']]],
-  ['potential_20flow_1',['Multidomains and potential flow',['../multidomains.html',1,'']]]
+  ['laplacian_0',['Laplacian',['../scalar_laplacian_example.html',1,'2D scalar Laplacian'],['../vector_laplacian_example.html',1,'2D vector Laplacian']]],
+  ['library_1',['Library',['../similie_library.html',1,'']]]
 ];
