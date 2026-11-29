@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # AI-GENERATED
 
-name: Review
+name: AI Review
 run-name: >-
-  Review · ${{ github.event.pull_request.number && format('PR #{0} · {1}',
+  AI Review · ${{ github.event.pull_request.number && format('PR #{0} · {1}',
   github.event.pull_request.number, github.event.pull_request.head.sha) || github.sha }}
 
 on:
@@ -21,7 +21,7 @@ permissions:
 jobs:
   review:
     runs-on: ubuntu-latest
-    environment: review
+    environment: ai-review
     timeout-minutes: 45
     env:
       REVIEW_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -40,8 +40,8 @@ jobs:
       if: github.event_name == 'pull_request_target'
       shell: bash
       run: |
-        source_dir="$RUNNER_TEMP/review-source"
-        pr_dir="$RUNNER_TEMP/review-pr"
+        source_dir="$RUNNER_TEMP/ai-review-source"
+        pr_dir="$RUNNER_TEMP/ai-review-pr"
         mkdir "$source_dir" "$pr_dir"
 
         # Fetch both event SHAs with their history so delayed approval uses the original diff.
@@ -69,18 +69,18 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        evidence="$RUNNER_TEMP/review-evidence"
+        evidence="$RUNNER_TEMP/ai-review-evidence"
         source_dir="$GITHUB_WORKSPACE"
         if [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
-          source_dir="$RUNNER_TEMP/review-source"
+          source_dir="$RUNNER_TEMP/ai-review-source"
         fi
-        python3 .github/review/collect_evidence.py "$evidence"
+        python3 .github/ai-review/collect_evidence.py "$evidence"
         {
-          cat .github/review/AGENT.md
+          cat .github/ai-review/AGENT.md
           printf '\nReviewed commit: `%s`\nReview source directory: `%s`\nEvidence directory: `%s`\n' \
             "$REVIEW_SHA" "$source_dir" "$evidence"
           if [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
-            pr_dir="$RUNNER_TEMP/review-pr"
+            pr_dir="$RUNNER_TEMP/ai-review-pr"
             printf '\nReview mode: pull request\nPull request: #%s\nBase commit: `%s`\nMerge base: `%s`\n' \
               "$PR_NUMBER" "$PR_BASE_SHA" "$(cat "$pr_dir/merge-base.txt")"
             printf 'Changed files: `%s/changed-files.txt`\nDiff from merge base to reviewed head: `%s/changes.patch`\n' \
@@ -88,14 +88,14 @@ jobs:
           else
             printf '\nReview mode: project-wide\n'
           fi
-        } > "$RUNNER_TEMP/review-prompt.md"
+        } > "$RUNNER_TEMP/ai-review-prompt.md"
 
     - name: Review with Codex
       uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
       with:
         openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-        prompt-file: ${{ runner.temp }}/review-prompt.md
-        output-file: ${{ runner.temp }}/review-report.md
+        prompt-file: ${{ runner.temp }}/ai-review-prompt.md
+        output-file: ${{ runner.temp }}/ai-review-report.md
         model: gpt-6.2-sol
         effort: high
         permission-profile: ':read-only'
@@ -106,7 +106,7 @@ jobs:
 
     - name: Publish the review
       run: |
-        report="$RUNNER_TEMP/review-report.md"
+        report="$RUNNER_TEMP/ai-review-report.md"
         cat "$report" >> "$GITHUB_STEP_SUMMARY"
         marker=$(openssl rand -hex 24)
         printf '::stop-commands::%s\n' "$marker"
@@ -116,8 +116,8 @@ jobs:
     - name: Save the detailed report
       uses: actions/upload-artifact@v7
       with:
-        name: review-${{ env.REVIEW_SHA }}
+        name: ai-review-${{ env.REVIEW_SHA }}
         path: |
-          ${{ runner.temp }}/review-report.md
-          ${{ runner.temp }}/review-evidence/index.json
+          ${{ runner.temp }}/ai-review-report.md
+          ${{ runner.temp }}/ai-review-evidence/index.json
         if-no-files-found: error
