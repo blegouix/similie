@@ -9,7 +9,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 Documentation [here](https://blegouix.github.io/similie/). Reference slides [here](https://github.com/blegouix/similie/blob/main/docs/similie_talk/slides.pdf).
 
-SimiLie is a performance-portable (CPU & GPU) C++20 library aiming to extent the capabilities of [Kokkos](https://github.com/kokkos/kokkos) and [DDC](https://github.com/CExA-project/ddc) to offer a complete toolkit able to perform tensor calculus, differential calculus and solving PDE. A key paradigm is the exclusive support of structured meshes to avoid sparse linear algebra and produce mostly-embarrassing parallel code. It should be able to address any multiphysical problem on fixed grid from eventually-relativistic classical field theory (in particular: solid & fluid mechanics, electromagnetism and gravitation)
+SimiLie is a performance-portable (CPU & GPU) C++23 library aiming to extent the capabilities of [Kokkos](https://github.com/kokkos/kokkos) and [DDC](https://github.com/CExA-project/ddc) to offer a complete toolkit able to perform tensor calculus, differential calculus and solving PDE. A key paradigm is the exclusive support of structured meshes to avoid sparse linear algebra and produce mostly-embarrassing parallel code. It should be able to address any multiphysical problem on fixed grid from eventually-relativistic classical field theory (in particular: solid & fluid mechanics, electromagnetism and gravitation)
 
 **Absolute WIP, there is no guarantee for proper working. Only OPENMP and CUDA backends have been tested.**
 
@@ -24,24 +24,18 @@ run tests
 
 Should detect the presence of a GPU, build the corresponding docker image, compile Similie with `g++` or `nvcc` and run the tests.
 
-## Development plan
+## Near-horizon roadmap
 
-1. Short term: simulate electromagnetism on manifold.
-2. Mid term: simulate geometrodynamics.
-3. Long term: generalize to all kinds of *classical* gauge theories.
-4. Extra-long term (several years): quantization.
+- Generalize reduction/reconstruction operators to support higher order methods (splines...).
+- Generalize domain decomposition to non-trivial cases (interpolation at the interfaces).
+- Build an example for NASA Stage 67 case.
+- Build demonstrators for turbomachinery and tokamak/stellerator.
 
-## Initial roadmap
+## Long-term roadmap
 
-DONE:
-- Tensors (any dimension, rank and structure), tensor fields, tensor product, covariant/contravariant character, metric.
-- Differential forms: (co)simplices, (co)chains, (co)boundary operator, discrete Hodge star.
-- GPU support.
-
-TODO:
-- Finite elements solver.
-- Application to an electromagnetism problem on manifold.
-- ...
+- Build cases for geometrodynamics.
+- Improve the physics module to properly formalism any kind of *classical* gauge theories.
+- Support quantum physics.
 
 ## Contact
 

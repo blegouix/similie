@@ -8,8 +8,8 @@ FROM $BASE_IMAGE
 # ----- USAGE -----
 # -----------------
 
-# docker build -t similie .
-# sudo docker run -ti similie
+# docker build -t similie_env .
+# sudo docker run -ti similie_env
 # git config --global url."https://github.com/".insteadOf git@github.com:
 # git clone --recurse-submodules https://github.com/blegouix/similie.git
 # for cpu:

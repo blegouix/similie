@@ -12,12 +12,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 SimiLie is a performance-portable (CPU & GPU) C++20 library aiming to extent the capabilities of [Kokkos](https://github.com/kokkos/kokkos) and [DDC](https://github.com/CExA-project/ddc) to offer a complete toolkit able to perform tensor calculus, differential calculus and solving PDE. A key paradigm is the exclusive support of structured meshes to avoid sparse linear algebra and produce mostly-embarrassing parallel code. It should be able to address any multiphysical problem on fixed grid from eventually-relativistic classical field theory (in particular: solid & fluid mechanics, electromagnetism and gravitation).
 
-The \ref physics_module "physics module" contains the available physical models and local material operators.
-
-The \ref multidomains "multidomains module" couples structured patches through
-sampling policies and global differential stencils. Its potential flow example
-illustrates mapped geometry, circulation cuts and the ONELAB interface.
-
 \important Absolute WIP, there is no guarantee for proper working. Only OPENMP and CUDA backends have been tested.
 
 ## AI-operability
@@ -31,12 +25,17 @@ run tests
 
 Should detect the presence of a GPU, build the corresponding docker image, compile Similie with `g++` or `nvcc` and run the tests.
 
-## Development plan
+## Near-horizon roadmap
+                                                                                                                                                                                                                 - Generalize reduction/reconstruction operators to support higher order methods (splines...).
+- Generalize domain decomposition to non-trivial cases (interpolation at the interfaces).
+- Build an example for NASA Stage 67 case.
+- Build demonstrators for turbomachinery and tokamak/stellerator.
 
-1. Short term: simulate electromagnetism on manifold.
-2. Mid term: simulate geometrodynamics.
-3. Long term: generalize to all kinds of *classical* gauge theories.
-4. Extra-long term (several years): quantization.
+## Long-term roadmap
+
+- Build cases for geometrodynamics.
+- Improve the physics module to properly formalism any kind of *classical* gauge theories.
+- Support quantum physics.
 
 ## References
 
