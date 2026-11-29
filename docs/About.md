@@ -6,7 +6,18 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 ## SimiLie
 
-![](images/scalar_field_hamiltonian.gif)
+\htmlonly
+<video controls playsinline preload="none" width="900" style="max-width: 100%;">
+  <source src="https://media.githubusercontent.com/media/blegouix/similie/refs/heads/main/docs/similie_talk/imgs/hamiltonian.mp4" type="video/mp4">
+</video>
+\endhtmlonly
+
+[Open the full-resolution scalar field Hamiltonian movie (MP4)](https://media.githubusercontent.com/media/blegouix/similie/refs/heads/main/docs/similie_talk/imgs/hamiltonian.mp4).
+
+\image html tgv_anim.gif "Taylor–Green vortex simulation"
+
+See the \ref scalar_field_example "scalar field example" and
+\ref taylor_green_vortex "Taylor–Green vortex benchmark" for details.
 
 **Github repo [here](https://github.com/blegouix/similie).  Reference slides [here](https://github.com/blegouix/similie/blob/main/docs/similie_talk/slides.pdf).**
 

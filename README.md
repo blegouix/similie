@@ -5,7 +5,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # SimiLie: A versatile PDE solving and physics-oriented C++ library for HPC simulation
 
-![](docs/images/scalar_field_hamiltonian.gif)
+[![Scalar field hamiltonian.](docs/images/scalar_field_hamiltonian.gif)](docs/similie_talk/imgs/hamiltonian.mp4?raw=true)
+
+![Taylor–Green vortex animation](docs/similie_talk/imgs/tgv/tgv_anim.gif)
 
 Documentation [here](https://blegouix.github.io/similie/). Reference slides [here](https://github.com/blegouix/similie/blob/main/docs/similie_talk/slides.pdf).
 

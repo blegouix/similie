@@ -161,7 +161,7 @@ both stored and lazy cochains. Their coefficient-producing `value()` overloads
 provide stencils that can be composed with the same sampling policies during
 matrix assembly. Tensor extrapolation rules likewise expose `operator()` for
 sampling and `value()` for affine coefficients. The
-\ref multidomains "multidomains documentation" explains donor mappings,
+\ref domain_decomposition "domain decomposition documentation" explains donor mappings,
 interface jumps, stencil coordinate conventions and global assembly.
 
 ### Primal and dual cell complexes
@@ -266,3 +266,7 @@ The generic DEC Laplacian combines the exterior derivative and the codifferentia
 \f\[
 \Delta = \delta d + d \delta
 \f\]
+
+See the \ref scalar_laplacian_example "scalar" and
+\ref vector_laplacian_example "vector" examples for results on fields whose
+Laplacians are discontinuous across a circular boundary.

@@ -8,6 +8,8 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == github.ref_protected && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+env:
+  DOC_LFS_ASSETS: 'docs/similie_talk/imgs/2d_laplacian.png,docs/similie_talk/imgs/2d_vector_laplacian.png,docs/similie_talk/imgs/inductor.png,docs/similie_talk/imgs/onelab_wrench.png,docs/similie_talk/imgs/airfoil.png,docs/similie_talk/imgs/tgv/tgv_anim.gif,benchmarks/taylor_green_vortex/BS1_TaylorGreenVortexRe1600_0.pdf'
 jobs:
   id_repo:
     runs-on: ubuntu-latest
@@ -73,6 +75,8 @@ jobs:
       with:
         submodules: recursive
         fetch-depth: 0
+    - name: Fetch documentation assets
+      run: git lfs pull --include="$DOC_LFS_ASSETS"
     - name: Collect image artifact
       if: needs.id_repo.outputs.in_base_repo == 'false'
       uses: actions/download-artifact@v8
@@ -134,6 +138,8 @@ jobs:
     - name: Checkout built branch
       uses: actions/checkout@v6
       with: { submodules: recursive }
+    - name: Fetch documentation assets
+      run: git lfs pull --include="$DOC_LFS_ASSETS"
     - name: Collect image artifact
       if: needs.id_repo.outputs.in_base_repo == 'false'
       uses: actions/download-artifact@v8

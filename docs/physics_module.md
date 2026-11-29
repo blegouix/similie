@@ -46,7 +46,7 @@ and coupling. Its spatial moment derivative is the identity, so
 The ONELAB example binds these physics to each structured patch, puts density
 in the constitutive Hodge flux, and solves a scalar multidomain Laplacian.
 Circulation is represented by a jump in potential across the wake cut. The
-\ref multidomains "multidomains and potential flow documentation" describes
+\ref onelab_potential_flow_example "ONELAB potential flow example" describes
 the boundary conditions, circulation response solve, and Gmsh exports.
 
 ## Magnetostatics
@@ -67,6 +67,8 @@ supplied Hodge-star factor. The nonlinear model instead uses an interpolated
 the curve. `NonlinearMagneticInductionToMagneticField` applies its radial law
 \f$H_i=\star_i\,h(|B|)B_i/|B|\f$ (with a zero-field limit). The curve also
 provides derivatives used by the nonlinear solver.
+
+See the \ref onelab_inductor_example "ONELAB inductor example" for an application.
 
 ## Elasticity
 
@@ -110,6 +112,5 @@ the remaining edge modes. The constructor rejects folded or degenerate cells
 and a material law with nonpositive shear modulus.
 
 `recover_gradient(differences)` returns the four affine displacement-gradient
-components used for diagnostics. The [ONELAB elasticity
-example](https://github.com/blegouix/similie/tree/main/examples/onelab_elasticity)
+components used for diagnostics. The \ref onelab_elasticity_example "ONELAB wrench example"
 shows how the local map contributes to a nodal force balance.

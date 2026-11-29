@@ -1,4 +1,4 @@
-# The ONELAB interface {#onelab_interface}
+# ONELAB Interface {#onelab_interface}
 <!--
 SPDX-FileCopyrightText: 2026 Baptiste Legouix
 SPDX-License-Identifier: AGPL-3.0-or-later
@@ -10,7 +10,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 The geometry is defined in a `.geo` file, which is interpreted entirely by Gmsh. Gmsh then communicates with SimiLie through the ONELAB interface. The physical problem definition and numerical solver configuration are specified in a `.silpro` file, which can be viewed as the SimiLie counterpart of [GetDP](https://getdp.info/) `.pro` files. Of course, `.silpro` files do not follow the same specification as `.pro` files, since SimiLie is far for being able to claim having capabilities comparable to GetDP.
 
-\important Because the ONELAB interface is evolving rapidly, the `.silpro` format is currently undocumented. For a basic introduction, please refer to the [onelab_inductor](https://github.com/blegouix/similie/tree/main/examples/onelab_inductor) example.
+\important Because the ONELAB interface is evolving rapidly, the `.silpro` format is currently undocumented. For a basic introduction, see the \ref onelab_inductor_example "ONELAB inductor example".
 
 \important This documentation is fully AI-generated.
 
@@ -19,5 +19,6 @@ Each physics adapter imposes further structured-grid requirements. In
 particular, potential flow uses a mapped annular quadrilateral mesh rather
 than a rectilinear grid. Its physical region and boundary tags define a runtime
 graph of connected patches, including a circulation cut. See
-\ref multidomains "multidomains and potential flow" for the model, `.silpro`
-controls, example commands and GetDP comparison workflow.
+\ref domain_decomposition "domain decomposition module" for the patch graph
+and the \ref onelab_potential_flow_example "ONELAB potential flow example"
+for the model, `.silpro` controls, example commands and GetDP comparison workflow.

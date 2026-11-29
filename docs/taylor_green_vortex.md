@@ -1,19 +1,20 @@
+# Taylor–Green vortex {#taylor_green_vortex}
 <!--
 SPDX-FileCopyrightText: 2026 Baptiste Legouix
 SPDX-License-Identifier: AGPL-3.0-or-later
 AI-GENERATED
 -->
 
-# Taylor–Green vortex {#taylor_green_vortex}
-
 \important This documentation is fully AI-generated.
+
+\image html tgv_anim.gif "Taylor–Green vortex simulation"
 
 The Taylor–Green vortex starts from a smooth array of counter-rotating vortices
 in a periodic cube, \f$[-\pi,\pi]^3\f$. Their interaction transfers kinetic
 energy to smaller scales, where viscosity dissipates it. This makes the problem
 useful both for checking a discretization and for measuring its cost as the
 mesh is refined. The hydrodynamic case follows the
-[Re=1600 workshop specification](../benchmarks/taylor_green_vortex/BS1_TaylorGreenVortexRe1600_0.pdf).
+[Re=1600 workshop specification](BS1_TaylorGreenVortexRe1600_0.pdf).
 The electromagnetic cases are extensions for checking conservation and coupling;
 the workshop's reference histories apply only to hydrodynamics.
 

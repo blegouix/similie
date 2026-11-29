@@ -1,4 +1,4 @@
-# Running SimiLie {#Running}
+# Running {#Running}
 <!--
 SPDX-FileCopyrightText: 2024 Baptiste Legouix
 SPDX-License-Identifier: AGPL-3.0-or-later
@@ -40,7 +40,7 @@ For CPU and simply:
 docker build -t similie_env docker/similie_env
 ```
 
-For GPU. It is then possible to compile and run things in the container (exposing the GPU requires the [NVIDIA Container Toolkir](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#with-apt-ubuntu-debian) and the `--gpus all` docker flags), but it would require mounting the proper folder, handling permissions etc. which can be tricky. For conveniance, we recommend using `distrobox` which basically does the same under the hood:
+For GPU. It is then possible to compile and run things in the container (exposing the GPU requires the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#with-apt-ubuntu-debian) and the `--gpus all` docker flags), but it would require mounting the proper folder, handling permissions etc. which can be tricky. For conveniance, we recommend using `distrobox` which basically does the same under the hood:
 
 ```
 sudo apt install distrobox
