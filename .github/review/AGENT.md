@@ -4,7 +4,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 // AI-GENERATED
 -->
 
-# SimiLie CI review
+# SimiLie review
 
 Review the SimiLie commit in the supplied source directory and its CI evidence.
 Use `AGENTS.md` from the workflow's working directory for the project's design

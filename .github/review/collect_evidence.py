@@ -188,7 +188,7 @@ def main():
         run
         for run in runs
         if run["id"] != review_run_id
-        and run["path"] != ".github/workflows/ai_ci_review.yml"
+        and run["path"] != ".github/workflows/review.yml"
     ]
     evidence = Evidence(directory)
     for run in runs:
