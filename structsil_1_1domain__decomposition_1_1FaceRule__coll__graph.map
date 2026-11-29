@@ -1,0 +1,9 @@
+<map id="sil::domain_decomposition::FaceRule&lt; Dimension, Field &gt;" name="sil::domain_decomposition::FaceRule&lt; Dimension, Field &gt;">
+<area shape="rect" id="Node000001" title="A runtime face policy with the same sampling API as an individual rule." alt="" coords="203,476,393,651"/>
+<area shape="rect" id="Node000002" href="$structsil_1_1tensor_1_1ExternalDomainExtrapolationRule.html" title=" " alt="" coords="18,186,237,381"/>
+<area shape="poly" id="edge1_Node000001_Node000002" title=" " alt="" coords="189,379,239,460,234,463,184,382"/>
+<area shape="rect" id="Node000003" href="$structsil_1_1tensor_1_1ClampExtrapolationRule.html" title="Spatial closure evaluated independently of the stored field values." alt="" coords="5,5,249,91"/>
+<area shape="poly" id="edge2_Node000002_Node000003" title=" " alt="" coords="130,91,130,170,125,170,125,91"/>
+<area shape="rect" id="Node000004" href="$classsil_1_1domain__decomposition_1_1BoundaryRule.html" title="A device&#45;copyable choice of the scalar boundary policies." alt="" coords="261,153,450,413"/>
+<area shape="poly" id="edge3_Node000001_Node000004" title=" " alt="" coords="331,414,322,460,317,459,326,413"/>
+</map>

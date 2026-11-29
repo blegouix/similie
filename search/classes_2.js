@@ -17,7 +17,7 @@ var searchData=
   ['combinephysics_3c_20fluidphysics_2c_20electromagneticphysics_2c_20coupling_3a_3aelectriccouplingphysics_2c_20coupling_3a_3amagneticcouplingphysics_20_3e_14',['CombinePhysics&lt; FluidPhysics, ElectromagneticPhysics, coupling::ElectricCouplingPhysics, coupling::MagneticCouplingPhysics &gt;',['../namespacesimilie_1_1physics.html',1,'similie::physics']]],
   ['combinephysics_3c_20rest_2e_2e_2e_20_3e_15',['CombinePhysics&lt; Rest... &gt;',['../namespacesimilie_1_1physics.html#namespacesimilie_1_1physics',1,'similie::physics']]],
   ['combinephysics_3c_3e_16',['CombinePhysics&lt;&gt;',['../classsimilie_1_1physics_1_1CombinePhysics_3_4.html',1,'similie::physics']]],
-  ['connection_17',['Connection',['../structsil_1_1multidomains_1_1Connection.html',1,'sil::multidomains']]],
+  ['connection_17',['Connection',['../structsil_1_1domain__decomposition_1_1Connection.html',1,'sil::domain_decomposition']]],
   ['constantscalarextrapolationrule_18',['ConstantScalarExtrapolationRule',['../structsil_1_1tensor_1_1ConstantScalarExtrapolationRule.html',1,'sil::tensor']]],
   ['constitutivelawdefinition_19',['ConstitutiveLawDefinition',['../classgenerate__cpp__constitutive__law_1_1ConstitutiveLawDefinition.html',1,'generate_cpp_constitutive_law']]],
   ['continuoushodgestar_20',['ContinuousHodgeStar',['../structsil_1_1exterior_1_1ContinuousHodgeStar.html',1,'sil::exterior']]],

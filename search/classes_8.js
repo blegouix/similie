@@ -2,7 +2,7 @@ var searchData=
 [
   ['identitytransport_0',['IdentityTransport',['../structsil_1_1exterior_1_1IdentityTransport.html',1,'sil::exterior']]],
   ['incompressiblenavierstokes_1',['IncompressibleNavierStokes',['../classsimilie_1_1physics_1_1fluid_1_1IncompressibleNavierStokes.html',1,'similie::physics::fluid']]],
-  ['indexedscalarfield_2',['IndexedScalarField',['../structsil_1_1multidomains_1_1IndexedScalarField.html',1,'sil::multidomains']]],
+  ['indexedscalarfield_2',['IndexedScalarField',['../structsil_1_1domain__decomposition_1_1IndexedScalarField.html',1,'sil::domain_decomposition']]],
   ['indexforcodifferentialofcoboundaryinlaplacian_3',['IndexForCodifferentialOfCoboundaryInLaplacian',['../structsil_1_1exterior_1_1IndexForCodifferentialOfCoboundaryInLaplacian.html',1,'sil::exterior']]],
   ['interiorproduct_4',['InteriorProduct',['../structsil_1_1exterior_1_1InteriorProduct.html',1,'sil::exterior']]],
   ['inversemetric_5',['InverseMetric',['../structsil_1_1tensor_1_1InverseMetric.html',1,'sil::tensor']]],

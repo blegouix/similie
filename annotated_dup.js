@@ -47,6 +47,20 @@ var annotated_dup =
         [ "Csr", "classsil_1_1csr_1_1Csr.html", "classsil_1_1csr_1_1Csr" ],
         [ "CsrDynamic", "classsil_1_1csr_1_1CsrDynamic.html", "classsil_1_1csr_1_1CsrDynamic" ]
       ] ],
+      [ "domain_decomposition", "namespacesil_1_1domain__decomposition.html", [
+        [ "BoundaryDomain", "namespacesil_1_1domain__decomposition.html#structsil_1_1domain__decomposition_1_1BoundaryDomain", "namespacesil_1_1domain__decomposition_structsil_1_1domain__decomposition_1_1BoundaryDomain_dup" ],
+        [ "BoundaryRule", "classsil_1_1domain__decomposition_1_1BoundaryRule.html", "classsil_1_1domain__decomposition_1_1BoundaryRule" ],
+        [ "Connection", "structsil_1_1domain__decomposition_1_1Connection.html", "structsil_1_1domain__decomposition_1_1Connection" ],
+        [ "DomainData", "namespacesil_1_1domain__decomposition.html#structsil_1_1domain__decomposition_1_1DomainData", "namespacesil_1_1domain__decomposition_structsil_1_1domain__decomposition_1_1DomainData_dup" ],
+        [ "DomainDecomposition", "classsil_1_1domain__decomposition_1_1DomainDecomposition.html", "classsil_1_1domain__decomposition_1_1DomainDecomposition" ],
+        [ "DomainDecompositionOperator", "classsil_1_1domain__decomposition_1_1DomainDecompositionOperator.html", "classsil_1_1domain__decomposition_1_1DomainDecompositionOperator" ],
+        [ "DomainExecution", "classsil_1_1domain__decomposition_1_1DomainExecution.html", "classsil_1_1domain__decomposition_1_1DomainExecution" ],
+        [ "DomainReference", "structsil_1_1domain__decomposition_1_1DomainReference.html", "structsil_1_1domain__decomposition_1_1DomainReference" ],
+        [ "Face", "structsil_1_1domain__decomposition_1_1Face.html", "structsil_1_1domain__decomposition_1_1Face" ],
+        [ "FaceRule", "structsil_1_1domain__decomposition_1_1FaceRule.html", "structsil_1_1domain__decomposition_1_1FaceRule" ],
+        [ "IndexedScalarField", "structsil_1_1domain__decomposition_1_1IndexedScalarField.html", "structsil_1_1domain__decomposition_1_1IndexedScalarField" ],
+        [ "Topology", "classsil_1_1domain__decomposition_1_1Topology.html", "classsil_1_1domain__decomposition_1_1Topology" ]
+      ] ],
       [ "exterior", "namespacesil_1_1exterior.html", [
         [ "BilinearSpatialOperatorStorage", "classsil_1_1exterior_1_1BilinearSpatialOperatorStorage.html", "classsil_1_1exterior_1_1BilinearSpatialOperatorStorage" ],
         [ "BilinearStencil", "structsil_1_1exterior_1_1BilinearStencil.html", "structsil_1_1exterior_1_1BilinearStencil" ],
@@ -106,20 +120,6 @@ var annotated_dup =
         [ "is_specialization_of", "structsil_1_1misc_1_1is__specialization__of.html", null ],
         [ "is_specialization_of< T, T< Us... > >", "structsil_1_1misc_1_1is__specialization__of_3_01T_00_01T_3_01Us_8_8_8_01_4_01_4.html", null ],
         [ "SignedDiscreteElement", "classsil_1_1misc_1_1SignedDiscreteElement.html", "classsil_1_1misc_1_1SignedDiscreteElement" ]
-      ] ],
-      [ "multidomains", "namespacesil_1_1multidomains.html", [
-        [ "BoundaryDomain", "namespacesil_1_1multidomains.html#structsil_1_1multidomains_1_1BoundaryDomain", "namespacesil_1_1multidomains_structsil_1_1multidomains_1_1BoundaryDomain_dup" ],
-        [ "BoundaryRule", "classsil_1_1multidomains_1_1BoundaryRule.html", "classsil_1_1multidomains_1_1BoundaryRule" ],
-        [ "Connection", "structsil_1_1multidomains_1_1Connection.html", "structsil_1_1multidomains_1_1Connection" ],
-        [ "DomainData", "namespacesil_1_1multidomains.html#structsil_1_1multidomains_1_1DomainData", "namespacesil_1_1multidomains_structsil_1_1multidomains_1_1DomainData_dup" ],
-        [ "DomainExecution", "classsil_1_1multidomains_1_1DomainExecution.html", "classsil_1_1multidomains_1_1DomainExecution" ],
-        [ "DomainReference", "structsil_1_1multidomains_1_1DomainReference.html", "structsil_1_1multidomains_1_1DomainReference" ],
-        [ "Face", "structsil_1_1multidomains_1_1Face.html", "structsil_1_1multidomains_1_1Face" ],
-        [ "FaceRule", "structsil_1_1multidomains_1_1FaceRule.html", "structsil_1_1multidomains_1_1FaceRule" ],
-        [ "IndexedScalarField", "structsil_1_1multidomains_1_1IndexedScalarField.html", "structsil_1_1multidomains_1_1IndexedScalarField" ],
-        [ "Multidomain", "classsil_1_1multidomains_1_1Multidomain.html", "classsil_1_1multidomains_1_1Multidomain" ],
-        [ "MultidomainOperator", "classsil_1_1multidomains_1_1MultidomainOperator.html", "classsil_1_1multidomains_1_1MultidomainOperator" ],
-        [ "Topology", "classsil_1_1multidomains_1_1Topology.html", "classsil_1_1multidomains_1_1Topology" ]
       ] ],
       [ "tensor", "namespacesil_1_1tensor.html", [
         [ "ClampExtrapolationRule", "structsil_1_1tensor_1_1ClampExtrapolationRule.html", "structsil_1_1tensor_1_1ClampExtrapolationRule" ],

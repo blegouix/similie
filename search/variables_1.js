@@ -6,5 +6,5 @@ var searchData=
   ['are_5fdifferent_5fcharacters_5fv_3',['are_different_characters_v',['../namespacesil_1_1tensor.html#a7f82dfccc78dc4f1dabf64f94f922e99',1,'sil::tensor']]],
   ['are_5fsame_5fcharacters_5fv_4',['are_same_characters_v',['../namespacesil_1_1tensor.html#a2e6798d76f9c9ff66e5be7fe70655858',1,'sil::tensor']]],
   ['arguments_5',['arguments',['../namespaceelectrodynamics.html#af2779b654efe5bdbc24f466bb07d12d9',1,'electrodynamics.arguments'],['../namespacemagnetodynamics.html#a06a4a66a412cf6118a69498f24ce71c1',1,'magnetodynamics.arguments']]],
-  ['axis_6',['axis',['../structsil_1_1multidomains_1_1Face.html#a80d3cf81ec925528ebcbcbd0ba0cac26',1,'sil::multidomains::Face']]]
+  ['axis_6',['axis',['../structsil_1_1domain__decomposition_1_1Face.html#a02fefa2e24426064ff8fe5837c60d8a7',1,'sil::domain_decomposition::Face']]]
 ];

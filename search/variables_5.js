@@ -8,5 +8,5 @@ var searchData=
   ['electromagnetic_5',['electromagnetic',['../classsimilie_1_1physics_1_1CoupledFluidElectromagnetism.html#a8e4c7fd1bf4c4f43ce96ef7dfae7a1c7',1,'similie::physics::CoupledFluidElectromagnetism::State']]],
   ['evolution_6',['evolution',['../classnavier__stokes__fourier_1_1NavierStokesFourier.html#aa9bc4a2a07face17bf2e7a12d0beab4c',1,'navier_stokes_fourier::NavierStokesFourier']]],
   ['exterior_5fvalue_7',['exterior_value',['../structsil_1_1tensor_1_1ConstantScalarExtrapolationRule.html#a59700f6e32d3df765f6254cf89256171',1,'sil::tensor::ConstantScalarExtrapolationRule']]],
-  ['external_8',['external',['../structsil_1_1multidomains_1_1FaceRule.html#a2c77e9531f2b72f9abfef0108ae0f6d1',1,'sil::multidomains::FaceRule']]]
+  ['external_8',['external',['../structsil_1_1domain__decomposition_1_1FaceRule.html#a103aff79bb68c099d1fba4abcb98dba6',1,'sil::domain_decomposition::FaceRule']]]
 ];

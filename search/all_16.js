@@ -5,7 +5,7 @@ var searchData=
   ['uncharacterize_5ftensor_2',['uncharacterize_tensor',['../namespacesil_1_1tensor.html#aa213484abeb1be3d67aadd241c49042c',1,'sil::tensor']]],
   ['uncharacterize_5ftensor_5ft_3',['uncharacterize_tensor_t',['../namespacesil_1_1tensor.html#af044abf8628054dbcd228a1922c6837b',1,'sil::tensor']]],
   ['uncompress_4',['uncompress',['../namespacesil_1_1tensor.html#a840cd6d6e899ab549fbfcc3fa88bede9',1,'sil::tensor']]],
-  ['unconnected_5',['UNCONNECTED',['../structsil_1_1multidomains_1_1Connection.html#a574efbf3b438894b9cfc2b95cb333bcb',1,'sil::multidomains::Connection']]],
+  ['unconnected_5',['UNCONNECTED',['../structsil_1_1domain__decomposition_1_1Connection.html#a445cbeb9d738f4ab6df6ff16b72c418b',1,'sil::domain_decomposition::Connection']]],
   ['unmanaged_5fmatrix_5fview_5ft_6',['unmanaged_matrix_view_t',['../namespacesil_1_1misc_1_1math.html#af498e338bc880a7473c4bcf3ead5d5f8',1,'sil::misc::math']]],
   ['unmanaged_5fvector_5fview_5ft_7',['unmanaged_vector_view_t',['../namespacesil_1_1misc_1_1math.html#a0904c4d4494ab3d38f4fa9493e074f39',1,'sil::misc::math']]],
   ['upper_8',['Upper',['../namespacesil_1_1tensor.html#ad993f3187ddc48e2bb85aac2f9bf7e5ca19de5b94f7b83900d4b296d9fa491aec',1,'sil::tensor']]],

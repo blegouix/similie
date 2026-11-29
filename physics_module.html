@@ -151,7 +151,7 @@ Potential flow</h1>
 \nabla\cdot(\rho\mathbf v)=0.
 \]
 </p>
-<p>The ONELAB example binds these physics to each structured patch, puts density in the constitutive Hodge flux, and solves a scalar multidomain Laplacian. Circulation is represented by a jump in potential across the wake cut. The <a class="el" href="onelab_potential_flow_example.html">ONELAB potential flow example</a> describes the boundary conditions, circulation response solve, and Gmsh exports.</p>
+<p>The ONELAB example binds these physics to each structured patch, puts density in the constitutive Hodge flux, and solves a scalar Laplacian on decomposed domains. Circulation is represented by a jump in potential across the wake cut. The <a class="el" href="onelab_potential_flow_example.html">ONELAB potential flow example</a> describes the boundary conditions, circulation response solve, and Gmsh exports.</p>
 <h1><a class="anchor" id="autotoc_md38"></a>
 Magnetostatics</h1>
 <p>For magnetic vector potential \(A\), induction \(B\), current density \(j\), and permeability \(\mu\), <code>magnetostatics::LinearMagnetostaticsHamiltonian</code> implements</p>
