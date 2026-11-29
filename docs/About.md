@@ -26,7 +26,7 @@ run tests
 Should detect the presence of a GPU, build the corresponding docker image, compile Similie with `g++` or `nvcc` and run the tests.
 
 ## Near-horizon roadmap
-                                                                                                                                                                                                                 - Generalize reduction/reconstruction operators to support higher order methods (splines...).
+- Generalize reduction/reconstruction operators to support higher order methods (splines...).
 - Generalize domain decomposition to non-trivial cases (interpolation at the interfaces).
 - Build an example for NASA Stage 67 case.
 - Build demonstrators for turbomachinery and tokamak/stellerator.
