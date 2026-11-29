@@ -34,7 +34,7 @@ Should detect the presence of a GPU, build the corresponding docker image, compi
 ## Long-term roadmap
 
 - Build cases for geometrodynamics.
-- Improve the physics module to properly formalism any kind of *classical* gauge theories.
+- Improve the physics module to properly formalize any kind of *classical* gauge theories.
 - Support quantum physics.
 
 ## Contact
