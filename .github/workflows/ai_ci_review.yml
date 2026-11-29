@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: 2026 Baptiste Legouix
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# AI-GENERATED
+
+name: AI CI review
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - name: Check out the selected commit
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ github.sha }}
+        submodules: recursive
+        persist-credentials: false
+
+    - name: Collect CI evidence for this commit
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        evidence="$RUNNER_TEMP/ci-review-evidence"
+        python3 .github/ci-review/collect_evidence.py "$evidence"
+        {
+          cat .github/ci-review/CI-AGENT.md
+          printf '\nReviewed commit: `%s`\nEvidence directory: `%s`\n' "$GITHUB_SHA" "$evidence"
+        } > "$RUNNER_TEMP/ci-review-prompt.md"
+
+    - name: Review with Codex
+      uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+      with:
+        openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+        prompt-file: ${{ runner.temp }}/ci-review-prompt.md
+        output-file: ${{ runner.temp }}/ci-review-report.md
+        model: gpt-6.2-sol
+        effort: high
+        permission-profile: ':read-only'
+        # The completed turn event includes Codex's token usage in the job log.
+        codex-args: '["--json"]'
+
+    - name: Publish the review
+      run: |
+        report="$RUNNER_TEMP/ci-review-report.md"
+        cat "$report" >> "$GITHUB_STEP_SUMMARY"
+        marker=$(openssl rand -hex 24)
+        printf '::stop-commands::%s\n' "$marker"
+        cat "$report"
+        printf '\n::%s::\n' "$marker"
+
+    - name: Save the detailed report
+      uses: actions/upload-artifact@v7
+      with:
+        name: ci-review-${{ github.sha }}
+        path: |
+          ${{ runner.temp }}/ci-review-report.md
+          ${{ runner.temp }}/ci-review-evidence/index.json
+        if-no-files-found: error
