@@ -152,8 +152,8 @@ and dual rules.
 `NaturalScalarExtrapolationRule` continues the slope from the nearest two
 nodes, while `PrescribedScalarExtrapolationRule` returns a given exterior
 value. Supplying an exterior sampling rule does not itself constrain stored
-boundary unknowns; the multidomain scalar assembler also prescribes those
-nodal rows. Physical normal flux conditions are imposed on the dual flux,
+boundary unknowns; the scalar assembler for domain decomposition also
+prescribes those nodal rows. Physical normal flux conditions are imposed on the dual flux,
 separately from continuation of the primal scalar field.
 
 The pointwise `Coboundary` and `Codifferential` APIs accept evaluators, allowing

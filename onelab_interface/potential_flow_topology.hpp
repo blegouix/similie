@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include <similie/multidomains/multidomains.hpp>
+#include <similie/domain_decomposition/domain_decomposition.hpp>
 #include <similie/physics/hamilton_equations.hpp>
 #include <similie/physics/scalar_field/scalar_field_with_power_coupling.hpp>
 #include <similie/tensor/tensor_indices/full_tensor.hpp>
@@ -52,19 +52,19 @@ using PotentialFlowPhysics = physics::HamiltonEquations<FreeScalarFieldHamiltoni
  */
 template <class Fields, class Positions>
 auto bind_potential_flow_domains(
-        sil::multidomains::Topology<2> topology,
+        sil::domain_decomposition::Topology<2> topology,
         Fields const& fields,
         Positions const& positions,
         PotentialFlowPhysics physics)
 {
     if (fields.size() != positions.size() || fields.size() != topology.domain_count())
         throw std::invalid_argument("potential-flow domain data does not match topology");
-    std::vector<
-            decltype(sil::multidomains::domain_data(fields.front(), positions.front(), physics))>
+    std::vector<decltype(sil::domain_decomposition::
+                                 domain_data(fields.front(), positions.front(), physics))>
             data;
     data.reserve(fields.size());
     for (std::size_t id = 0; id < fields.size(); ++id)
-        data.push_back(sil::multidomains::domain_data(fields[id], positions[id], physics));
-    return sil::multidomains::Multidomain(std::move(topology), std::move(data));
+        data.push_back(sil::domain_decomposition::domain_data(fields[id], positions[id], physics));
+    return sil::domain_decomposition::DomainDecomposition(std::move(topology), std::move(data));
 }
 } // namespace similie::onelab_interface::potential_flow_onelab

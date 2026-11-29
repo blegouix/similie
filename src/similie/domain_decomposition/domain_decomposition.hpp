@@ -4,6 +4,6 @@
 
 #pragma once
 
-#include "multidomain.hpp"
-#include "multidomain_operator.hpp"
+#include "decomposition.hpp"
+#include "domain_decomposition_operator.hpp"
 #include "topology.hpp"

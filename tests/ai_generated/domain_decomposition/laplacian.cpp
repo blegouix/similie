@@ -6,8 +6,8 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <similie/multidomains/differential_operator.hpp>
-#include <similie/multidomains/laplacian.hpp>
+#include <similie/domain_decomposition/differential_operator.hpp>
+#include <similie/domain_decomposition/laplacian.hpp>
 
 namespace {
 template <
@@ -22,7 +22,7 @@ using CachedHodgeStar = sil::exterior::StagedOperator<
 }
 
 namespace {
-namespace md = sil::multidomains;
+namespace dd = sil::domain_decomposition;
 namespace solvers = similie::solvers;
 using sil::tensor::BoundarySide;
 struct X
@@ -43,9 +43,9 @@ struct Physics
 {
     double diffusivity = 1.0;
 };
-md::Topology<1> split_graph()
+dd::Topology<1> split_graph()
 {
-    md::Topology<1> graph(2);
+    dd::Topology<1> graph(2);
     std::size_t const wall = graph.add_boundary({sil::tensor::NaturalScalarExtrapolationRule {}});
     graph.connect({0, 0, BoundarySide::Upper}, {1, 0, BoundarySide::Lower}, false, 1.0, 2.5);
     graph.connect_boundary({0, 0, BoundarySide::Lower}, wall);
@@ -144,23 +144,24 @@ void check_split(bool normalize, double jump_scale = 1.0)
             second_ids("second_device_ids", 64);
     Kokkos::deep_copy(first_ids, first_numbering);
     Kokkos::deep_copy(second_ids, second_numbering);
-    sil::multidomains::IndexedScalarField<GridX> const first {first_grid, first_ids.data()},
+    sil::domain_decomposition::IndexedScalarField<GridX> const first {first_grid, first_ids.data()},
             second {second_grid, second_ids.data()};
-    md::Multidomain const domains(
+    dd::DomainDecomposition const domains(
             split_graph(),
             std::vector {
-                    md::domain_data(first, sil::tensor::Tensor(first_device), Physics {}),
-                    md::domain_data(second, sil::tensor::Tensor(second_device), Physics {})});
+                    dd::domain_data(first, sil::tensor::Tensor(first_device), Physics {}),
+                    dd::domain_data(second, sil::tensor::Tensor(second_device), Physics {})});
     auto const coefficient = [](Physics physics) { return physics.diffusivity; };
-    auto const assembled = sil::multidomains::assemble_multidomain_laplacian<Direction>(
-            Kokkos::DefaultExecutionSpace {},
-            domains,
-            128,
-            coefficient,
-            jump_scale,
-            normalize);
+    auto const assembled
+            = sil::domain_decomposition::assemble_domain_decomposition_laplacian<Direction>(
+                    Kokkos::DefaultExecutionSpace {},
+                    domains,
+                    128,
+                    coefficient,
+                    jump_scale,
+                    normalize);
     Kokkos::View<double**> const reused_rhs
-            = sil::multidomains::assemble_multidomain_laplacian_rhs<Direction>(
+            = sil::domain_decomposition::assemble_domain_decomposition_laplacian_rhs<Direction>(
                     Kokkos::DefaultExecutionSpace {},
                     domains,
                     assembled,
@@ -168,13 +169,14 @@ void check_split(bool normalize, double jump_scale = 1.0)
                     3.0 * jump_scale);
     auto const host_reused_rhs
             = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), reused_rhs);
-    auto const reassembled = sil::multidomains::assemble_multidomain_laplacian<Direction>(
-            Kokkos::DefaultExecutionSpace {},
-            domains,
-            128,
-            coefficient,
-            3.0 * jump_scale,
-            normalize);
+    auto const reassembled
+            = sil::domain_decomposition::assemble_domain_decomposition_laplacian<Direction>(
+                    Kokkos::DefaultExecutionSpace {},
+                    domains,
+                    128,
+                    coefficient,
+                    3.0 * jump_scale,
+                    normalize);
     auto const host_reassembled_rhs
             = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), reassembled.rhs);
     for (std::size_t row = 0; row < 128; ++row)
@@ -211,15 +213,15 @@ void check_split(bool normalize, double jump_scale = 1.0)
         Kokkos::deep_copy(input, host_input);
         apply_matrix(assembled.matrix, input, applied);
         auto const sampled = domains.transform_data([&](std::size_t, auto const& data) {
-            return md::domain_data(SampledField(data.field, input), data.geometry, data.physics);
+            return dd::domain_data(SampledField(data.field, input), data.geometry, data.physics);
         });
-        auto const flux_domains
-                = sil::multidomains::make_laplacian_flux_domains<Direction>(sampled, coefficient);
-        md::DomainExecution<Kokkos::DefaultExecutionSpace>
+        auto const flux_domains = sil::domain_decomposition::make_laplacian_flux_domains<
+                Direction>(sampled, coefficient);
+        dd::DomainExecution<Kokkos::DefaultExecutionSpace>
                 partitions(Kokkos::DefaultExecutionSpace {}, domains.domain_count());
         partitions.for_each([&](std::size_t id, Kokkos::DefaultExecutionSpace const& stream) {
-            auto const flux = flux_domains.template field<md::FieldRole::Flux>(id);
-            auto const dual = flux_domains.template extrapolation_rules<md::FieldRole::Flux>(id);
+            auto const flux = flux_domains.template field<dd::FieldRole::Flux>(id);
+            auto const dual = flux_domains.template extrapolation_rules<dd::FieldRole::Flux>(id);
             evaluate_rows<Direction>(stream, domains.field(id), flux, dual, direct);
         });
         partitions.fence();
@@ -229,15 +231,15 @@ void check_split(bool normalize, double jump_scale = 1.0)
             EXPECT_NEAR(host_applied(i, 0) - rhs(i, 0), host_direct(i, 0), 1.e-11);
     }
 }
-TEST(MultidomainsLaplacian, DecInterfaceJump)
+TEST(DomainDecompositionLaplacian, DecInterfaceJump)
 {
     check_split(false);
 }
-TEST(MultidomainsLaplacian, NormalizedDecInterfaceJump)
+TEST(DomainDecompositionLaplacian, NormalizedDecInterfaceJump)
 {
     check_split(true);
 }
-TEST(MultidomainsLaplacian, MatrixIndependentOfLargeInterfaceJump)
+TEST(DomainDecompositionLaplacian, MatrixIndependentOfLargeInterfaceJump)
 {
     // F(e)-F(0) loses unit coefficients at this scale. Native stencil
     // composition must retain A independently of the inhomogeneous load.
@@ -245,13 +247,13 @@ TEST(MultidomainsLaplacian, MatrixIndependentOfLargeInterfaceJump)
 }
 
 template <class Index, class... Dimensions>
-struct IndexedTestField : md::IndexedScalarField<Dimensions...>
+struct IndexedTestField : dd::IndexedScalarField<Dimensions...>
 {
     using component_type = Index;
     using indices_domain_t = ddc::DiscreteDomain<Index>;
     using discrete_domain_type = ddc::DiscreteDomain<Dimensions..., Index>;
-    explicit IndexedTestField(md::IndexedScalarField<Dimensions...> field)
-        : md::IndexedScalarField<Dimensions...>(field)
+    explicit IndexedTestField(dd::IndexedScalarField<Dimensions...> field)
+        : dd::IndexedScalarField<Dimensions...>(field)
     {
     }
     KOKKOS_FUNCTION indices_domain_t indices_domain() const
@@ -262,7 +264,7 @@ struct IndexedTestField : md::IndexedScalarField<Dimensions...>
     KOKKOS_FUNCTION std::size_t global_index(Element elem, Component component) const
     {
         return Index::mem_size()
-                       * md::IndexedScalarField<Dimensions...>::global_index(elem, component)
+                       * dd::IndexedScalarField<Dimensions...>::global_index(elem, component)
                + component.template uid<Index>();
     }
 };
@@ -291,10 +293,10 @@ struct ScalarCoboundaryStencil
     }
 };
 
-TEST(MultidomainsDifferentialOperator, RectangularCoboundaryAcrossInterface)
+TEST(DomainDecompositionDifferentialOperator, RectangularCoboundaryAcrossInterface)
 {
     using Direction = sil::tensor::Covariant<sil::tensor::TensorNaturalIndex<X, Y>>;
-    md::Topology<2> topology(2);
+    dd::Topology<2> topology(2);
     topology.connect({0, 0, BoundarySide::Upper}, {1, 0, BoundarySide::Lower}, false, 1.0, 2.5);
     topology.connect({1, 0, BoundarySide::Upper}, {0, 0, BoundarySide::Lower}, false);
     std::size_t const wall = topology.add_boundary({});
@@ -311,34 +313,34 @@ TEST(MultidomainsDifferentialOperator, RectangularCoboundaryAcrossInterface)
     }
     Kokkos::deep_copy(indices_a, host_a);
     Kokkos::deep_copy(indices_b, host_b);
-    md::IndexedScalarField<GridX, GridY> const
+    dd::IndexedScalarField<GridX, GridY> const
             first {{ddc::DiscreteElement<GridX, GridY>(10, 5),
                     ddc::DiscreteVector<GridX, GridY>(3, 2)},
                    indices_a.data()},
             second {{ddc::DiscreteElement<GridX, GridY>(20, 5),
                      ddc::DiscreteVector<GridX, GridY>(3, 2)},
                     indices_b.data()};
-    md::Multidomain const
+    dd::DomainDecomposition const
             domains(topology,
                     std::
-                            vector {md::domain_data(first, first, Physics {}),
-                                    md::domain_data(second, second, Physics {})});
-    auto const operations = md::make_multidomain_operator(
+                            vector {dd::domain_data(first, first, Physics {}),
+                                    dd::domain_data(second, second, Physics {})});
+    auto const operations = dd::make_domain_decomposition_operator(
             domains,
             sil::exterior::
-                    Coboundary<Direction, md::IndexedScalarField<GridX, GridY>::component_type> {});
-    md::Multidomain const output_domains(
+                    Coboundary<Direction, dd::IndexedScalarField<GridX, GridY>::component_type> {});
+    dd::DomainDecomposition const output_domains(
             topology,
             std::
-                    vector {md::domain_data(
+                    vector {dd::domain_data(
                                     IndexedTestField<Direction, GridX, GridY>(first),
                                     first,
                                     Physics {}),
-                            md::domain_data(
+                            dd::domain_data(
                                     IndexedTestField<Direction, GridX, GridY>(second),
                                     second,
                                     Physics {})});
-    auto const assembled = md::assemble_multidomain_differential_operator<2>(
+    auto const assembled = dd::assemble_domain_decomposition_differential_operator<2>(
             Kokkos::DefaultExecutionSpace {},
             output_domains,
             domains,
@@ -384,9 +386,9 @@ void launch_value(
             Kokkos::RangePolicy(exec, 0, 1),
             KOKKOS_LAMBDA(int) { values(index) = index + 1; });
 }
-TEST(MultidomainsLaplacian, OneExecutionInstancePerPhysicalDomain)
+TEST(DomainDecompositionLaplacian, OneExecutionInstancePerPhysicalDomain)
 {
-    md::DomainExecution<Kokkos::DefaultExecutionSpace>
+    dd::DomainExecution<Kokkos::DefaultExecutionSpace>
             execution(Kokkos::DefaultExecutionSpace {}, 2);
 #if defined(KOKKOS_ENABLE_CUDA)
     EXPECT_NE(execution.space(0).cuda_stream(), execution.space(1).cuda_stream());
@@ -425,9 +427,9 @@ struct ScaledDomainOperator
                 KOKKOS_LAMBDA(int i) { output(i) = factor * input(i); });
     }
 };
-TEST(Multidomains, GenericOperatorDispatch)
+TEST(DomainDecomposition, GenericOperatorDispatch)
 {
-    md::MultidomainOperator const operation(std::vector<ScaledDomainOperator> {{2}, {7}});
+    dd::DomainDecompositionOperator const operation(std::vector<ScaledDomainOperator> {{2}, {7}});
     EXPECT_EQ(operation.value(0, 3), 6);
     EXPECT_EQ(operation.value(1, 3), 21);
     EXPECT_THROW(operation.value(2, 3), std::out_of_range);
@@ -505,8 +507,9 @@ void check_2d(
     ddc::parallel_deepcopy(device_potential, host_potential);
     Kokkos::View<std::size_t*> device_ids("device_ids", 25);
     Kokkos::deep_copy(device_ids, ids);
-    sil::multidomains::IndexedScalarField<GridX, GridY> const field {grid, device_ids.data()};
-    md::Topology<2> graph(1);
+    sil::domain_decomposition::IndexedScalarField<GridX, GridY> const
+            field {grid, device_ids.data()};
+    dd::Topology<2> graph(1);
     std::size_t const wall = graph.add_boundary({sil::tensor::NaturalScalarExtrapolationRule {}});
     std::size_t const value
             = graph.add_boundary({sil::tensor::PrescribedScalarExtrapolationRule {7.0}});
@@ -517,14 +520,15 @@ void check_2d(
     graph.connect_boundary({0, 0, BoundarySide::Upper}, wall);
     graph.connect_boundary({0, 1, BoundarySide::Lower}, bottom);
     graph.connect_boundary({0, 1, BoundarySide::Upper}, value);
-    md::Multidomain const domains(
+    dd::DomainDecomposition const domains(
             graph,
-            std::vector {md::domain_data(field, sil::tensor::Tensor(device_position), Physics {})});
+            std::vector {dd::domain_data(field, sil::tensor::Tensor(device_position), Physics {})});
     auto const coefficient = [](Physics physics) { return physics.diffusivity; };
-    auto const system = sil::multidomains::assemble_multidomain_laplacian<
+    auto const system = sil::domain_decomposition::assemble_domain_decomposition_laplacian<
             Direction>(Kokkos::DefaultExecutionSpace {}, domains, 25, coefficient, 1.0, false);
-    Kokkos::View<double**> const reused_rhs = sil::multidomains::assemble_multidomain_laplacian_rhs<
-            Direction>(Kokkos::DefaultExecutionSpace {}, domains, system, coefficient);
+    Kokkos::View<double**> const reused_rhs
+            = sil::domain_decomposition::assemble_domain_decomposition_laplacian_rhs<
+                    Direction>(Kokkos::DefaultExecutionSpace {}, domains, system, coefficient);
     auto const host_reused_rhs
             = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), reused_rhs);
     auto const host_original_rhs
@@ -617,7 +621,7 @@ void check_2d(
         EXPECT_NEAR(result(0), 0.0, 1.e-10);
     }
 }
-TEST(MultidomainsLaplacian, SkewGridAnalyticLaplacianUnderRefinement)
+TEST(DomainDecompositionLaplacian, SkewGridAnalyticLaplacianUnderRefinement)
 {
     for (double spacing : {1.0, 0.5, 0.25})
         for (double shear : {-0.7, 0.3, 1.0})
@@ -631,14 +635,14 @@ struct GridZ
 {
     using continuous_dimension_type = Z;
 };
-TEST(MultidomainsLaplacian, ConstantPhysicalGradientOnWarpedCells)
+TEST(DomainDecompositionLaplacian, ConstantPhysicalGradientOnWarpedCells)
 {
     for (double spacing : {1.0, 0.5, 0.25})
         for (double warp : {-0.1, 0.3})
             check_2d(0.3, 0.0, 0.37, spacing, 2, warp);
 }
 
-TEST(MultidomainsLaplacian, ThreeDimensionalSkewGrid)
+TEST(DomainDecompositionLaplacian, ThreeDimensionalSkewGrid)
 {
     using Direction = sil::tensor::Covariant<sil::tensor::TensorNaturalIndex<X, Y, Z>>;
     using Position = sil::tensor::Contravariant<sil::tensor::TensorNaturalIndex<X, Y, Z>>;
@@ -670,24 +674,25 @@ TEST(MultidomainsLaplacian, ThreeDimensionalSkewGrid)
     ddc::parallel_deepcopy(device_position, host_position);
     Kokkos::View<std::size_t*> device_ids("ids", 125);
     Kokkos::deep_copy(device_ids, ids);
-    sil::multidomains::IndexedScalarField<GridX, GridY, GridZ> const
+    sil::domain_decomposition::IndexedScalarField<GridX, GridY, GridZ> const
             field {grid, device_ids.data()};
-    md::Topology<3> graph(1);
+    dd::Topology<3> graph(1);
     std::size_t const wall = graph.add_boundary({sil::tensor::NaturalScalarExtrapolationRule {}});
     for (std::size_t axis = 0; axis < 3; ++axis) {
         graph.connect_boundary({0, axis, BoundarySide::Lower}, wall);
         graph.connect_boundary({0, axis, BoundarySide::Upper}, wall);
     }
-    md::Multidomain const domains(
+    dd::DomainDecomposition const domains(
             graph,
-            std::vector {md::domain_data(field, sil::tensor::Tensor(device_position), Physics {})});
-    auto const system = sil::multidomains::assemble_multidomain_laplacian<Direction>(
-            Kokkos::DefaultExecutionSpace {},
-            domains,
-            125,
-            [](Physics physics) { return physics.diffusivity; },
-            1.0,
-            false);
+            std::vector {dd::domain_data(field, sil::tensor::Tensor(device_position), Physics {})});
+    auto const system
+            = sil::domain_decomposition::assemble_domain_decomposition_laplacian<Direction>(
+                    Kokkos::DefaultExecutionSpace {},
+                    domains,
+                    125,
+                    [](Physics physics) { return physics.diffusivity; },
+                    1.0,
+                    false);
     Kokkos::View<double**> input("input", 125, 1), output("output", 125, 1);
     Kokkos::deep_copy(input, input_host);
     apply_matrix(system.matrix, input, output);
@@ -697,21 +702,21 @@ TEST(MultidomainsLaplacian, ThreeDimensionalSkewGrid)
             for (std::size_t k = 1; k < 4; ++k)
                 EXPECT_NEAR(result(25 * i + 5 * j + k, 0), -6.0, 1.e-10);
 }
-TEST(MultidomainsLaplacian, DecAxialStencilAndDirichlet)
+TEST(DomainDecompositionLaplacian, DecAxialStencilAndDirichlet)
 {
     check_2d(0.0, 0.0);
 }
-TEST(MultidomainsLaplacian, MappedDecAgreesWithStagedHodgeLaplacian)
+TEST(DomainDecompositionLaplacian, MappedDecAgreesWithStagedHodgeLaplacian)
 {
     check_2d(0.3, 0.0);
 }
-TEST(MultidomainsLaplacian, PrescribedDualCochainFlux)
+TEST(DomainDecompositionLaplacian, PrescribedDualCochainFlux)
 {
     check_2d(0.0, 1.0);
 }
 } // namespace
 
-TEST(MultidomainsLaplacian, RotatedDecAxialStencil)
+TEST(DomainDecompositionLaplacian, RotatedDecAxialStencil)
 {
     // Include a quarter turn: Cartesian diagonal projections then vanish,
     // although the cell Jacobian and the DEC Hodge star remain nonsingular.

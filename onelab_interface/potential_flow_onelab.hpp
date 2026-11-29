@@ -19,8 +19,8 @@
 
 #include <ddc/ddc.hpp>
 
+#include <similie/domain_decomposition/laplacian.hpp>
 #include <similie/exterior/integration/integration.hpp>
-#include <similie/multidomains/laplacian.hpp>
 #include <similie/physics/hamilton_equations.hpp>
 #include <similie/physics/scalar_field/scalar_field_with_power_coupling.hpp>
 
@@ -157,7 +157,7 @@ PotentialFlowSamples sample_potential_flow_field(
     Kokkos::View<double* [2]> differences("potential_differences", potential.size());
     Kokkos::View<double* [4]> cell_values("potential_cell_values", potential.size());
     auto const domains = bind_domains(fields);
-    sil::multidomains::DomainExecution<Kokkos::DefaultExecutionSpace>
+    sil::domain_decomposition::DomainExecution<Kokkos::DefaultExecutionSpace>
             partitions(Kokkos::DefaultExecutionSpace {}, domains.domain_count());
     partitions.for_each([&](std::size_t id, Kokkos::DefaultExecutionSpace const& stream) {
         fill_potential_patch(stream, fields[id], values, ring_nodes);
@@ -360,7 +360,7 @@ inline Result run(
         side_cells.push_back((side_start[(id + 1) % side_start.size()] + ni - side_start[id]) % ni);
     std::size_t const cut_cell_i = (cut_node_i + ni - 1) % ni;
     auto topology = [&](double prescribed_scale) {
-        sil::multidomains::Topology<2> graph(side_start.size());
+        sil::domain_decomposition::Topology<2> graph(side_start.size());
         std::size_t const wall
                 = graph.add_boundary({sil::tensor::NaturalScalarExtrapolationRule {}});
         std::size_t const upstream
@@ -430,7 +430,7 @@ inline Result run(
         Kokkos::deep_copy(device_indices.back(), mirror);
     }
     auto bind_indexed_domains = [&](double prescribed_scale) {
-        std::vector<sil::multidomains::IndexedScalarField<GridX, GridY>> fields;
+        std::vector<sil::domain_decomposition::IndexedScalarField<GridX, GridY>> fields;
         for (std::size_t side = 0; side < side_start.size(); ++side)
             fields.push_back({positions[side].non_indices_domain(), device_indices[side].data()});
         return bind_potential_flow_domains(
@@ -444,7 +444,7 @@ inline Result run(
     };
     auto const base_domains = bind_indexed_domains(1.0);
     solvers::AssembledLinearSystem const system
-            = sil::multidomains::assemble_multidomain_laplacian<GradientIndex>(
+            = sil::domain_decomposition::assemble_domain_decomposition_laplacian<GradientIndex>(
                     Kokkos::DefaultExecutionSpace {},
                     base_domains,
                     node_count,
@@ -452,7 +452,7 @@ inline Result run(
                     0.0);
     auto const response_domains = bind_indexed_domains(0.0);
     Kokkos::View<double**> const jump_rhs
-            = sil::multidomains::assemble_multidomain_laplacian_rhs<GradientIndex>(
+            = sil::domain_decomposition::assemble_domain_decomposition_laplacian_rhs<GradientIndex>(
                     Kokkos::DefaultExecutionSpace {},
                     response_domains,
                     system,

@@ -6,7 +6,7 @@
 
 #include <similie/tensor/extrapolation_basis.hpp>
 
-namespace sil::multidomains::detail {
+namespace sil::domain_decomposition::detail {
 // Expand native coefficient tensors into stored samples and independent sources.
 // Donor maps and affine jumps remain properties of the extrapolation policies.
 template <class Field, class Element, class Component, class Sample, class Constant>
@@ -212,4 +212,4 @@ KOKKOS_FUNCTION void visit_tensor_basis(
     } else
         sample(field, sil::tensor::detail::storage_element(element), component, weight);
 }
-} // namespace sil::multidomains::detail
+} // namespace sil::domain_decomposition::detail

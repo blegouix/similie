@@ -44,7 +44,7 @@ and coupling. Its spatial moment derivative is the identity, so
 \f]
 
 The ONELAB example binds these physics to each structured patch, puts density
-in the constitutive Hodge flux, and solves a scalar multidomain Laplacian.
+in the constitutive Hodge flux, and solves a scalar Laplacian on decomposed domains.
 Circulation is represented by a jump in potential across the wake cut. The
 \ref onelab_potential_flow_example "ONELAB potential flow example" describes
 the boundary conditions, circulation response solve, and Gmsh exports.

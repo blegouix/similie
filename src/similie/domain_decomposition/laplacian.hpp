@@ -8,10 +8,10 @@
 #include <similie/solvers/stencil_assembly.hpp>
 
 #include "differential_operator.hpp"
+#include "domain_decomposition.hpp"
 #include "indexed_scalar_field.hpp"
-#include "multidomains.hpp"
 
-namespace sil::multidomains {
+namespace sil::domain_decomposition {
 /** Bind lazy *d(phi) cochains, so dual topology rules enter the donor's DEC flux.
  * \important This operator and documentation is fully AI-generated.
  * Every physical node retains its primal field, Cartesian geometry and physics.
@@ -34,10 +34,12 @@ auto make_laplacian_flux_domains(
                         field,
                         domains.extrapolation_rules(id, jump_scale)),
                 data.geometry,
-                domains.template extrapolation_rules<sil::multidomains::FieldRole::Geometry>(id),
-                domains.template boundary_rules<sil::multidomains::FieldRole::Flux>(id),
+                domains.template extrapolation_rules<
+                        sil::domain_decomposition::FieldRole::Geometry>(id),
+                domains.template boundary_rules<sil::domain_decomposition::FieldRole::Flux>(id),
                 coefficient);
-        return sil::multidomains::domain_data(data.field, data.geometry, data.physics, flux);
+        return sil::domain_decomposition::
+                domain_data(data.field, data.geometry, data.physics, flux);
     });
 }
 
@@ -184,7 +186,7 @@ void assemble_laplacian_rows(
 {
     auto const flux_domains
             = make_laplacian_flux_domains<Direction>(domains, diffusivity, jump_scale);
-    auto const operation = make_multidomain_operator(
+    auto const operation = make_domain_decomposition_operator(
             domains,
             sil::exterior::Codifferential<Direction, Direction> {});
     operation.for_each(
@@ -219,7 +221,7 @@ void assemble_laplacian_rows(
  * mappings; prescribed values and interface jumps contribute separately to rhs.
  */
 template <class Direction, std::size_t ColumnCapacity = 0, class Domains, class Diffusivity>
-similie::solvers::AssembledLinearSystem assemble_multidomain_laplacian(
+similie::solvers::AssembledLinearSystem assemble_domain_decomposition_laplacian(
         Kokkos::DefaultExecutionSpace const& exec,
         Domains const& domains,
         std::size_t unknowns,
@@ -241,7 +243,7 @@ similie::solvers::AssembledLinearSystem assemble_multidomain_laplacian(
  * original system. Its row scaling is reused, including constrained nodal rows.
  */
 template <class Direction, std::size_t ColumnCapacity = 0, class Domains, class Diffusivity>
-Kokkos::View<double**> assemble_multidomain_laplacian_rhs(
+Kokkos::View<double**> assemble_domain_decomposition_laplacian_rhs(
         Kokkos::DefaultExecutionSpace const& exec,
         Domains const& domains,
         similie::solvers::AssembledLinearSystem const& matrix_system,
@@ -257,4 +259,4 @@ Kokkos::View<double**> assemble_multidomain_laplacian_rhs(
             false>(exec, system, domains, diffusivity, jump_scale);
     return system.finalize_rhs(exec, matrix_system.row_scales);
 }
-} // namespace sil::multidomains
+} // namespace sil::domain_decomposition

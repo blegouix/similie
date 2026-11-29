@@ -7,9 +7,9 @@
 #include <utility>
 #include <vector>
 
-#include "multidomain.hpp"
+#include "decomposition.hpp"
 
-namespace sil::multidomains {
+namespace sil::domain_decomposition {
 /** Dispatch any homogeneous collection of domain operators.
  * \important This operator and documentation is fully AI-generated.
  * Each entry retains its ordinary operator/value API. Batch application gives
@@ -18,12 +18,12 @@ namespace sil::multidomains {
  * provides a copyable local operator for pointwise evaluation in kernels.
  */
 template <class Operator>
-class MultidomainOperator
+class DomainDecompositionOperator
 {
     std::vector<Operator> m_operators;
 
 public:
-    explicit MultidomainOperator(std::vector<Operator> operators)
+    explicit DomainDecompositionOperator(std::vector<Operator> operators)
         : m_operators(std::move(operators))
     {
     }
@@ -68,14 +68,17 @@ public:
     }
 };
 template <class Operator>
-MultidomainOperator(std::vector<Operator>) -> MultidomainOperator<Operator>;
+DomainDecompositionOperator(std::vector<Operator>) -> DomainDecompositionOperator<Operator>;
 
 /** Replicate a local differential operator for each physical domain.
  * \important This operator and documentation is fully AI-generated.
  */
 template <class Domains, class Operator>
-MultidomainOperator<Operator> make_multidomain_operator(Domains const& domains, Operator operation)
+DomainDecompositionOperator<Operator> make_domain_decomposition_operator(
+        Domains const& domains,
+        Operator operation)
 {
-    return MultidomainOperator<Operator>(std::vector<Operator>(domains.domain_count(), operation));
+    return DomainDecompositionOperator<Operator>(
+            std::vector<Operator>(domains.domain_count(), operation));
 }
-} // namespace sil::multidomains
+} // namespace sil::domain_decomposition

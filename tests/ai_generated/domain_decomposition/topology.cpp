@@ -7,13 +7,13 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <similie/multidomains/multidomains.hpp>
-#include <similie/multidomains/stencil_composition.hpp>
+#include <similie/domain_decomposition/domain_decomposition.hpp>
+#include <similie/domain_decomposition/stencil_composition.hpp>
 #include <similie/tensor/tensor.hpp>
 #include <similie/tensor/tensor_indices/character.hpp>
 
 namespace {
-namespace md = sil::multidomains;
+namespace dd = sil::domain_decomposition;
 using sil::tensor::BoundarySide;
 struct X
 {
@@ -52,9 +52,9 @@ struct ScalarField
     }
 };
 
-md::Topology<1> graph(bool shared = false)
+dd::Topology<1> graph(bool shared = false)
 {
-    md::Topology<1> topology(2);
+    dd::Topology<1> topology(2);
     std::size_t const wall
             = topology.add_boundary({sil::tensor::NaturalScalarExtrapolationRule {}});
     std::size_t const prescribed
@@ -64,10 +64,10 @@ md::Topology<1> graph(bool shared = false)
     topology.connect_boundary({1, 0, BoundarySide::Lower}, prescribed);
     return topology;
 }
-TEST(Multidomains, RuntimeValidation)
+TEST(DomainDecomposition, RuntimeValidation)
 {
     EXPECT_NO_THROW(graph().validate());
-    md::Topology<1> incomplete(2);
+    dd::Topology<1> incomplete(2);
     EXPECT_THROW(incomplete.validate(), std::invalid_argument);
     EXPECT_THROW(
             incomplete.connect({0, 0, BoundarySide::Lower}, {0, 0, BoundarySide::Lower}),
@@ -90,12 +90,12 @@ TEST(Multidomains, RuntimeValidation)
     EXPECT_THROW(complete.validate(), std::invalid_argument);
 }
 
-TEST(Multidomains, RuntimeDomainCount)
+TEST(DomainDecomposition, RuntimeDomainCount)
 {
     for (std::size_t count : {3, 7}) {
-        md::Topology<1> topology(count);
+        dd::Topology<1> topology(count);
         std::vector<std::array<double, 3>> storage(count);
-        std::vector<md::DomainData<ScalarField<GridX>, ScalarField<GridX>, ScalarPhysics>> data;
+        std::vector<dd::DomainData<ScalarField<GridX>, ScalarField<GridX>, ScalarPhysics>> data;
         for (std::size_t id = 0; id < count; ++id) {
             topology.connect(
                     {id, 0, BoundarySide::Upper},
@@ -105,9 +105,9 @@ TEST(Multidomains, RuntimeDomainCount)
             ScalarField<GridX> const
                     field {{ddc::DiscreteElement<GridX>(10 * id), ddc::DiscreteVector<GridX>(3)},
                            storage[id].data()};
-            data.push_back(md::domain_data(field, field, ScalarPhysics {1.0}));
+            data.push_back(dd::domain_data(field, field, ScalarPhysics {1.0}));
         }
-        md::Multidomain const domains(topology, std::move(data));
+        dd::DomainDecomposition const domains(topology, std::move(data));
         EXPECT_EQ(domains.domain_count(), count);
         for (std::size_t id = 0; id < count; ++id)
             EXPECT_DOUBLE_EQ(
@@ -132,7 +132,7 @@ struct GridDimension
 template <std::size_t... Axis>
 void check_periodic_rank(std::index_sequence<Axis...>)
 {
-    md::Topology<sizeof...(Axis)> topology(1);
+    dd::Topology<sizeof...(Axis)> topology(1);
     for (std::size_t axis = 0; axis < sizeof...(Axis); ++axis)
         topology.connect({0, axis, BoundarySide::Lower}, {0, axis, BoundarySide::Upper}, false);
     std::size_t count = 1;
@@ -145,8 +145,8 @@ void check_periodic_rank(std::index_sequence<Axis...>)
             field {{ddc::DiscreteElement<GridDimension<Axis>...>((void(Axis), 0)...),
                     ddc::DiscreteVector<GridDimension<Axis>...>((void(Axis), 3)...)},
                    storage.data()};
-    md::Multidomain const
-            domains(topology, std::vector {md::domain_data(field, field, ScalarPhysics {1.0})});
+    dd::DomainDecomposition const
+            domains(topology, std::vector {dd::domain_data(field, field, ScalarPhysics {1.0})});
     auto const rules = domains.extrapolation_rules(0);
     ddc::DiscreteElement<GridDimension<Axis>...> exterior((void(Axis), 1)...);
     exterior.template uid<GridDimension<0>>() = std::size_t(-1);
@@ -174,25 +174,25 @@ void check_periodic_rank(std::index_sequence<Axis...>)
             expected);
 }
 
-TEST(Multidomains, PeriodicCorners2DAnd4D)
+TEST(DomainDecomposition, PeriodicCorners2DAnd4D)
 {
     check_periodic_rank(std::make_index_sequence<2> {});
     check_periodic_rank(std::make_index_sequence<4> {});
 }
 
 
-TEST(Multidomains, EntrySideAffineInverseAndPhysics)
+TEST(DomainDecomposition, EntrySideAffineInverseAndPhysics)
 {
     std::array<double, 3> a {1, 2, 3}, b {4, 5, 6};
     ScalarField<GridX> const
             first {{ddc::DiscreteElement<GridX>(10), ddc::DiscreteVector<GridX>(3)}, a.data()};
     ScalarField<GridX> const
             second {{ddc::DiscreteElement<GridX>(30), ddc::DiscreteVector<GridX>(3)}, b.data()};
-    md::Multidomain const
+    dd::DomainDecomposition const
             domains(graph(),
                     std::
-                            vector {md::domain_data(first, first, ScalarPhysics {2.0}),
-                                    md::domain_data(second, second, ScalarPhysics {4.0})});
+                            vector {dd::domain_data(first, first, ScalarPhysics {2.0}),
+                                    dd::domain_data(second, second, ScalarPhysics {4.0})});
     auto const rules_a = domains.extrapolation_rules(0);
     auto const rules_b = domains.extrapolation_rules(1);
     ddc::DiscreteElement<typename ScalarField<GridX>::component_type> const component(0);
@@ -202,17 +202,17 @@ TEST(Multidomains, EntrySideAffineInverseAndPhysics)
     EXPECT_DOUBLE_EQ(rules_b(second, ddc::DiscreteElement<GridX>(29)).mem(component), 7.0);
     EXPECT_DOUBLE_EQ(rules_a(first, ddc::DiscreteElement<GridX>(9)).mem(component), 0.0);
     EXPECT_DOUBLE_EQ(domains.data(0).physics.density, 2.0);
-    auto const flux = domains.extrapolation_rules<md::FieldRole::Flux>(0, 50.0);
+    auto const flux = domains.extrapolation_rules<dd::FieldRole::Flux>(0, 50.0);
     EXPECT_DOUBLE_EQ(flux(first, ddc::DiscreteElement<GridX>(13)).mem(component), 12.0);
-    md::Multidomain const
+    dd::DomainDecomposition const
             shared(graph(true),
                    std::
-                           vector {md::domain_data(first, first, ScalarPhysics {2.0}),
-                                   md::domain_data(second, second, ScalarPhysics {4.0})});
+                           vector {dd::domain_data(first, first, ScalarPhysics {2.0}),
+                                   dd::domain_data(second, second, ScalarPhysics {4.0})});
     EXPECT_DOUBLE_EQ(
             shared.extrapolation_rules(0)(first, ddc::DiscreteElement<GridX>(13)).mem(component),
             13.0);
-    auto const geometry = domains.extrapolation_rules<md::FieldRole::Geometry>(0, 50.0);
+    auto const geometry = domains.extrapolation_rules<dd::FieldRole::Geometry>(0, 50.0);
     EXPECT_DOUBLE_EQ(geometry(first, ddc::DiscreteElement<GridX>(13)).mem(component), 6.0);
     auto basis = [](auto const& donor, auto entry, auto) {
         return donor.non_indices_domain().front().template uid<GridX>() == 30
@@ -222,7 +222,7 @@ TEST(Multidomains, EntrySideAffineInverseAndPhysics)
     };
     auto evaluate_basis = [&](auto const& rules, auto const& field, auto sample, auto element) {
         double result = 0.0;
-        md::detail::visit_rule_basis(
+        dd::detail::visit_rule_basis(
                 rules,
                 field,
                 element,
@@ -251,11 +251,11 @@ void check_generated_rules_on_cuda()
             first {{ddc::DiscreteElement<GridX>(10), ddc::DiscreteVector<GridX>(3)}, a.data()};
     ScalarField<GridX> const
             second {{ddc::DiscreteElement<GridX>(30), ddc::DiscreteVector<GridX>(3)}, b.data()};
-    md::Multidomain const
+    dd::DomainDecomposition const
             domains(graph(),
                     std::
-                            vector {md::domain_data(first, first, ScalarPhysics {1.0}),
-                                    md::domain_data(second, second, ScalarPhysics {1.0})});
+                            vector {dd::domain_data(first, first, ScalarPhysics {1.0}),
+                                    dd::domain_data(second, second, ScalarPhysics {1.0})});
     auto const rules = domains.extrapolation_rules(0);
     auto const field = domains.field(0);
     Kokkos::parallel_for(
@@ -278,7 +278,7 @@ void check_generated_rules_on_cuda()
     EXPECT_DOUBLE_EQ(host(0), 11.0);
     EXPECT_DOUBLE_EQ(host(1), host(0));
 }
-TEST(Multidomains, GeneratedRulesOnCuda)
+TEST(DomainDecomposition, GeneratedRulesOnCuda)
 {
     check_generated_rules_on_cuda();
 }

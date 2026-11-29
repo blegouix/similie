@@ -13,7 +13,7 @@
 
 #include <similie/tensor/external_domain_extrapolation_rule.hpp>
 
-namespace sil::multidomains {
+namespace sil::domain_decomposition {
 
 /** A device-copyable choice of the scalar boundary policies.
  * \important This operator and documentation is fully AI-generated.
@@ -133,7 +133,7 @@ public:
     explicit Topology(std::size_t domains) : m_faces(domains)
     {
         if (domains == 0)
-            throw std::invalid_argument("a multidomain needs a physical domain");
+            throw std::invalid_argument("domain decomposition needs at least one physical domain");
     }
     std::size_t domain_count() const
     {
@@ -194,4 +194,4 @@ public:
                 throw std::invalid_argument("unconnected boundary node");
     }
 };
-} // namespace sil::multidomains
+} // namespace sil::domain_decomposition

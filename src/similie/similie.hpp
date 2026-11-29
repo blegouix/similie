@@ -25,8 +25,8 @@ namespace sil {
 #include <similie/solvers/minimize_strong_formulation_residual.hpp>
 
 #include "csr/csr.hpp"
+#include "domain_decomposition/domain_decomposition.hpp"
 #include "exterior/exterior.hpp"
 #include "mesher/mesher.hpp"
-#include "multidomains/multidomains.hpp"
 #include "tensor/tensor.hpp"
 #include "young_tableau/young_tableau.hpp"

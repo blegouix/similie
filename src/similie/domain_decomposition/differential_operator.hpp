@@ -9,10 +9,10 @@
 
 #include <similie/solvers/stencil_assembly.hpp>
 
-#include "multidomain_operator.hpp"
+#include "domain_decomposition_operator.hpp"
 #include "stencil_composition.hpp"
 
-namespace sil::multidomains {
+namespace sil::domain_decomposition {
 /** Spatial coordinates carried by differential stencil entries.
  * \important This documentation is fully AI-generated.
  * Relative coordinates encode offsets plus one: the center is at one.
@@ -49,7 +49,7 @@ void assemble_differential_rows(
     std::tuple<Operator, Input, Rules, StencilFactory> const
             bound(op, input, rules, stencil_factory);
     ddc::parallel_for_each(
-            "assemble_multidomain_differential_rows",
+            "assemble_domain_decomposition_differential_rows",
             stream,
             output.non_indices_domain(),
             KOKKOS_LAMBDA(typename Output::non_indices_domain_t::discrete_element_type elem) {
@@ -120,11 +120,11 @@ template <
         class InputDomains,
         class Operator,
         class StencilFactory>
-similie::solvers::AssembledLinearSystem assemble_multidomain_differential_operator(
+similie::solvers::AssembledLinearSystem assemble_domain_decomposition_differential_operator(
         Kokkos::DefaultExecutionSpace const& exec,
         OutputDomains const& output_domains,
         InputDomains const& input_domains,
-        MultidomainOperator<Operator> const& operators,
+        DomainDecompositionOperator<Operator> const& operators,
         StencilFactory stencil_factory,
         std::size_t rows,
         std::size_t columns,
@@ -150,4 +150,4 @@ similie::solvers::AssembledLinearSystem assemble_multidomain_differential_operat
             });
     return system.finalize(exec, normalize, true);
 }
-} // namespace sil::multidomains
+} // namespace sil::domain_decomposition

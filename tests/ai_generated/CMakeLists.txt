@@ -3,7 +3,7 @@
 # AI-GENERATED
 
 add_subdirectory(exterior)
-add_subdirectory(multidomains)
+add_subdirectory(domain_decomposition)
 add_subdirectory(physics)
 add_subdirectory(solvers)
 add_subdirectory(tensor)

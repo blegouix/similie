@@ -9,8 +9,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 ## Domain graph and field ownership
 
-`sil::multidomains::Topology<N>` describes the adjacency of aligned structured
-patches at runtime. Each physical patch owns its nodes and has one connection
+`sil::domain_decomposition::Topology<N>` describes the adjacency of aligned
+structured patches at runtime. Each physical patch owns its nodes and has one connection
 per lower or upper face of each logical axis. A connection points to another
 patch face or to a boundary node. `connect()` records the inverse relation on
 the other patch automatically. `validate()` requires every face to be connected.
@@ -33,8 +33,8 @@ ownership or identification. The potential flow example uses disjoint ownership.
 `IndexedScalarField` maps local nodes to those global numbers. The caller keeps
 its index allocation alive while kernels or assembly use it.
 
-`Multidomain` couples the topology to each patch's primal field, geometry,
-physics and optional flux field. `FieldRole` selects which field a boundary rule
+`DomainDecomposition` couples the topology to each patch's primal field,
+geometry, physics and optional flux field. `FieldRole` selects which field a boundary rule
 acts on. Physical boundaries can prescribe a scalar value, use natural or
 constant continuation, clamp, or set an exterior value. The default flux
 boundary is zero. `extrapolation_rules(id)` returns the ordinary tensor
@@ -47,15 +47,15 @@ patch and fences each partition at the end of a phase.
 ## Differential operators and assembly
 
 An exterior operator evaluates a local stencil with `value()` and a field value
-with `operator()`. `make_multidomain_operator(domains, operation)` copies a local
-operator to each physical patch; `MultidomainOperator<Operator>` forwards
+with `operator()`. `make_domain_decomposition_operator(domains, operation)`
+copies a local operator to each physical patch. `DomainDecompositionOperator<Operator>` forwards
 `value(id, ...)` and `operator()(id, ...)` to that patch's local operator and can
 run its bulk `operator()` over partitioned execution spaces. The caller supplies
 the local sampling rules and any geometry arguments required by the operator.
 Copy `operators[id]` into a device kernel for local pointwise calls. The
-assembly path in
-`multidomains/differential_operator.hpp` accepts a stencil factory that runs in
-device kernels and supplies the operator's `value()` arguments. It composes
+assembly path in `domain_decomposition/differential_operator.hpp` accepts a
+stencil factory that runs in device kernels and supplies the operator's
+`value()` arguments. It composes
 each local stencil coefficient with the input field's extrapolation basis,
 converting donor samples to global columns and prescribed values to a constant
 term. Output rows and input columns may have different component indices, as
@@ -104,11 +104,12 @@ struct ScalarCoboundaryStencil
     }
 };
 
-auto const operators = sil::multidomains::make_multidomain_operator(
+auto const operators = sil::domain_decomposition::make_domain_decomposition_operator(
         input_domains, sil::exterior::Coboundary<Direction, Scalar> {});
-auto const system = sil::multidomains::assemble_multidomain_differential_operator<2>(
-        exec, output_domains, input_domains, operators,
-        ScalarCoboundaryStencil {}, output_rows, input_columns);
+auto const system
+        = sil::domain_decomposition::assemble_domain_decomposition_differential_operator<2>(
+                exec, output_domains, input_domains, operators,
+                ScalarCoboundaryStencil {}, output_rows, input_columns);
 ```
 
 The scalar Laplacian adapter constructs a lazy dual flux \f$\star d\phi\f$ on
@@ -120,8 +121,8 @@ stabilization term vanishes on constant physical forms. Flux samples across
 an interface use the donor patch's geometry and material. The matrix stores
 the linear response to unknowns, while interface jumps and prescribed boundary
 values contribute to the right-hand side. Dirichlet nodes become identity
-rows. `assemble_multidomain_laplacian_rhs()` recomputes a load with the saved
-row scales and matrix; it requires unchanged geometry, material, ownership and
+rows. `assemble_domain_decomposition_laplacian_rhs()` recomputes a load with the
+saved row scales and matrix; it requires unchanged geometry, material, ownership and
 boundary kinds. Matrix normalization scales each row by its largest absolute
 coefficient.
 

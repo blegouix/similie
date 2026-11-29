@@ -15,7 +15,7 @@
 
 #include "topology.hpp"
 
-namespace sil::multidomains {
+namespace sil::domain_decomposition {
 
 /** One stream per physical domain, retained until all submitted work completes.
  * \important This operator and documentation is fully AI-generated.
@@ -30,7 +30,7 @@ public:
     {
         if (count == 0)
             throw std::invalid_argument("no physical execution domains");
-        parent.fence("multidomain input readiness");
+        parent.fence("domain decomposition input readiness");
         m_spaces = Kokkos::Experimental::partition_space(parent, std::vector<int>(count, 1));
     }
     template <class Function>
@@ -46,7 +46,7 @@ public:
     void fence() const
     {
         for (ExecSpace const& space : m_spaces)
-            space.fence("multidomain phase complete");
+            space.fence("domain decomposition phase complete");
     }
 };
 
@@ -147,7 +147,7 @@ struct FaceRule
  * only; the cochain allocations retain their original memory space.
  */
 template <std::size_t N, class Data>
-class Multidomain
+class DomainDecomposition
 {
     template <class Field>
     struct DomainViews
@@ -268,7 +268,7 @@ class Multidomain
 
 public:
     using topology_type = Topology<N>;
-    Multidomain(Topology<N> topology, std::vector<Data> data)
+    DomainDecomposition(Topology<N> topology, std::vector<Data> data)
         : m_topology(std::move(topology))
         , m_data(std::move(data))
     {
@@ -279,14 +279,16 @@ public:
                 N
                 == ddc::type_seq_size_v<
                         ddc::to_type_seq_t<typename decltype(Data::field)::non_indices_domain_t>>);
-        m_fields = make_views<decltype(Data::field)>("multidomain_fields", [](Data const& state) {
+        m_fields = make_views<
+                decltype(Data::field)>("domain_decomposition_fields", [](Data const& state) {
             return state.field;
         });
         m_geometry = make_views<
-                decltype(Data::geometry)>("multidomain_geometry", [](Data const& state) {
+                decltype(Data::geometry)>("domain_decomposition_geometry", [](Data const& state) {
             return state.geometry;
         });
-        m_flux = make_views<decltype(Data::flux)>("multidomain_flux", [](Data const& state) {
+        m_flux = make_views<
+                decltype(Data::flux)>("domain_decomposition_flux", [](Data const& state) {
             return state.flux;
         });
     }
@@ -319,7 +321,9 @@ public:
         data.reserve(domain_count());
         for (std::size_t id = 0; id < domain_count(); ++id)
             data.push_back(function(id, m_data[id]));
-        return Multidomain<N, typename decltype(data)::value_type>(m_topology, std::move(data));
+        return DomainDecomposition<
+                N,
+                typename decltype(data)::value_type>(m_topology, std::move(data));
     }
     template <FieldRole Role = FieldRole::Primal>
     auto extrapolation_rules(std::size_t id, double jump_scale = 1.0) const
@@ -344,5 +348,5 @@ public:
     }
 };
 template <std::size_t N, class Data>
-Multidomain(Topology<N>, std::vector<Data>) -> Multidomain<N, Data>;
-} // namespace sil::multidomains
+DomainDecomposition(Topology<N>, std::vector<Data>) -> DomainDecomposition<N, Data>;
+} // namespace sil::domain_decomposition

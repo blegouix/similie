@@ -6,7 +6,7 @@
 
 #include <similie/tensor/tensor.hpp>
 
-namespace sil::multidomains {
+namespace sil::domain_decomposition {
 /** Index-only scalar cochain; sampling maps local nodes to global unknowns.
  * \important This operator and documentation is fully AI-generated.
  * The caller owns the index array in the selected execution space. Nodes use
@@ -67,4 +67,4 @@ struct IndexedScalarField
 };
 
 
-} // namespace sil::multidomains
+} // namespace sil::domain_decomposition

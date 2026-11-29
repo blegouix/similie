@@ -23,7 +23,7 @@ TEST(PotentialFlow, ExtrapolatedPatchGradientsAndCirculation)
     auto bind_domains = [](auto const& fields) {
         potential_flow::PotentialFlowPhysics const physics(
                 potential_flow::FreeScalarFieldHamiltonian(0.0, 0.0, 2.0));
-        sil::multidomains::Topology<2> graph(2);
+        sil::domain_decomposition::Topology<2> graph(2);
         std::size_t const wall
                 = graph.add_boundary({sil::tensor::NaturalScalarExtrapolationRule {}});
         graph.connect(
@@ -40,11 +40,13 @@ TEST(PotentialFlow, ExtrapolatedPatchGradientsAndCirculation)
             graph.connect_boundary({id, 1, sil::tensor::BoundarySide::Lower}, wall);
             graph.connect_boundary({id, 1, sil::tensor::BoundarySide::Upper}, wall);
         }
-        return sil::multidomains::Multidomain(
+        return sil::domain_decomposition::DomainDecomposition(
                 graph,
                 std::
-                        vector {sil::multidomains::domain_data(fields[0], fields[0], physics),
-                                sil::multidomains::domain_data(fields[1], fields[1], physics)});
+                        vector {sil::domain_decomposition::
+                                        domain_data(fields[0], fields[0], physics),
+                                sil::domain_decomposition::
+                                        domain_data(fields[1], fields[1], physics)});
     };
     potential_flow::PotentialFlowSamples const samples = potential_flow::
             sample_potential_flow_field(potential, 5.0, nx, ny, starts, cells, bind_domains);
