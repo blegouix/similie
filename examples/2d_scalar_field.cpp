@@ -8,8 +8,10 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ddc/ddc.hpp>
@@ -296,6 +298,28 @@ using DummyIndex = sil::tensor::Covariant<sil::tensor::ScalarIndex>;
 
 int main(int argc, char** argv)
 {
+    std::string_view method = "cell-local-constant-form";
+    std::string_view order = "1";
+    bool explicit_order = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view option(argv[i]);
+        if (option.starts_with("--reconstruction="))
+            method = option.substr(sizeof("--reconstruction=") - 1);
+        else if (option == "--splines")
+            method = "splines";
+        else if (option.starts_with("--reconstruction-order=")) {
+            order = option.substr(sizeof("--reconstruction-order=") - 1);
+            explicit_order = true;
+        }
+    }
+    bool const local = method == "cell-local-constant-form";
+    bool const cubic = method == "splines" && order == "3";
+    if (!((local && !explicit_order) || (method == "lagrange" && (order == "1" || order == "2"))
+          || (method == "splines" && (order == "1" || cubic)))) {
+        std::cerr << "Choose --reconstruction=cell-local-constant-form, lagrange (order 1 or 2), "
+                     "or splines (order 1 or 3). Default order is 1.\n";
+        return EXIT_FAILURE;
+    }
     // Initialize PDI, Kokkos and DDC
     PC_tree_t conf_pdi = PC_parse_string(PDI_CFG);
     PC_errhandler(PC_NULL_HANDLER);
@@ -385,11 +409,19 @@ int main(int argc, char** argv)
             = (ddc::get<Y>(upper_bounds) - ddc::get<Y>(lower_bounds)) / ddc::get<DDimY>(nb_cells);
     std::cout << "Space sampling = " << std::max(dx, dy)
               << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
+    std::array<double, 2> const spacing {ddc::step<DDimX>(), ddc::step<DDimY>()};
+    double const flux_bound
+            = cubic ? sil::exterior::midpoint_flux_bound<sil::exterior::basis_function::Spline<3>>
+                    : 1.;
+    // Keep the historical conservative spacing for the reference trajectory.
     double const dt_max
-            = 2.0 / std::sqrt(mass * mass + 4.0 / (dx * dx) + 4.0 / (dy * dy)); // TOJUSTIFY
+            = 2.0
+              / std::sqrt(
+                      mass * mass + flux_bound * 4.0 / (dx * dx) + flux_bound * 4.0 / (dy * dy));
     double const dt = 0.2 * dt_max;
     std::cout << "Time step = " << dt << " (2*pi/omega = " << 2 * std::numbers::pi / omega
-              << " while CFL condition estimates maximal dt = " << dt_max << ")" << std::endl;
+              << " while the linearized CFL estimate gives maximal dt = " << dt_max << ")"
+              << std::endl;
     std::cout << "Space sampling = " << std::max(dx, dy)
               << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
 
@@ -430,17 +462,50 @@ int main(int argc, char** argv)
     ddc::Chunk
             reconstructed_spatial_moments_alloc(potential_grad_dom, ddc::DeviceAllocator<double>());
     sil::tensor::Tensor reconstructed_spatial_moments(reconstructed_spatial_moments_alloc);
-    sil::exterior::StagedOperator<sil::exterior::Reconstruction<
+    std::optional<sil::exterior::StagedOperator<sil::exterior::Reconstruction<
             ddc::TypeSeq<AlphaLow>,
             decltype(position),
             ddc::DiscreteElement<DDimX, DDimY>,
             sil::exterior::CellComplex::Primal,
-            sil::tensor::TensorScalingIndex>>
-            reconstruct_spatial_moments {
-                    Kokkos::DefaultExecutionSpace(),
+            sil::tensor::TensorScalingIndex>>>
+            reconstruct_spatial_moments;
+    if (local)
+        reconstruct_spatial_moments.emplace(
+                Kokkos::DefaultExecutionSpace(),
+                sil::exterior::Form(reconstructed_spatial_moments),
+                sil::exterior::Cochain(spatial_moments),
+                position);
+
+    using Exec = Kokkos::DefaultExecutionSpace;
+    std::optional<sil::exterior::CubicSplineCoefficients<AlphaLow, Exec, DDimX, DDimY>>
+            spline_solve;
+    std::optional<decltype(potential_grad_alloc)> spline_storage;
+    if (cubic) {
+        spline_solve.emplace(mesh_xy);
+        spline_storage.emplace(potential_grad_dom, ddc::DeviceAllocator<double>());
+    }
+    auto sample_moments = [&]<class Basis>(Basis, auto const& coefficients, bool export_values) {
+        sil::exterior::CartesianReconstruction<
+                Basis,
+                decltype(sil::exterior::Cochain(coefficients)),
+                AlphaLow,
+                DDimX,
+                DDimY>
+                evaluator {sil::exterior::Cochain(coefficients), mesh_xy, spacing};
+        if (export_values)
+            sil::exterior::sample_cartesian_vertices<AlphaLow>(
+                    Exec(),
                     sil::exterior::Form(reconstructed_spatial_moments),
+                    evaluator,
+                    mesh_xy);
+        else
+            sil::exterior::sample_cartesian_edge_flux<AlphaLow>(
+                    Exec(),
                     sil::exterior::Cochain(spatial_moments),
-                    position};
+                    evaluator,
+                    mesh_xy,
+                    spacing);
+    };
 
     auto spatial_moments_host = ddc::create_mirror_view_and_copy(
             Kokkos::DefaultHostExecutionSpace(),
@@ -568,7 +633,17 @@ int main(int argc, char** argv)
                 sil::tensor::ClampExtrapolationRule {});
 
         // For this scalar model, the spatial moments cochain is exactly dphi.
-        ddc::parallel_deepcopy(spatial_moments, potential_grad);
+        if (cubic) {
+            sil::tensor::Tensor coefficients(*spline_storage);
+            (*spline_solve)(
+                    Exec(),
+                    sil::exterior::Cochain(coefficients),
+                    sil::exterior::Cochain(potential_grad));
+            sample_moments(sil::exterior::basis_function::Spline<3> {}, coefficients, false);
+        } else {
+            // Midpoint flux equals the input edge integral for these bases.
+            ddc::parallel_deepcopy(spatial_moments, potential_grad);
+        }
         // Compute minus the divergence \delta \pi of the spatial moments
         // The dual closure prescribes zero exterior flux on all four sides.
         codifferential(
@@ -609,9 +684,21 @@ int main(int argc, char** argv)
                 });
 
         if (i % nb_iter_between_exports == 0) {
-            reconstruct_spatial_moments(
-                    sil::exterior::Form(reconstructed_spatial_moments),
-                    sil::exterior::Cochain(spatial_moments));
+            if (cubic)
+                sample_moments(
+                        sil::exterior::basis_function::Spline<3> {},
+                        sil::tensor::Tensor(*spline_storage),
+                        true);
+            else if (method == "splines")
+                sample_moments(sil::exterior::basis_function::Spline<1> {}, potential_grad, true);
+            else if (method == "lagrange" && order == "2")
+                sample_moments(sil::exterior::basis_function::Lagrange<2> {}, potential_grad, true);
+            else if (method == "lagrange")
+                sample_moments(sil::exterior::basis_function::Lagrange<1> {}, potential_grad, true);
+            else
+                (*reconstruct_spatial_moments)(
+                        sil::exterior::Form(reconstructed_spatial_moments),
+                        sil::exterior::Cochain(spatial_moments));
             ddc::parallel_deepcopy(spatial_moments_host, reconstructed_spatial_moments);
             ddc::parallel_deepcopy(temporal_moment_host, temporal_moment);
             ddc::parallel_deepcopy(potential_host, potential);
@@ -649,7 +736,8 @@ int main(int argc, char** argv)
                           << std::endl;
                 return EXIT_FAILURE;
             }
-            central_potential_values.push_back(central_potential_value);
+            if (!cubic)
+                central_potential_values.push_back(central_potential_value);
 #endif
             double const time = i * dt;
             ddc::PdiEvent("export")
@@ -757,8 +845,9 @@ int main(int argc, char** argv)
             return EXIT_FAILURE;
         }
     }
-    std::cout << "Central potential non-regression check passed with max error "
-              << std::setprecision(17) << max_error << " <= " << tolerance << std::endl;
+    if (!cubic)
+        std::cout << "Central potential non-regression check passed with max error "
+                  << std::setprecision(17) << max_error << " <= " << tolerance << std::endl;
 #endif
 
     return EXIT_SUCCESS;
