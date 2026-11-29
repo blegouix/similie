@@ -149,13 +149,21 @@ void check_reconstruction(bool singular)
                         sil::exterior::Form(form[elem]),
                         position,
                         elem);
-                sil::exterior::
-                        Reconstruction<Indices, decltype(position), decltype(elem), Complex>::
-                        operator()(
-                                sil::exterior::Form(reconstructed[elem]),
-                                sil::exterior::Cochain(reduced[elem]),
-                                position,
-                                elem);
+                sil::exterior::CellLocalConstantFormReconstruction<
+                        Indices,
+                        decltype(sil::exterior::Cochain(reduced)),
+                        decltype(position),
+                        Complex>
+                        evaluator {sil::exterior::Cochain(reduced), position};
+                static_assert(sil::exterior::ReconstructionConcept<
+                              decltype(evaluator),
+                              decltype(elem),
+                              std::array<double, 3>,
+                              sil::exterior::Form<std::array<double, Form::mem_size()>>>);
+                auto const observed = evaluator(elem, {.3, .5, .8});
+                ddc::device_for_each(accessor.domain(), [&](auto component) {
+                    reconstructed.mem(elem, component) = observed[component.template uid<Form>()];
+                });
             });
     sil::tensor::Tensor staged_result(staged_alloc);
     auto staged = sil::exterior::StagedOperator<sil::exterior::Reconstruction<

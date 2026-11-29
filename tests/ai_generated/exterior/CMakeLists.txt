@@ -55,7 +55,7 @@ target_link_libraries(unit_tests_hodge_star
 
 gtest_discover_tests(unit_tests_hodge_star DISCOVERY_MODE PRE_TEST)
 
-add_executable(unit_tests_reduction_and_reconstruction reduction_and_reconstruction.cpp ../../main.cpp)
+add_executable(unit_tests_reduction_and_reconstruction reduction_and_reconstruction.cpp cartesian_reconstruction.cpp ../../main.cpp)
 
 target_link_libraries(unit_tests_reduction_and_reconstruction
     PUBLIC

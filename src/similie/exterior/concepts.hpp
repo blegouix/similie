@@ -123,6 +123,12 @@ concept ContinuousHodgeStarConcept = FormType<Output> && FormType<Input>
                                             } -> std::same_as<void>;
                                         };
 
+template <class Method, class Element, class Point, class Value>
+concept ReconstructionConcept
+        = FormType<Value> && requires(Method const& method, Element cell, Point point) {
+              { method(cell, point) } -> std::same_as<Value>;
+          };
+
 template <class T>
 concept ExteriorFieldType = FormType<T> || CochainType<T>;
 
