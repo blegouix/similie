@@ -3,8 +3,13 @@
 # AI-GENERATED
 
 name: AI CI review
+run-name: AI CI review · ${{ github.event.pull_request.number && format('PR #{0} · {1}', github.event.pull_request.number, github.event.pull_request.head.sha) || github.sha }}
 
 on:
+  push:
+    branches: [main]
+  pull_request_target:
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 permissions:
@@ -14,24 +19,73 @@ permissions:
 jobs:
   review:
     runs-on: ubuntu-latest
+    environment: ai-ci-review
     timeout-minutes: 45
+    env:
+      REVIEW_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
-    - name: Check out the selected commit
+    - name: Check out the trusted workflow revision
       uses: actions/checkout@v6
       with:
         ref: ${{ github.sha }}
         submodules: recursive
         persist-credentials: false
 
+    # Keep PR code outside the working tree used for scripts and Codex configuration.
+    - name: Prepare the pull request diff and source
+      if: github.event_name == 'pull_request_target'
+      shell: bash
+      run: |
+        source_dir="$RUNNER_TEMP/ci-review-source"
+        pr_dir="$RUNNER_TEMP/ci-review-pr"
+        mkdir "$source_dir" "$pr_dir"
+
+        # Fetch both event SHAs with their history so delayed approval uses the original diff.
+        fetch_args=(--no-tags)
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+          fetch_args+=(--unshallow)
+        fi
+        git fetch "${fetch_args[@]}" origin "$PR_BASE_SHA" "$REVIEW_SHA"
+        merge_base=$(git merge-base "$PR_BASE_SHA" "$REVIEW_SHA")
+        printf '%s\n' "$merge_base" > "$pr_dir/merge-base.txt"
+        git diff --no-ext-diff --no-textconv --find-renames --name-status \
+          "$merge_base" "$REVIEW_SHA" -- > "$pr_dir/changed-files.txt"
+        git diff --no-ext-diff --no-textconv --find-renames \
+          "$merge_base" "$REVIEW_SHA" -- > "$pr_dir/changes.patch"
+
+        git archive "$REVIEW_SHA" | python3 -c '
+        import sys
+        import tarfile
+
+        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+            archive.extractall(sys.argv[1], filter="data")
+        ' "$source_dir"
+
     - name: Collect CI evidence for this commit
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
         evidence="$RUNNER_TEMP/ci-review-evidence"
+        source_dir="$GITHUB_WORKSPACE"
+        if [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
+          source_dir="$RUNNER_TEMP/ci-review-source"
+        fi
         python3 .github/ci-review/collect_evidence.py "$evidence"
         {
           cat .github/ci-review/CI-AGENT.md
-          printf '\nReviewed commit: `%s`\nEvidence directory: `%s`\n' "$GITHUB_SHA" "$evidence"
+          printf '\nReviewed commit: `%s`\nReview source directory: `%s`\nEvidence directory: `%s`\n' \
+            "$REVIEW_SHA" "$source_dir" "$evidence"
+          if [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
+            pr_dir="$RUNNER_TEMP/ci-review-pr"
+            printf '\nReview mode: pull request\nPull request: #%s\nBase commit: `%s`\nMerge base: `%s`\n' \
+              "$PR_NUMBER" "$PR_BASE_SHA" "$(cat "$pr_dir/merge-base.txt")"
+            printf 'Changed files: `%s/changed-files.txt`\nDiff from merge base to reviewed head: `%s/changes.patch`\n' \
+              "$pr_dir" "$pr_dir"
+          else
+            printf '\nReview mode: project-wide\n'
+          fi
         } > "$RUNNER_TEMP/ci-review-prompt.md"
 
     - name: Review with Codex
@@ -43,6 +97,8 @@ jobs:
         model: gpt-6.2-sol
         effort: high
         permission-profile: ':read-only'
+        # The environment reviewer authorizes fork PR runs, whose actors may lack write access.
+        allow-users: ${{ github.event_name == 'pull_request_target' && '*' || '' }}
         # The completed turn event includes Codex's token usage in the job log.
         codex-args: '["--json"]'
 
@@ -58,7 +114,7 @@ jobs:
     - name: Save the detailed report
       uses: actions/upload-artifact@v7
       with:
-        name: ci-review-${{ github.sha }}
+        name: ci-review-${{ env.REVIEW_SHA }}
         path: |
           ${{ runner.temp }}/ci-review-report.md
           ${{ runner.temp }}/ci-review-evidence/index.json

@@ -166,7 +166,7 @@ def read_run(actions, run, evidence):
 def main():
     directory = Path(sys.argv[1])
     directory.mkdir(parents=True, exist_ok=True)
-    sha = os.environ["GITHUB_SHA"]
+    sha = os.environ["REVIEW_SHA"]
     actions = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions"
     review_run_id = int(os.environ["GITHUB_RUN_ID"])
     runs = list_items(
