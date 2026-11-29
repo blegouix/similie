@@ -3,7 +3,9 @@
 # AI-GENERATED
 
 name: AI CI review
-run-name: AI CI review · ${{ github.event.pull_request.number && format('PR #{0} · {1}', github.event.pull_request.number, github.event.pull_request.head.sha) || github.sha }}
+run-name: >-
+  AI CI review · ${{ github.event.pull_request.number && format('PR #{0} · {1}',
+  github.event.pull_request.number, github.event.pull_request.head.sha) || github.sha }}
 
 on:
   push:
