@@ -132,7 +132,7 @@ $(function(){initNavTree('md_taylor__green__vortex.html',''); initResizable(true
 Taylor–Green vortex</h1>
 <dl class="section important"><dt>Important</dt><dd>This documentation is fully AI-generated.</dd></dl>
 <p>The Taylor–Green vortex starts from a smooth array of counter-rotating vortices in a periodic cube, \([-\pi,\pi]^3\). Their interaction transfers kinetic energy to smaller scales, where viscosity dissipates it. This makes the problem useful both for checking a discretization and for measuring its cost as the mesh is refined. The hydrodynamic case follows the <a href="../benchmarks/taylor_green_vortex/BS1_TaylorGreenVortexRe1600_0.pdf">Re=1600 workshop specification</a>. The electromagnetic cases are extensions for checking conservation and coupling; the workshop's reference histories apply only to hydrodynamics.</p>
-<h2><a class="anchor" id="autotoc_md37"></a>
+<h2><a class="anchor" id="autotoc_md39"></a>
 Fluid problem</h2>
 <p>With reference density and velocity equal to one, the initial velocity is   </p><p class="formulaDsp">
 \[
@@ -146,7 +146,7 @@ Fluid problem</h2>
 \]
 </p>
 <p> Temperature is initially uniform, so density follows from \(\rho=p/p_0\). Incompressible flow instead fixes \(\rho=1\) and obtains pressure from the momentum constraint. Both start with mean kinetic energy \(1/8\).</p>
-<h2><a class="anchor" id="autotoc_md38"></a>
+<h2><a class="anchor" id="autotoc_md40"></a>
 Electromagnetic extensions</h2>
 <p>Each field sector uses its Hamiltonian to obtain the constitutive fields: \(E=\partial H/\partial D\) and \(H_B=\partial H/\partial B\).</p>
 <table class="markdownTable">
@@ -163,7 +163,7 @@ Electromagnetic extensions</h2>
 </table>
 <p>The benchmark uses \(\epsilon=\mu=1\). Electric cases start from \(\phi=0.1\cos x\cos y\cos z\); charge is initialized from discrete Gauss's law. Magnetic cases start from \(B=0.25e_z+\nabla\times(0,0,0.15\sin x\sin y\sin z)\).</p>
 <p><code>--ideal</code> means zero resistivity for MHD, and zero conductivity with advected charge for EHD and FMHD. <code>--resistive</code> adds Ohmic conduction: electrical resistivity is 0.001 for MHD and 10 for EHD and FMHD. The fluid viscosity and heat conduction remain active in both selections. Full Maxwell propagation remains active in ideal FMHD; its wave speed here is one.</p>
-<h2><a class="anchor" id="autotoc_md39"></a>
+<h2><a class="anchor" id="autotoc_md41"></a>
 Discretization and use</h2>
 <p><code>--N</code> selects the number of unique periodic nodes in each direction, with spacing \(2\pi/N\). The code stores vorticity and magnetic flux as two-cochains and calls the exterior module for reduction, reconstruction, exterior derivative, codifferential and Hodge Laplacian. Pointwise physics supplies material laws and forces. <code>NavierStokesFourier</code> supplies the centered two-point transport flux; the benchmark reduces its face samples and applies the codifferential. This flux conserves mass and total energy on the periodic grid, but does not enforce positivity. Incompressible velocity comes from the native two-form Hodge solve; its diagnostic Bernoulli pressure uses the scalar Hodge solve. Both use the library matrix-free solver.</p>
 <p>Fluid and field models are combined through <code>CoupledFluidElectromagnetism</code>, which composes the sectors and the generated electric and magnetic exchange laws with <code>CombinePhysics</code>. Select electric quasistatics, magnetic quasistatics, or full Maxwell dynamics by supplying the corresponding field model. The assembly accepts one spatially reduced current for force, power, and field updates; it adds no new degrees of freedom. With fluid energy as the state, exchange adds \(J\cdot E\) once. With fluid-plus-field energy, the flux contains Poynting transport instead. The benchmark uses fluid energy and pairs its electric work on the same edges as Ampere's law.</p>

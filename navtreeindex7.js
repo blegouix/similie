@@ -1,11 +1,13 @@
 var NAVTREEINDEX7 =
 {
+"onelab_interface.html":[6],
+"pages.html":[],
 "physics_module.html":[4],
-"physics_module.html#autotoc_md32":[4,0],
-"physics_module.html#autotoc_md33":[4,1],
-"physics_module.html#autotoc_md34":[4,2],
-"physics_module.html#autotoc_md35":[4,3],
-"physics_module.html#autotoc_md36":[4,3,0],
+"physics_module.html#autotoc_md34":[4,0],
+"physics_module.html#autotoc_md35":[4,1],
+"physics_module.html#autotoc_md36":[4,2],
+"physics_module.html#autotoc_md37":[4,3],
+"physics_module.html#autotoc_md38":[4,3,0],
 "structsil_1_1exterior_1_1BilinearStencil.html":[8,0,13,1,1],
 "structsil_1_1exterior_1_1BilinearStencil.html":[10,0,11,1,1],
 "structsil_1_1exterior_1_1BilinearStencil.html#a6ecc05166dc3c7d88ccd8e315b6e4259":[8,0,13,1,1,1],
@@ -247,7 +249,5 @@ var NAVTREEINDEX7 =
 "structsil_1_1multidomains_1_1IndexedScalarField.html#a4fbf877455f7622798e342d1e287479e":[8,0,13,4,8,6],
 "structsil_1_1multidomains_1_1IndexedScalarField.html#a4fbf877455f7622798e342d1e287479e":[10,0,11,4,8,6],
 "structsil_1_1multidomains_1_1IndexedScalarField.html#a62f8b844bf4f97d34d71f6167a3bce99":[8,0,13,4,8,7],
-"structsil_1_1multidomains_1_1IndexedScalarField.html#a62f8b844bf4f97d34d71f6167a3bce99":[10,0,11,4,8,7],
-"structsil_1_1multidomains_1_1IndexedScalarField.html#a6669664dce3c8a4fea70c7c88c68f7cf":[8,0,13,4,8,2],
-"structsil_1_1multidomains_1_1IndexedScalarField.html#a6669664dce3c8a4fea70c7c88c68f7cf":[10,0,11,4,8,2]
+"structsil_1_1multidomains_1_1IndexedScalarField.html#a62f8b844bf4f97d34d71f6167a3bce99":[10,0,11,4,8,7]
 };

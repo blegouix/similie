@@ -129,9 +129,10 @@ $(function(){initNavTree('Running.html',''); initResizable(true); });
 </div><!--header-->
 <div class="contents">
 <div class="textblock"><p><a class="anchor" id="md_Running"></a></p>
-<h1><a class="anchor" id="autotoc_md4"></a>
+<dl class="section attention"><dt>Attention</dt><dd>The <code>similie/AGENTS.md</code> explains how to build docker image, compile and run, so this is perfectly fine to entirely use SimiLie through an AI agent.</dd></dl>
+<h1><a class="anchor" id="autotoc_md5"></a>
 Dependencies</h1>
-<p>SimiLie relies on <code>git submodule</code> to manage its dependencies and on <code>cmake</code> as a build system. It is a lightweight header-only library. It can thus be included as a dependency of your project with the <code>cmake</code> command-line:</p>
+<p>SimiLie relies on dependencies pre-installed by the user, except for a pinned <a href="https://github.com/CExA-project/ddc">DDC</a> commit brought by <code>git submodule</code>. <code>cmake</code> is used as a build system. It is a lightweight header-only library. It can thus be included as a dependency of your project with the <code>cmake</code> command-line:</p>
 <div class="fragment"><div class="line">add_subdirectory(vendor/similie)</div>
 </div><!-- fragment --><p>By including the header file <code><a class="el" href="similie_8hpp_source.html">similie.hpp</a></code> in your code, you get access to:</p>
 <ul>
@@ -139,23 +140,36 @@ Dependencies</h1>
 <li><a href="https://github.com/CExA-project/ddc">DDC</a> in the <code>ddc::</code> namespace, an abstraction layer build upon Kokkos to provide labeling of dimensions of arrays and convenient API to describe discrete scalar fields (+ computation kernels for FFT and splines).</li>
 <li><a href="https://github.com/blegouix/similie">SimiLie</a> itself in the <code>sil::</code> namespace.</li>
 </ul>
-<p>Moreover, parts of SimiLie [<em>are planned to</em>] relie on the FFT and splines kernels provided by DDC. The first is build upon <a href="https://github.com/kokkos/kokkos-fft">kokkos-fft</a> and the second upon <a href="https://github.com/kokkos/kokkos-kernels">kokkos-kernels</a> or <a href="https://github.com/ginkgo-project/ginkgo">Ginkgo</a>, depending on the linear algebra backend you want to use. Unfortunalty, at this moment DDC does not support linking only one of those two backends, thus you need a complete install of Ginkgo 1.8 to run SimiLie even if you do not plan to use it (this dependency is not provided as a <code>git submodule</code>, due to its weight). DDC FFT and splines kernels also require <a href="https://www.fftw.org/">FFTW</a> and <a href="https://www.netlib.org/lapack/lapacke.html">LAPACKE</a>, that are nor provided as <code>git submodules</code>.</p>
-<p>I/O are handled by the <a href="https://pdi.dev/1.2/Decl_HDF5_plugin.html">Decl'HDF5 plugin of PDI</a>, that is nor provided as a <code>git submodule</code>.</p>
-<p>Finally, the <code>sil::young_tableau</code> module relies on the <a href="https://en.cppreference.com/w/c/preprocessor/embed">embed</a> directive from C23. As it is not yet in C++ (even in C++26), the only supported compiler for this module at the moment seems to be <a href="https://github.com/llvm/llvm-project/releases">Clang 19</a>. Thus, by default the <code>BUILD_YOUNG_TABLEAU</code> flag is turned <code>OFF</code> and this feature (which is quite independant of the rest of the SimiLie library) is not compiled, making SimiLie a C++20 library.</p>
-<dl class="section attention"><dt>Attention</dt><dd>A Spack-based toolchain is provided <a href="https://github.com/blegouix/similie/tree/main/toolchains/v100.spack">here</a> to get a complete environment for Ubuntu 24 and Nvidia V100 GPU. It can be easily adapted to other OS/hardware.</dd></dl>
-<h1><a class="anchor" id="autotoc_md5"></a>
+<p>Moreover, parts of SimiLie (and DDC) may relie on <a href="https://github.com/kokkos/kokkos-kernels">kokkos-kernels</a> and <a href="https://github.com/ginkgo-project/ginkgo">Ginkgo</a> as backends for linear algebra or optimization problem solver. DDC FFT and splines kernels also require <a href="https://www.fftw.org/">FFTW</a> and <a href="https://www.netlib.org/lapack/lapacke.html">LAPACKE</a>. I/O are handled by the <a href="https://pdi.dev/1.2/Decl_HDF5_plugin.html">Decl'HDF5 plugin of PDI</a>.</p>
+<p>Finally, the <code>sil::young_tableau</code> module relies on the <a href="https://en.cppreference.com/w/c/preprocessor/embed">embed</a> directive from C++26. As is not yet supported in CUDA, by default the <code>BUILD_YOUNG_TABLEAU</code> flag is turned <code>OFF</code> and this feature (which is quite independant of the rest of the SimiLie library) is not compiled, making SimiLie a C++23 library.</p>
+<p>Installing those dependencies is required before being able to use SimiLie.</p>
+<h1><a class="anchor" id="autotoc_md6"></a>
+Docker environement</h1>
+<p>We provide a Dockerfile in <code>similie/docker/similie_env</code> which brings all the SimiLie dependencies, allowing to compiling and use SimiLie inside this docker image. To build the image:</p>
+<div class="fragment"><div class="line">docker build -t similie_env_cpu --build-arg BACKEND=cpu --build-arg BASE_IMAGE=ubuntu:26.04 docker/similie_env</div>
+</div><!-- fragment --><p>For CPU and simply:</p>
+<div class="fragment"><div class="line">docker build -t similie_env docker/similie_env</div>
+</div><!-- fragment --><p>For GPU. It is then possible to compile and run things in the container (exposing the GPU requires the <a href="https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#with-apt-ubuntu-debian">NVIDIA Container Toolkir</a> and the <code>--gpus all</code> docker flags), but it would require mounting the proper folder, handling permissions etc. which can be tricky. For conveniance, we recommend using <code>distrobox</code> which basically does the same under the hood:</p>
+<div class="fragment"><div class="line">sudo apt install distrobox</div>
+<div class="line">sudo mount --make-shared / &amp;&amp; sudo mount --make-shared /tmp </div>
+<div class="line">export DBX_CONTAINER_MANAGER=docker # Maybe put this is some .bashrc</div>
+<div class="line">distrobox create --name similie_env --image similie_env:latest</div>
+<div class="line">distrobox enter similie_env</div>
+</div><!-- fragment --><p>You are then in a docker container in which you can compile and use SimiLie.</p>
+<dl class="section attention"><dt>Attention</dt><dd>A Spack-based toolchain is provided at <a href="https://github.com/blegouix/similie/tree/main/toolchains/v100.spack">here</a> but not actively maintained. Do not hesitate to contribute if you are interested in Spack or other cluster package managers.</dd></dl>
+<h1><a class="anchor" id="autotoc_md7"></a>
 Compilation</h1>
 <p>First, be sure to have a full install of FFTW, LAPACKE, Ginkgo and PDI. Then clone the main branch of the <a href="https://github.com/blegouix/similie">github repo</a> and populate the other dependencies with:</p>
 <div class="fragment"><div class="line">git clone --recurse-submodules git@github.com:blegouix/similie.git</div>
 </div><!-- fragment --><p>Run the <code>CMake</code>command:</p>
-<div class="fragment"><div class="line">cmake -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_BUILD_TYPE=Debug -DKokkos_ENABLE_OPENMP=ON -B build -S .</div>
+<div class="fragment"><div class="line">cmake -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Debug -DKokkos_ENABLE_OPENMP=ON -B build -S .</div>
 </div><!-- fragment --><p>for CPU compilation or:</p>
-<div class="fragment"><div class="line">cmake -DCMAKE_CXX_COMPILER=$PWD/vendor/ddc/vendor/kokkos/bin/nvcc_wrapper -DCMAKE_BUILD_TYPE=Debug -DKokkos_ENABLE_CUDA=ON -DKokkos_ARCH_&lt;YOUR_ARCH_NAMECODE&gt;=ON -DKokkos_ENABLE_CUDA_RELOCATABLE_DEVICE_CODE=OFF -B similie/build -S similie</div>
-</div><!-- fragment --><p>for Nvidia GPU compilation. <code>&lt;YOUR_ARCH_NAMECODE&gt;</code> must be replaced with a hardware-specific namecode that you will find <a href="https://kokkos.org/kokkos-core-wiki/keywords.html#architectures">here</a>. The <code>Relocatable Device Code</code> CUDA feature is disabled to prevent irrelevent <code>nvlink</code> warnings.</p>
+<div class="fragment"><div class="line">cmake -DCMAKE_CXX_COMPILER=$PWD/vendor/ddc/vendor/kokkos/bin/nvcc_wrapper -DCMAKE_BUILD_TYPE=Debug -DKokkos_ENABLE_CUDA=ON -DKokkos_ARCH_&lt;YOUR_ARCH_NAMECODE&gt;=ON -B similie/build -S similie</div>
+</div><!-- fragment --><p>for Nvidia GPU compilation. <code>&lt;YOUR_ARCH_NAMECODE&gt;</code> must be replaced with a hardware-specific namecode that you will find <a href="https://kokkos.org/kokkos-core-wiki/keywords.html#architectures">here</a>.</p>
 <dl class="section important"><dt>Important</dt><dd>Debug mode is strongly recommended during development because a lot of assertions guarantee the correct usage of library. Running in Release mode without having checked first the proper execution in Debug mode may result to silent bugs. Release mode is of course required at a later stage to get full performance.</dd></dl>
 <p>You can then edit the configuration with <code>ccmake .</code>. Please refer to the documentations of Kokkos and DDC for their respective cmake compilation flags.</p>
 <p>Finally compile with the <code>make</code> command (with <code>-j</code> flag for parallel compilation).</p>
-<h1><a class="anchor" id="autotoc_md6"></a>
+<h1><a class="anchor" id="autotoc_md8"></a>
 Usage</h1>
 <p>Tests chain can be run with:</p>
 <div class="fragment"><div class="line">ctest</div>

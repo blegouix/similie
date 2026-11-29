@@ -1,5 +1,6 @@
 var NAVTREEINDEX4 =
 {
+"classsil_1_1multidomains_1_1Topology.html#ac08935bbf371e0834b7251f447126aa8":[10,0,11,4,11,7],
 "classsil_1_1multidomains_1_1Topology.html#addf71d06d439d85e19700dd4411dc941":[8,0,13,4,11,6],
 "classsil_1_1multidomains_1_1Topology.html#addf71d06d439d85e19700dd4411dc941":[10,0,11,4,11,6],
 "classsil_1_1multidomains_1_1Topology.html#afd616c90e2f7f25653a44ab8e976e184":[8,0,13,4,11,3],
@@ -248,6 +249,5 @@ var NAVTREEINDEX4 =
 "classsimilie_1_1physics_1_1magnetodynamics_1_1ResistiveMagnetodynamics.html#a9f5bd7be38b1347d951dafb61ff0bd24":[10,0,12,0,5,0,4],
 "classsimilie_1_1physics_1_1magnetodynamics_1_1ResistiveMagnetodynamics.html#ab44f7ff3e4a2c70080f05e3cbe50e2e0":[8,0,14,0,5,0,0],
 "classsimilie_1_1physics_1_1magnetodynamics_1_1ResistiveMagnetodynamics.html#ab44f7ff3e4a2c70080f05e3cbe50e2e0":[10,0,12,0,5,0,0],
-"classsimilie_1_1physics_1_1magnetodynamics_1_1ResistiveMagnetodynamics.html#ad019af14bb706a1995192a972c1891bd":[8,0,14,0,5,0,2],
-"classsimilie_1_1physics_1_1magnetodynamics_1_1ResistiveMagnetodynamics.html#ad019af14bb706a1995192a972c1891bd":[10,0,12,0,5,0,2]
+"classsimilie_1_1physics_1_1magnetodynamics_1_1ResistiveMagnetodynamics.html#ad019af14bb706a1995192a972c1891bd":[8,0,14,0,5,0,2]
 };

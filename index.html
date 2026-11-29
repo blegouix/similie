@@ -136,8 +136,6 @@ SimiLie</h1>
 </div>
     <p><b>Github repo <a href="https://github.com/blegouix/similie">here</a>. Reference slides <a href="https://github.com/blegouix/similie/blob/main/docs/similie_talk/slides.pdf">here</a>.</b></p>
 <p>SimiLie is a performance-portable (CPU &amp; GPU) C++20 library aiming to extent the capabilities of <a href="https://github.com/kokkos/kokkos">Kokkos</a> and <a href="https://github.com/CExA-project/ddc">DDC</a> to offer a complete toolkit able to perform tensor calculus, differential calculus and solving PDE. A key paradigm is the exclusive support of structured meshes to avoid sparse linear algebra and produce mostly-embarrassing parallel code. It should be able to address any multiphysical problem on fixed grid from eventually-relativistic classical field theory (in particular: solid &amp; fluid mechanics, electromagnetism and gravitation).</p>
-<p>The <a class="el" href="physics_module.html">physics module</a> contains the available physical models and local material operators.</p>
-<p>The <a class="el" href="multidomains.html">multidomains module</a> couples structured patches through sampling policies and global differential stencils. Its potential flow example illustrates mapped geometry, circulation cuts and the ONELAB interface.</p>
 <dl class="section important"><dt>Important</dt><dd>Absolute WIP, there is no guarantee for proper working. Only OPENMP and CUDA backends have been tested.</dd></dl>
 <h1><a class="anchor" id="autotoc_md1"></a>
 AI-operability</h1>
@@ -146,14 +144,21 @@ AI-operability</h1>
 <div class="line">run tests</div>
 </div><!-- fragment --><p>Should detect the presence of a GPU, build the corresponding docker image, compile Similie with <code>g++</code> or <code>nvcc</code> and run the tests.</p>
 <h1><a class="anchor" id="autotoc_md2"></a>
-Development plan</h1>
-<ol type="1">
-<li>Short term: simulate electromagnetism on manifold.</li>
-<li>Mid term: simulate geometrodynamics.</li>
-<li>Long term: generalize to all kinds of <em>classical</em> gauge theories.</li>
-<li>Extra-long term (several years): quantization.</li>
-</ol>
+Near-horizon roadmap</h1>
+<ul>
+<li>Generalize reduction/reconstruction operators to support higher order methods (splines...).</li>
+<li>Generalize domain decomposition to non-trivial cases (interpolation at the interfaces).</li>
+<li>Build an example for NASA Stage 67 case.</li>
+<li>Build demonstrators for turbomachinery and tokamak/stellerator.</li>
+</ul>
 <h1><a class="anchor" id="autotoc_md3"></a>
+Long-term roadmap</h1>
+<ul>
+<li>Build cases for geometrodynamics.</li>
+<li>Improve the physics module to properly formalize any kind of <em>classical</em> gauge theories.</li>
+<li>Support quantum physics.</li>
+</ul>
+<h1><a class="anchor" id="autotoc_md4"></a>
 References</h1>
 <ul>
 <li>Desbrun, M., Kanso, E., Tong, Y. (2008). <a href="https://link.springer.com/chapter/10.1007/978-3-7643-8621-4_16">Discrete Differential Forms for Computational Modeling</a>. In: Bobenko, A.I., Sullivan, J.M., Schröder, P., Ziegler, G.M. (eds) Discrete Differential Geometry. Oberwolfach Seminars, vol 38. Birkhäuser Basel.</li>

@@ -11,8 +11,8 @@ var searchData=
   ['upper_8',['Upper',['../namespacesil_1_1tensor.html#ad993f3187ddc48e2bb85aac2f9bf7e5ca19de5b94f7b83900d4b296d9fa491aec',1,'sil::tensor']]],
   ['upper_5fflux_9',['upper_flux',['../structsil_1_1exterior_1_1DualHodgeCochain.html#ad2dc6ebb8727fa4bf4d6260d6e3bd764',1,'sil::exterior::DualHodgeCochain']]],
   ['upper_5ft_10',['upper_t',['../namespacesil_1_1tensor.html#a3e2f32622aaafaa7ee4402aba31f1e9c',1,'sil::tensor']]],
-  ['usage_11',['Usage',['../Running.html#autotoc_md6',1,'']]],
-  ['use_12',['Discretization and use',['../md_taylor__green__vortex.html#autotoc_md39',1,'']]],
+  ['usage_11',['Usage',['../Running.html#autotoc_md8',1,'']]],
+  ['use_12',['Discretization and use',['../md_taylor__green__vortex.html#autotoc_md41',1,'']]],
   ['use_5finitial_5fguess_13',['use_initial_guess',['../namespacesimilie_1_1solvers.html#ae21516ac515a32ba9d6bd3f444353bc9',1,'similie::solvers::StrongFormulationSolverSettings']]],
   ['use_5fmatrix_5ffree_14',['use_matrix_free',['../namespacesimilie_1_1solvers.html#a17841b2d292e8a5cccb38544adfd34de',1,'similie::solvers::StrongFormulationSolverSettings']]]
 ];

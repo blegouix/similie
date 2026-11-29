@@ -27,60 +27,61 @@ var NAVTREE =
   [ "SimiLie", "index.html", [
     [ "About", "index.html", "index" ],
     [ "Running SimiLie", "Running.html", [
-      [ "Dependencies", "Running.html#autotoc_md4", null ],
-      [ "Compilation", "Running.html#autotoc_md5", null ],
-      [ "Usage", "Running.html#autotoc_md6", null ]
+      [ "Dependencies", "Running.html#autotoc_md5", null ],
+      [ "Docker environement", "Running.html#autotoc_md6", null ],
+      [ "Compilation", "Running.html#autotoc_md7", null ],
+      [ "Usage", "Running.html#autotoc_md8", null ]
     ] ],
     [ "The tensor module", "tensor_module.html", [
-      [ "Why tensors are importants for physics ?", "tensor_module.html#autotoc_md7", null ],
-      [ "Do Kokkos and DDC support tensor fields ? What can SimiLie do in addition ?", "tensor_module.html#autotoc_md8", null ],
-      [ "Tensor indices", "tensor_module.html#autotoc_md9", null ],
-      [ "Internal mechanism", "tensor_module.html#autotoc_md10", null ],
-      [ "Tensor accessor", "tensor_module.html#autotoc_md11", null ],
-      [ "Tensor class", "tensor_module.html#autotoc_md12", null ],
-      [ "Metric", "tensor_module.html#autotoc_md13", null ],
-      [ "Tensor product", "tensor_module.html#autotoc_md14", null ]
+      [ "Why tensors are importants for physics ?", "tensor_module.html#autotoc_md9", null ],
+      [ "Do Kokkos and DDC support tensor fields ? What can SimiLie do in addition ?", "tensor_module.html#autotoc_md10", null ],
+      [ "Tensor indices", "tensor_module.html#autotoc_md11", null ],
+      [ "Internal mechanism", "tensor_module.html#autotoc_md12", null ],
+      [ "Tensor accessor", "tensor_module.html#autotoc_md13", null ],
+      [ "Tensor class", "tensor_module.html#autotoc_md14", null ],
+      [ "Metric", "tensor_module.html#autotoc_md15", null ],
+      [ "Tensor product", "tensor_module.html#autotoc_md16", null ]
     ] ],
     [ "The exterior module", "exterior_module.html", [
-      [ "Why integro-differential calculus is important for physics ?", "exterior_module.html#autotoc_md15", null ],
-      [ "Discrete exterior calculus", "exterior_module.html#autotoc_md16", [
-        [ "Exterior covariant derivative", "exterior_module.html#autotoc_md17", null ],
-        [ "Simplex", "exterior_module.html#autotoc_md18", null ],
-        [ "Chain", "exterior_module.html#autotoc_md19", null ],
-        [ "Boundary operator", "exterior_module.html#autotoc_md20", null ],
-        [ "Cosimplex", "exterior_module.html#autotoc_md21", null ],
-        [ "Cochain", "exterior_module.html#autotoc_md22", null ],
-        [ "Coboundary operator", "exterior_module.html#autotoc_md23", null ],
-        [ "Transposed coboundary operator", "exterior_module.html#autotoc_md24", null ],
-        [ "Sampling policies and local coefficients", "exterior_module.html#autotoc_md25", null ],
-        [ "Primal and dual cell complexes", "exterior_module.html#autotoc_md26", null ],
-        [ "Volume operator", "exterior_module.html#autotoc_md27", null ],
-        [ "Reduction and reconstruction", "exterior_module.html#autotoc_md28", null ],
-        [ "Hodge star operator", "exterior_module.html#autotoc_md29", null ],
-        [ "Codifferential", "exterior_module.html#autotoc_md30", null ],
-        [ "Laplacian", "exterior_module.html#autotoc_md31", null ]
+      [ "Why integro-differential calculus is important for physics ?", "exterior_module.html#autotoc_md17", null ],
+      [ "Discrete exterior calculus", "exterior_module.html#autotoc_md18", [
+        [ "Exterior covariant derivative", "exterior_module.html#autotoc_md19", null ],
+        [ "Simplex", "exterior_module.html#autotoc_md20", null ],
+        [ "Chain", "exterior_module.html#autotoc_md21", null ],
+        [ "Boundary operator", "exterior_module.html#autotoc_md22", null ],
+        [ "Cosimplex", "exterior_module.html#autotoc_md23", null ],
+        [ "Cochain", "exterior_module.html#autotoc_md24", null ],
+        [ "Coboundary operator", "exterior_module.html#autotoc_md25", null ],
+        [ "Transposed coboundary operator", "exterior_module.html#autotoc_md26", null ],
+        [ "Sampling policies and local coefficients", "exterior_module.html#autotoc_md27", null ],
+        [ "Primal and dual cell complexes", "exterior_module.html#autotoc_md28", null ],
+        [ "Volume operator", "exterior_module.html#autotoc_md29", null ],
+        [ "Reduction and reconstruction", "exterior_module.html#autotoc_md30", null ],
+        [ "Hodge star operator", "exterior_module.html#autotoc_md31", null ],
+        [ "Codifferential", "exterior_module.html#autotoc_md32", null ],
+        [ "Laplacian", "exterior_module.html#autotoc_md33", null ]
       ] ]
     ] ],
     [ "The physics module", "physics_module.html", [
-      [ "Scalar field", "physics_module.html#autotoc_md32", null ],
-      [ "Potential flow", "physics_module.html#autotoc_md33", null ],
-      [ "Magnetostatics", "physics_module.html#autotoc_md34", null ],
-      [ "Elasticity", "physics_module.html#autotoc_md35", [
-        [ "Local material Hodge in 2D", "physics_module.html#autotoc_md36", null ]
+      [ "Scalar field", "physics_module.html#autotoc_md34", null ],
+      [ "Potential flow", "physics_module.html#autotoc_md35", null ],
+      [ "Magnetostatics", "physics_module.html#autotoc_md36", null ],
+      [ "Elasticity", "physics_module.html#autotoc_md37", [
+        [ "Local material Hodge in 2D", "physics_module.html#autotoc_md38", null ]
       ] ]
     ] ],
     [ "taylor_green_vortex", "md_taylor__green__vortex.html", [
       [ "Taylor–Green vortex", "md_taylor__green__vortex.html#taylor_green_vortex", [
-        [ "Fluid problem", "md_taylor__green__vortex.html#autotoc_md37", null ],
-        [ "Electromagnetic extensions", "md_taylor__green__vortex.html#autotoc_md38", null ],
-        [ "Discretization and use", "md_taylor__green__vortex.html#autotoc_md39", null ]
+        [ "Fluid problem", "md_taylor__green__vortex.html#autotoc_md39", null ],
+        [ "Electromagnetic extensions", "md_taylor__green__vortex.html#autotoc_md40", null ],
+        [ "Discretization and use", "md_taylor__green__vortex.html#autotoc_md41", null ]
       ] ]
     ] ],
     [ "The ONELAB interface", "onelab_interface.html", null ],
     [ "Multidomains and potential flow", "multidomains.html", [
-      [ "Domain graph and field ownership", "multidomains.html#autotoc_md40", null ],
-      [ "Differential operators and assembly", "multidomains.html#autotoc_md41", null ],
-      [ "ONELAB potential flow example", "multidomains.html#autotoc_md42", null ]
+      [ "Domain graph and field ownership", "multidomains.html#autotoc_md42", null ],
+      [ "Differential operators and assembly", "multidomains.html#autotoc_md43", null ],
+      [ "ONELAB potential flow example", "multidomains.html#autotoc_md44", null ]
     ] ],
     [ "Namespaces", "namespaces.html", [
       [ "Namespace List", "namespaces.html", "namespaces_dup" ],
@@ -111,14 +112,15 @@ var NAVTREE =
 var NAVTREEINDEX =
 [
 "Running.html",
-"classnavier__stokes__fourier_1_1ThermodynamicRelation.html#ab48f48cb63e834da1189032633620b96",
-"classsil_1_1exterior_1_1CochainIterator.html#ad51e514068dec8bdef9a9fcf2b3085f4",
-"classsil_1_1exterior_1_1LocalChainIterator.html#a5f99d2641d719fa8206e85e75eaa2ae7",
-"classsil_1_1multidomains_1_1Topology.html#addf71d06d439d85e19700dd4411dc941",
-"classsimilie_1_1physics_1_1magnetostatics_1_1MagneticFormResponse.html",
-"namespacemembers_enum.html",
-"physics_module.html",
-"structsil_1_1multidomains_1_1IndexedScalarField.html#a6a45dc597b2db01b1a24d04e6532e719"
+"classnavier__stokes__fourier_1_1ThermodynamicRelation.html#aa3a791022c41308db8b46f85eb8f3b64",
+"classsil_1_1exterior_1_1CochainIterator.html#acfc7730dd6d27a731aa0d42b4147d43e",
+"classsil_1_1exterior_1_1LocalChainIterator.html#a4ae95d0dfeec3fb1a3ea8ce3c4c850d3",
+"classsil_1_1multidomains_1_1Topology.html#ac08935bbf371e0834b7251f447126aa8",
+"classsimilie_1_1physics_1_1magnetodynamics_1_1ResistiveMagnetodynamics.html#ad019af14bb706a1995192a972c1891bd",
+"namespacemembers_d.html",
+"onelab_interface.html",
+"structsil_1_1multidomains_1_1IndexedScalarField.html#a6669664dce3c8a4fea70c7c88c68f7cf",
+"tensor_module.html#autotoc_md9"
 ];
 
 var SYNCONMSG = 'click to disable panel synchronisation';
