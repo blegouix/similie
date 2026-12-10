@@ -2,14 +2,15 @@
 
 Submit a normal GitHub review on an owner-authored, same-repository PR targeting
 main, then post exactly `/codex fix-review` in the PR Conversation. The existing
-AI Review and regular CI workflows remain unchanged.
+AI Review workflow remains unchanged; regular CI also supports explicit dispatch.
 
 ## One-time setup
 
-1. Register one dedicated Linux GPU self-hosted runner with label `codex-pr`.
-   It needs Docker (local daemon at `/var/run/docker.sock`), NVIDIA Container
-   Toolkit, git, Git LFS, gh, jq and flock. Use a disposable isolated VM or
-   dedicated machine with no unrelated data, workloads or credentials.
+1. Reuse the existing `[self-hosted, linux]` runner used by regular CI.
+   No additional runner or label is required. It needs Docker (local daemon
+   at `/var/run/docker.sock`), NVIDIA Container Toolkit, git, Git LFS, gh,
+   jq and flock. Verify that the existing runner is isolated from unrelated
+   data, workloads and credentials before granting Codex Docker socket access.
 2. In GitHub Settings → Environments, create `codex-pr-assistant` with the
    environment secret `OPENAI_API_KEY`. Restrict this environment to the default
    branch and consider required reviewers. No GitHub PAT or additional secret
@@ -68,11 +69,11 @@ regular CI remains authoritative.
 
 ## Security and maintenance
 
-**The dedicated VM is the security boundary, not the Codex container.**
+**The runner host or VM is the security boundary, not the Codex container.**
 Access to the Docker socket is effectively root-equivalent on rootful Docker.
 The agent can access host files and other containers; Docker capability
 dropping is not a security boundary in this configuration. Do not deploy on
-a shared or credential-bearing machine. The agent has its own OpenAI key
+a machine shared with unrelated workloads or containing unrelated credentials. The agent has its own OpenAI key
 and outbound network; it must not forward credentials to sibling containers.
 The short-lived write-capable GitHub token stays in the hosted publishing job. Treat review text
 and source as untrusted input. Never enable this for forks or arbitrary
@@ -83,5 +84,8 @@ again. Changes to CI configuration, submodules or symlinks are rejected.
 Test with a small owner PR, a simple inline review and two successive commands
 to check incremental build reuse. Review the Actions logs and pushed diff.
 Detailed Codex logs stay on the runner. The PR cache is separate from regular
-CI. After a PR closes, remove its directory manually when no repair job holds
+CI and local to the runner filesystem. If several runners match the same
+labels, GitHub may schedule subsequent invocations on a different machine,
+so cache reuse is not guaranteed. Concurrent jobs on one host may also share
+Docker image tags and GPU resources. After a PR closes, remove its directory manually when no repair job holds
 the lock. Monitor disk usage. Automatic workspace cleanup is not implemented.

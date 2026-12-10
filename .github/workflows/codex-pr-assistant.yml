@@ -46,7 +46,7 @@ jobs:
 
   repair:
     needs: authorize
-    runs-on: [self-hosted, linux, codex-pr]
+    runs-on: [self-hosted, linux]
     environment: codex-pr-assistant
     timeout-minutes: 180
     permissions:
@@ -192,5 +192,5 @@ jobs:
           ci_message="One or more CI dispatches failed; see the Actions log and dispatch manually."
         fi
         gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
-          --body "Codex applied review fixes in $new_sha. Codex reported successful build and test validation on the dedicated runner. $ci_message Please review the diff before resolving threads. [Run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+          --body "Codex applied review fixes in $new_sha. Codex reported successful build and test validation on the self-hosted runner. $ci_message Please review the diff before resolving threads. [Run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
         exit "$failed"
