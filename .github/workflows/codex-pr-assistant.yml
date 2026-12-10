@@ -24,13 +24,11 @@ jobs:
        github.event.pull_request.user.login == github.repository_owner &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.base.ref == 'main' &&
-       (contains(github.event.review.body, '/codex address_review') ||
-        contains(github.event.review.body, '/codex address-review'))) ||
+       contains(github.event.review.body, '/codex address-review')) ||
       (github.event_name == 'issue_comment' &&
        github.event.issue.pull_request &&
        github.event.comment.user.login == github.repository_owner &&
-       (contains(github.event.comment.body, '/codex address_review') ||
-        contains(github.event.comment.body, '/codex address-review')))
+       contains(github.event.comment.body, '/codex address-review'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -52,7 +50,7 @@ jobs:
         set -euo pipefail
         # Read untrusted message text as data. Accept an exact command line,
         # including CRLF and surrounding whitespace, anywhere in the message.
-        if ! jq -er '(.review.body // .comment.body // "") | split("\n") | any(.[]; test("^[ \\t]*/codex[ \\t]+address[-_]review[ \\t\\r]*$"))' "$GITHUB_EVENT_PATH" >/dev/null; then
+        if ! jq -er '(.review.body // .comment.body // "") | split("\n") | any(.[]; test("^[ \\t]*/codex[ \\t]+address-review[ \\t\\r]*$"))' "$GITHUB_EVENT_PATH" >/dev/null; then
           echo "No standalone Codex command found."
           exit 0
         fi
@@ -79,6 +77,7 @@ jobs:
       pull-requests: read
     outputs:
       changed: ${{ steps.address-review.outputs.changed }}
+      report_url: ${{ steps.report.outputs.artifact-url }}
     env:
       PR: ${{ github.event.pull_request.number || github.event.issue.number }}
       HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
@@ -146,6 +145,7 @@ jobs:
       run: bash .github/codex-pr/address-review.sh
 
     - name: Upload Codex completion report
+      id: report
       if: always() && (steps.address-review.outcome == 'success' || steps.address-review.outcome == 'failure')
       uses: actions/upload-artifact@v7
       with:
@@ -242,3 +242,28 @@ jobs:
         gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
           --body "Codex applied review fixes in $new_sha. Codex reported successful build and test validation on the self-hosted runner. $ci_message Please review the diff before resolving threads. [Run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
         exit "$failed"
+
+  reply:
+    needs: [authorize, address-review, publish]
+    if: always() && needs.authorize.outputs.accepted == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+      TRIGGER_URL: ${{ github.event.review.html_url || github.event.comment.html_url }}
+      REPORT_URL: ${{ needs.address-review.outputs.report_url }}
+      AGENT_RESULT: ${{ needs.address-review.result }}
+      PUBLISH_RESULT: ${{ needs.publish.result }}
+    steps:
+    - name: Reply to the triggering message
+      run: |
+        set -euo pipefail
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        body=$(printf 'In response to [your request](%s):\n\nCodex execution: **%s**. Publishing: **%s**.\n\n[Agent answer and job summary](%s)' "$TRIGGER_URL" "$AGENT_RESULT" "$PUBLISH_RESULT" "$run_url")
+        if [[ -n "$REPORT_URL" ]]; then
+          body=$(printf '%s\n\n[Download the agent response](%s)' "$body" "$REPORT_URL")
+        fi
+        gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "$body"

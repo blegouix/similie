@@ -34,6 +34,8 @@ test -S "$socket"
 agent_id=$(docker image inspect --format '{{.Id}}' similie_codex:latest)
 [[ "$agent_id" =~ ^sha256:[0-9a-f]{64}$ ]]
 mkdir -p "$root/home"
+# Isolated Codex history is retained with this PR's workspace.
+mkdir -p "$root/home/.codex"
 source="$root/source"
 if [[ ! -d "$source/.git" ]]; then
     git clone --no-checkout "https://github.com/$GITHUB_REPOSITORY.git" "$source"
@@ -116,12 +118,28 @@ docker run --rm --user "$(id -u):$(id -g)" --group-add "$(stat -c '%g' "$socket"
     --workdir "$source" --entrypoint /bin/bash \
     -e "HOME=$root/home" -e CODEX_API_KEY \
     "$agent_id" --noprofile --norc -c '
-        codex exec --json --dangerously-bypass-approvals-and-sandbox \
-            -c "shell_environment_policy.exclude=[\"CODEX_API_KEY\",\"OPENAI_API_KEY\"]" \
-            --output-schema "$1/report-schema.json" \
-            --output-last-message "$1/report.json" - < "$1/prompt.md"
+        set -euo pipefail
+        export CODEX_HOME="$1/home/.codex"
+        args=(--json --dangerously-bypass-approvals-and-sandbox
+              -c "shell_environment_policy.exclude=[\"CODEX_API_KEY\",\"OPENAI_API_KEY\"]"
+              --output-schema "$1/report-schema.json"
+              --output-last-message "$1/report.json")
+        if [[ -s "$1/session-id" ]]; then
+            session=$(cat "$1/session-id")
+            [[ "$session" =~ ^[0-9a-fA-F-]{36}$ ]]
+            codex exec "${args[@]}" resume "$session" - < "$1/prompt.md"
+        else
+            codex exec "${args[@]}" - < "$1/prompt.md"
+        fi
     ' bash "$root" > "$RUNNER_TEMP/codex-agent.jsonl" 2> "$RUNNER_TEMP/codex-agent.stderr" || {
     status=$?
+    # Retain the thread ID even when a turn fails after creating the session.
+    if [[ ! -s "$root/session-id" ]]; then
+        session=$(jq -Rrs 'split("\n") | map(fromjson? | select(.type == "thread.started") | .thread_id) | first // empty' < "$RUNNER_TEMP/codex-agent.jsonl" || true)
+        if [[ "$session" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            printf '%s\n' "$session" > "$root/session-id"
+        fi
+    fi
     echo "Codex exited with status $status."
     # Public Actions logs must not contain raw agent output or command results.
     # Surface only known diagnostic categories; keep the full logs on the host.
@@ -153,6 +171,16 @@ docker run --rm --user "$(id -u):$(id -g)" --group-add "$(stat -c '%g' "$socket"
     echo "Full Codex logs remain on the runner."
     exit "$status"
 }
+# Bind all later turns to the exact first session, not a global latest session.
+session=$(jq -Rrs 'split("\n") | map(fromjson? | select(.type == "thread.started") | .thread_id) | first // empty' < "$RUNNER_TEMP/codex-agent.jsonl")
+if [[ -s "$root/session-id" ]]; then
+    [[ -z "$session" || "$session" == "$(cat "$root/session-id")" ]] || { echo "Unexpected Codex session ID" >&2; exit 1; }
+else
+    [[ "$session" =~ ^[0-9a-fA-F-]{36}$ ]] || { echo "Missing Codex session ID" >&2; exit 1; }
+    printf '%s\n' "$session" > "$root/session-id"
+fi
+echo "Codex session: $(cat "$root/session-id")"
+
 # Validate the report structure before displaying or publishing it.
 jq -e '(.status == "validated" or .status == "no_changes" or .status == "blocked") and
        (.summary | type == "string") and
