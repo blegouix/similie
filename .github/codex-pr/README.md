@@ -97,7 +97,9 @@ again. Changes to CI configuration, submodules or symlinks are rejected.
 
 Test with a small owner PR, a simple inline review and two successive commands
 to check incremental build reuse. Review the Actions logs and pushed diff.
-Detailed Codex logs stay on the runner. The PR cache is separate from regular
+Detailed Codex JSON event and stderr logs stay on the runner. On failure,
+Actions shows known error categories and redacted CLI error events. The
+`OPENAI_API_KEY` secret is passed to the non-interactive CLI as `CODEX_API_KEY`. The PR cache is separate from regular
 CI and local to the runner filesystem. If several runners match the same
 labels, GitHub may schedule subsequent invocations on a different machine,
 so cache reuse is not guaranteed. Concurrent jobs on one host may also share

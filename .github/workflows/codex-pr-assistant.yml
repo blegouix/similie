@@ -120,7 +120,7 @@ jobs:
     - name: Address review and validate with Codex
       id: address-review
       env:
-        OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       run: bash .github/codex-pr/address-review.sh
 
     - name: Upload Codex completion report

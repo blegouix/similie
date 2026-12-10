@@ -6,7 +6,7 @@ set -euo pipefail
 umask 077
 
 [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
-: "${OPENAI_API_KEY:?Configure the environment secret}"
+: "${CODEX_API_KEY:?Configure the OPENAI_API_KEY environment secret}"
 # The host need not have jq installed.
 jq() {
     docker --host unix:///var/run/docker.sock run --rm -i \
@@ -110,13 +110,46 @@ docker run --rm --user "$(id -u):$(id -g)" --group-add "$(stat -c '%g' "$socket"
     --mount "type=bind,src=$root,dst=$root" \
     --mount "type=bind,src=$socket,dst=/var/run/docker.sock" \
     --workdir "$source" --entrypoint /bin/bash \
-    -e "HOME=$root/home" -e OPENAI_API_KEY \
+    -e "HOME=$root/home" -e CODEX_API_KEY \
     "$agent_id" --noprofile --norc -c '
-        codex exec --dangerously-bypass-approvals-and-sandbox \
+        codex exec --json --dangerously-bypass-approvals-and-sandbox \
+            -c "shell_environment_policy.exclude=[\"CODEX_API_KEY\",\"OPENAI_API_KEY\"]" \
             --output-schema "$1/report-schema.json" \
             --output-last-message "$1/report.json" - < "$1/prompt.md"
-    ' bash "$root" > "$RUNNER_TEMP/codex-agent.log" 2>&1 || { echo "Codex failed; see runner-local codex-agent.log" >&2; exit 1; }
-unset OPENAI_API_KEY
+    ' bash "$root" > "$RUNNER_TEMP/codex-agent.jsonl" 2> "$RUNNER_TEMP/codex-agent.stderr" || {
+    status=$?
+    echo "Codex exited with status $status."
+    # Public Actions logs must not contain raw agent output or command results.
+    # Surface only known diagnostic categories; keep the full logs on the host.
+    for pattern in \
+        '401|unauthorized|authentication|invalid_api_key|missing.*api.key|not logged in' \
+        '403|forbidden|permission_denied' \
+        '429|rate.limit|insufficient_quota|quota|billing' \
+        'model_not_found|unsupported model|model.*not supported|model.*not available' \
+        'invalid.*schema|invalid_json_schema|output.schema' \
+        'connection refused|connection reset|timed out|timeout|network|certificate|TLS' \
+        'permission denied|read.only file system|not a git repository|dubious ownership' \
+        'unknown argument|unexpected argument|unrecognized option|not found'; do
+        if grep -Eiq "$pattern" "$RUNNER_TEMP/codex-agent.stderr" "$RUNNER_TEMP/codex-agent.jsonl"; then
+            printf 'Possible failure category: %s\n' "$pattern"
+        fi
+    done
+    # Error events are distinct from agent messages, tool output and reasoning.
+    # Redact the current key and common credential patterns before printing.
+    jq -Rr 'fromjson? | select(.type == "error" or .type == "turn.failed") | (.message // .error.message // empty) | strings' \
+        < "$RUNNER_TEMP/codex-agent.jsonl" |
+        head -c 4096 |
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line=${line//"$CODEX_API_KEY"/[REDACTED]}
+            printf '%s\n' "$line" |
+                sed -E 's/(sk-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|Bearer [^[:space:]]+)/[REDACTED]/g' |
+                tr -cd '\11\12\15\40-\176' |
+                sed 's/^/Codex error: /'
+        done || true
+    echo "Full Codex logs remain on the runner."
+    exit "$status"
+}
+unset CODEX_API_KEY
 
 jq -e '(.status == "validated" or .status == "no_changes") and
        (.summary | type == "string") and
