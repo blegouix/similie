@@ -124,11 +124,13 @@ jobs:
       run: bash .github/codex-pr/address-review.sh
 
     - name: Upload Codex completion report
-      if: always() && steps.address-review.outcome == 'success'
+      if: always() && (steps.address-review.outcome == 'success' || steps.address-review.outcome == 'failure')
       uses: actions/upload-artifact@v7
       with:
         name: codex-report-${{ github.run_id }}-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/codex-result/report.json
+        path: |
+          ${{ runner.temp }}/codex-result/report.json
+          ${{ runner.temp }}/codex-result/response.txt
         if-no-files-found: ignore
         retention-days: 7
 

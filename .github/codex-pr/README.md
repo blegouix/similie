@@ -76,8 +76,10 @@ synthetic merge commit; normal pull_request CI is unchanged. Depending on branch
 protection, a normal merge-commit check may still need approval. The existing
 read-only AI Review workflow is not explicitly dispatched. Review threads remain open
 for the human reviewer. There is no automatic commit on failure or no-op.
-The completion report is attached even for a successful no-op; the patch is
-attached when changes are validated. Validation is now
+The final Codex response (status, summary and validation commands/results) is
+printed in the Actions log and job summary, and attached alongside the
+structured completion report, including for no-op and blocked responses.
+Only validated changes produce a patch and trigger the publishing job. Validation is now
 agent-directed and self-reported, not an independent fixed build/test gate;
 regular CI remains authoritative.
 

@@ -5,6 +5,8 @@
 set -euo pipefail
 umask 077
 
+rm -f "$RUNNER_TEMP/codex-result/response.txt" "$RUNNER_TEMP/codex-result/report.json" "$RUNNER_TEMP/codex-result/changes.patch"
+
 [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
 : "${CODEX_API_KEY:?Configure the OPENAI_API_KEY environment secret}"
 # The host need not have jq installed.
@@ -149,12 +151,44 @@ docker run --rm --user "$(id -u):$(id -g)" --group-add "$(stat -c '%g' "$socket"
     echo "Full Codex logs remain on the runner."
     exit "$status"
 }
+# Validate the report structure before displaying or publishing it.
+jq -e '(.status == "validated" or .status == "no_changes" or .status == "blocked") and
+       (.summary | type == "string") and
+       (.validation | type == "array" and all(.[]; type == "string"))' < "$root/report.json" >/dev/null ||
+    { echo "Codex did not produce a valid completion report" >&2; exit 1; }
+
+# Only expose the final response, not the raw transcript or tool outputs.
+# Redact credentials and prefix every line so model output cannot execute
+# GitHub Actions workflow commands.
+mkdir -p "$RUNNER_TEMP/codex-result"
+jq -r '["Status: " + .status, "", .summary, "", "Validation:"] + (.validation | map("- " + .)) | .[]' \
+    < "$root/report.json" |
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=${line//"$CODEX_API_KEY"/[REDACTED]}
+        printf '%s\n' "$line" |
+            sed -E 's/(sk-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|Bearer [^[:space:]]+)/[REDACTED]/g' |
+            tr -cd '\11\12\40-\176\200-\377' |
+            sed 's/^/Codex: /'
+    done > "$RUNNER_TEMP/codex-result/response.txt"
+while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line//"$CODEX_API_KEY"/[REDACTED]}
+    printf '%s\n' "$line"
+done < "$root/report.json" |
+    sed -E 's/(sk-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|Bearer [A-Za-z0-9._~+\/-]+)/[REDACTED]/g' \
+    > "$RUNNER_TEMP/codex-result/report.json"
 unset CODEX_API_KEY
 
-jq -e '(.status == "validated" or .status == "no_changes") and
-       (.summary | type == "string") and
-       (.validation | type == "array")' < "$root/report.json" >/dev/null ||
-    { echo "Codex did not report successful completion; inspect runner-local report.json" >&2; exit 1; }
+echo '=== Codex final response ==='
+cat "$RUNNER_TEMP/codex-result/response.txt"
+{
+    echo '## Codex final response'
+    echo
+    # Indentation renders the response as plain text in the job summary.
+    sed 's/^/    /' "$RUNNER_TEMP/codex-result/response.txt"
+} >> "$GITHUB_STEP_SUMMARY"
+
+jq -e '.status != "blocked"' < "$root/report.json" >/dev/null ||
+    { echo "Codex reported blocked; see the response above" >&2; exit 1; }
 
 [[ $(git rev-parse HEAD) == "$HEAD_SHA" ]] || { echo "Agent changed HEAD" >&2; exit 1; }
 # Do not stage generated build trees, even if they are not ignored.
@@ -171,7 +205,6 @@ if git diff --cached --raw --no-renames | grep -Eq '^:[0-7]+ (120000|160000) |^:
 fi
 if git diff --cached --quiet; then
     mkdir -p "$RUNNER_TEMP/codex-result"
-    cp "$root/report.json" "$RUNNER_TEMP/codex-result/report.json"
     echo "changed=false" >> "$GITHUB_OUTPUT"
     exit 0
 fi
@@ -181,5 +214,4 @@ jq -e '.status == "validated" and (.validation | length > 0)' < "$root/report.js
     { echo "Changes were not validated by Codex" >&2; exit 1; }
 mkdir -p "$RUNNER_TEMP/codex-result"
 git diff --cached --binary --full-index --no-ext-diff > "$RUNNER_TEMP/codex-result/changes.patch"
-cp "$root/report.json" "$RUNNER_TEMP/codex-result/report.json"
 echo "changed=true" >> "$GITHUB_OUTPUT"
