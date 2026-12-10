@@ -58,7 +58,8 @@ jobs:
     env:
       PR: ${{ github.event.issue.number }}
       HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
-      IMAGE: ${{ vars.CODEX_CUDA_IMAGE }}
+      CODEX_IMAGE: ${{ vars.CODEX_AGENT_IMAGE || 'similie_codex:local' }}
+      SIMILIE_IMAGE: ${{ vars.CODEX_CUDA_IMAGE || 'similie_env:latest' }}
       THREADS: ${{ vars.COMPILATION_NUM_THREADS || '8' }}
     steps:
     - name: Check out trusted orchestration only
