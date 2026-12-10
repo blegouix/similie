@@ -3,10 +3,10 @@ SPDX-FileCopyrightText: 2026 Baptiste Legouix
 SPDX-License-Identifier: AGPL-3.0-or-later
 -->
 
-# Codex PR assistant (experimental)
+# codex-pr-assistant (experimental)
 
 Submit a normal GitHub review on an owner-authored, same-repository PR targeting
-main. Start the review summary with `/codex fix-review` and submit the review.
+main. Start the review summary with `/codex address-review` and submit the review.
 The workflow listens to `pull_request_review` (submitted), not issue comments. The existing
 AI Review workflow remains unchanged; regular CI also supports explicit dispatch.
 
@@ -38,7 +38,7 @@ from the PR merge ref, so inspect changes to workflows before approving a run.
 
 Each authorized invocation automatically builds `similie_codex:latest`
 from the authorized reviewed revision's `docker/codex_pr/Dockerfile`, using normal
-Docker layer caching. The image contains Codex CLI, Node.js, Git, Docker CLI
+Docker layer caching. The image contains Codex CLI, Node.js, Git, GitHub CLI (`gh`), Docker CLI
 and Buildx, not the project toolchain. Codex reads the PR's `AGENTS.md` and
 autonomously manages its development environment, images, compilation, tests
 and any required simulations. The workflow does not select or build a project
@@ -99,5 +99,5 @@ Detailed Codex logs stay on the runner. The PR cache is separate from regular
 CI and local to the runner filesystem. If several runners match the same
 labels, GitHub may schedule subsequent invocations on a different machine,
 so cache reuse is not guaranteed. Concurrent jobs on one host may also share
-Docker image tags and GPU resources. After a PR closes, remove its directory manually when no repair job holds
+Docker image tags and GPU resources. After a PR closes, remove its directory manually when no address-review job holds
 the lock. Monitor disk usage. Automatic workspace cleanup is not implemented.

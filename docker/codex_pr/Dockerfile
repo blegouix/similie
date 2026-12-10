@@ -5,7 +5,7 @@
 FROM docker:28-cli AS docker_cli
 FROM node:22-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates git git-lfs ripgrep jq \
+    bash ca-certificates git git-lfs ripgrep jq gh \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker_cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx

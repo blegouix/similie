@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Baptiste Legouix
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # AI-GENERATED
-name: Codex PR assistant
-run-name: Codex PR assistant · PR #${{ github.event.pull_request.number }}
+name: codex-pr-assistant
+run-name: codex-pr-assistant · PR #${{ github.event.pull_request.number }}
 
 on:
   pull_request_review:
@@ -21,7 +21,7 @@ jobs:
       github.event.pull_request.user.login == github.repository_owner &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
-      startsWith(github.event.review.body, '/codex fix-review')
+      startsWith(github.event.review.body, '/codex address-review')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,7 +49,7 @@ jobs:
         echo "head_sha=$(jq -r .head.sha "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
         echo "head_ref=$(jq -r .head.ref "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
 
-  repair:
+  address-review:
     needs: authorize
     runs-on: [self-hosted, linux]
     environment: codex-pr-assistant
@@ -58,7 +58,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      changed: ${{ steps.repair.outputs.changed }}
+      changed: ${{ steps.address-review.outputs.changed }}
     env:
       PR: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
@@ -107,14 +107,14 @@ jobs:
           jq --arg owner "$OWNER" '[.[][] | select(.user.login == $owner and .state != "DISMISSED" and .state != "PENDING" and (.body // "") != "") | {state,body,commit_id,html_url}]' \
           > "$RUNNER_TEMP/codex-review-bodies.json"
 
-    - name: Repair and validate with Codex
-      id: repair
+    - name: Address review and validate with Codex
+      id: address-review
       env:
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      run: bash .github/codex-pr/repair.sh
+      run: bash .github/codex-pr/address-review.sh
 
     - name: Upload Codex completion report
-      if: always() && steps.repair.outcome == 'success'
+      if: always() && steps.address-review.outcome == 'success'
       uses: actions/upload-artifact@v7
       with:
         name: codex-report-${{ github.run_id }}-${{ github.run_attempt }}
@@ -123,7 +123,7 @@ jobs:
         retention-days: 7
 
     - name: Upload validated patch
-      if: steps.repair.outputs.changed == 'true'
+      if: steps.address-review.outputs.changed == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: codex-patch-${{ github.run_id }}-${{ github.run_attempt }}
@@ -134,8 +134,8 @@ jobs:
         retention-days: 1
 
   publish:
-    needs: [authorize, repair]
-    if: needs.repair.outputs.changed == 'true'
+    needs: [authorize, address-review]
+    if: needs.address-review.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -173,7 +173,7 @@ jobs:
           echo "Symlink or gitlink changes are not allowed" >&2
           exit 1
         fi
-        git -c core.hooksPath=/dev/null -c user.name='Codex PR assistant' \
+        git -c core.hooksPath=/dev/null -c user.name='codex-pr-assistant' \
           -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
           commit -m "Address PR review with Codex"
 
