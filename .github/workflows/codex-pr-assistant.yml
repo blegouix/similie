@@ -7,14 +7,64 @@ run-name: Codex PR assistant · PR #${{ github.event.issue.number }}
 on:
   issue_comment:
     types: [created]
+  # Temporary pre-merge smoke test; remove before merging PR #156.
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
 
 permissions: {}
 
 concurrency:
-  group: codex-pr-${{ github.event.issue.number }}
+  group: codex-pr-${{ github.event.issue.number || github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
+  pre-merge-smoke:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.number == 156 &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'codex-pr-assistant'
+    runs-on: [self-hosted, linux]
+    environment: base-ci-run
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - name: Build Codex agent image
+      run: docker --host unix:///var/run/docker.sock build -t similie_codex:latest docker/codex_pr
+    - name: Verify Codex CLI, Docker socket and nested bind mounts
+      shell: bash
+      run: |
+        set -euo pipefail
+        root=$(mktemp -d "$RUNNER_TEMP/codex-smoke.XXXXXX")
+        root=$(realpath "$root")
+        trap 'rm -rf "$root"' EXIT
+        mkdir -p "$root/source/agent_build" "$root/home"
+        printf '%s\n' 'persistent build marker' > "$root/source/agent_build/marker"
+        docker --host unix:///var/run/docker.sock run --rm \
+          --user "$(id -u):$(id -g)" --group-add "$(stat -c '%g' /var/run/docker.sock)" \
+          --cap-drop ALL --security-opt no-new-privileges \
+          --mount "type=bind,src=$root,dst=$root" \
+          --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+          --workdir "$root/source" --entrypoint /bin/bash -e "HOME=$root/home" \
+          similie_codex:latest --noprofile --norc -c '
+            set -euo pipefail
+            codex --version
+            codex exec --help >/dev/null
+            docker version
+            docker buildx version
+            docker run --rm --user "$(id -u):$(id -g)" \
+              --mount "type=bind,src=$PWD,dst=$PWD" --workdir "$PWD" \
+              --entrypoint /bin/bash similie_codex:latest -c "test -f agent_build/marker && touch agent_build/nested"
+          '
+        test -f "$root/source/agent_build/nested"
+        echo "Codex image and nested Docker workspace smoke test passed."
+
   authorize:
     if: >-
       github.event.issue.pull_request &&

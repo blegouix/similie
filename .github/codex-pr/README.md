@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 Baptiste Legouix
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
 # Codex PR assistant (experimental)
 
 Submit a normal GitHub review on an owner-authored, same-repository PR targeting
