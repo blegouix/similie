@@ -7,7 +7,12 @@ umask 077
 
 [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
 : "${OPENAI_API_KEY:?Configure the environment secret}"
-if [[ $(jq length "$RUNNER_TEMP/codex-reviews.json") == 0 && $(jq length "$RUNNER_TEMP/codex-review-bodies.json") == 0 ]]; then
+# The host need not have jq installed.
+jq() {
+    docker --host unix:///var/run/docker.sock run --rm -i \
+        --entrypoint jq similie_codex:latest "$@"
+}
+if [[ $(jq length < "$RUNNER_TEMP/codex-reviews.json") == 0 && $(jq length < "$RUNNER_TEMP/codex-review-bodies.json") == 0 ]]; then
     echo "No owner review comments to address."
     echo "changed=false" >> "$GITHUB_OUTPUT"
     exit 0
@@ -108,7 +113,7 @@ unset OPENAI_API_KEY
 
 jq -e '(.status == "validated" or .status == "no_changes") and
        (.summary | type == "string") and
-       (.validation | type == "array")' "$root/report.json" >/dev/null ||
+       (.validation | type == "array")' < "$root/report.json" >/dev/null ||
     { echo "Codex did not report successful completion; inspect runner-local report.json" >&2; exit 1; }
 
 [[ $(git rev-parse HEAD) == "$HEAD_SHA" ]] || { echo "Agent changed HEAD" >&2; exit 1; }
@@ -132,7 +137,7 @@ if git diff --cached --quiet; then
 fi
 # Codex chooses the actual build/test commands. The structured report is a
 # completion gate, not independent verification; regular CI remains authoritative.
-jq -e '.status == "validated" and (.validation | length > 0)' "$root/report.json" >/dev/null ||
+jq -e '.status == "validated" and (.validation | length > 0)' < "$root/report.json" >/dev/null ||
     { echo "Changes were not validated by Codex" >&2; exit 1; }
 mkdir -p "$RUNNER_TEMP/codex-result"
 git diff --cached --binary --full-index --no-ext-diff > "$RUNNER_TEMP/codex-result/changes.patch"

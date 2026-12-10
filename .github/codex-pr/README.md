@@ -14,8 +14,8 @@ AI Review workflow remains unchanged; regular CI also supports explicit dispatch
 
 1. Reuse the existing `[self-hosted, linux]` runner used by regular CI.
    No additional runner or label is required. It needs Docker (local daemon
-   at `/var/run/docker.sock`), NVIDIA Container Toolkit, git, Git LFS, gh,
-   jq and flock. Verify that the existing runner is isolated from unrelated
+   at `/var/run/docker.sock`), NVIDIA Container Toolkit, git, Git LFS and flock.
+   GitHub CLI and jq are supplied by the Codex image. Verify that the existing runner is isolated from unrelated
    data, workloads and credentials before granting Codex Docker socket access.
 2. In GitHub Settings → Environments, create `codex-pr-assistant` with the
    environment secret `OPENAI_API_KEY`. Allow the intended PR deployment refs

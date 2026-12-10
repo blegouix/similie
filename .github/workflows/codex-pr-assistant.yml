@@ -78,7 +78,17 @@ jobs:
         OWNER: ${{ github.repository_owner }}
       run: |
         set -euo pipefail
-        gh api graphql --paginate --slurp \
+        # Run the API client in the freshly built image, not on the host.
+        # This temporary container has a read-only GitHub token but no Docker socket.
+        gh() {
+          docker --host unix:///var/run/docker.sock run --rm -e GH_TOKEN \
+            --entrypoint gh similie_codex:latest "$@"
+        }
+        jq() {
+          docker --host unix:///var/run/docker.sock run --rm -i \
+            --entrypoint jq similie_codex:latest "$@"
+        }
+        gh api graphql --paginate \
           -f query='query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
             repository(owner:$owner,name:$name) {
               pullRequest(number:$number) {
@@ -94,8 +104,8 @@ jobs:
               }
             }
           }' -f owner="$OWNER" -f name="${GITHUB_REPOSITORY#*/}" -F number="$PR" \
-          > "$RUNNER_TEMP/codex-threads.json"
-        jq -e 'all(.[]; (.errors // []) | length == 0)' "$RUNNER_TEMP/codex-threads.json" >/dev/null
+          | jq -s '.' > "$RUNNER_TEMP/codex-threads.json"
+        jq -e 'all(.[]; (.errors // []) | length == 0)' < "$RUNNER_TEMP/codex-threads.json" >/dev/null
         jq --arg owner "$OWNER" '[
           .[].data.repository.pullRequest.reviewThreads.nodes[]
           | select(.isResolved == false)
@@ -103,8 +113,8 @@ jobs:
           | select(.comments.nodes | length > 0)
         ]' "$RUNNER_TEMP/codex-threads.json" > "$RUNNER_TEMP/codex-reviews.json"
         # Include review submission bodies as well (not just inline comments).
-        gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" |
-          jq --arg owner "$OWNER" '[.[][] | select(.user.login == $owner and .state != "DISMISSED" and .state != "PENDING" and (.body // "") != "") | {state,body,commit_id,html_url}]' \
+        gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" |
+          jq -s --arg owner "$OWNER" '[.[][] | select(.user.login == $owner and .state != "DISMISSED" and .state != "PENDING" and (.body // "") != "") | {state,body,commit_id,html_url}]' \
           > "$RUNNER_TEMP/codex-review-bodies.json"
 
     - name: Address review and validate with Codex
