@@ -1,0 +1,181 @@
+# SPDX-FileCopyrightText: 2026 Baptiste Legouix
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# AI-GENERATED
+name: Codex PR assistant
+run-name: Codex PR assistant · PR #${{ github.event.issue.number }}
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: codex-pr-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    if: >-
+      vars.CODEX_PR_ENABLED == 'true' &&
+      github.event.issue.pull_request &&
+      github.event.comment.user.login == github.repository_owner &&
+      github.event.comment.body == '/codex fix-review'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      head_ref: ${{ steps.pr.outputs.head_ref }}
+    steps:
+    - name: Authorize current PR head
+      id: pr
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.issue.number }}
+        OWNER: ${{ github.repository_owner }}
+      run: |
+        set -euo pipefail
+        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$RUNNER_TEMP/pr.json"
+        jq -e --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" '
+          .state == "open" and .head.repo.full_name == $repo and
+          .user.login == $owner and .base.ref == "main" and .head.ref != "main"
+        ' "$RUNNER_TEMP/pr.json" >/dev/null
+        echo "head_sha=$(jq -r .head.sha "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
+        echo "head_ref=$(jq -r .head.ref "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
+
+  repair:
+    needs: authorize
+    runs-on: [self-hosted, linux, codex-pr]
+    environment: codex-pr-assistant
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.repair.outputs.changed }}
+    env:
+      PR: ${{ github.event.issue.number }}
+      HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+      IMAGE: ${{ vars.CODEX_CUDA_IMAGE }}
+      THREADS: ${{ vars.COMPILATION_NUM_THREADS || '8' }}
+    steps:
+    - name: Check out trusted orchestration only
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+
+    - name: Collect unresolved owner review threads
+      env:
+        GH_TOKEN: ${{ github.token }}
+        OWNER: ${{ github.repository_owner }}
+      run: |
+        set -euo pipefail
+        gh api graphql --paginate --slurp \
+          -f query='query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
+            repository(owner:$owner,name:$name) {
+              pullRequest(number:$number) {
+                reviewThreads(first:50,after:$endCursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { isResolved isOutdated path line originalLine
+                    comments(first:100) {
+                      pageInfo { hasNextPage }
+                      nodes { author { login } body url }
+                    }
+                  }
+                }
+              }
+            }
+          }' -f owner="$OWNER" -f name="${GITHUB_REPOSITORY#*/}" -F number="$PR" \
+          > "$RUNNER_TEMP/codex-threads.json"
+        jq -e 'all(.[]; (.errors // []) | length == 0)' "$RUNNER_TEMP/codex-threads.json" >/dev/null
+        jq --arg owner "$OWNER" '[
+          .[].data.repository.pullRequest.reviewThreads.nodes[]
+          | select(.isResolved == false)
+          | .comments.nodes |= map(select(.author.login == $owner))
+          | select(.comments.nodes | length > 0)
+        ]' "$RUNNER_TEMP/codex-threads.json" > "$RUNNER_TEMP/codex-reviews.json"
+        # Include review submission bodies as well (not just inline comments).
+        gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" |
+          jq --arg owner "$OWNER" '[.[][] | select(.user.login == $owner and .state != "DISMISSED" and .state != "PENDING" and (.body // "") != "") | {state,body,commit_id,html_url}]' \
+          > "$RUNNER_TEMP/codex-review-bodies.json"
+
+    - name: Repair and independently validate
+      id: repair
+      env:
+        OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      run: bash .github/codex-pr/repair.sh
+
+    - name: Upload validated patch
+      if: steps.repair.outputs.changed == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: codex-patch-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/codex-result/changes.patch
+        if-no-files-found: error
+        retention-days: 1
+
+  publish:
+    needs: [authorize, repair]
+    if: needs.repair.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      PR: ${{ github.event.issue.number }}
+      HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+      HEAD_REF: ${{ needs.authorize.outputs.head_ref }}
+    steps:
+    - name: Check out exact authorized revision
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ needs.authorize.outputs.head_sha }}
+        lfs: false
+        submodules: false
+        persist-credentials: false
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: codex-patch-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/codex-result
+
+    - name: Apply patch without executing PR code
+      run: |
+        set -euo pipefail
+        git -c core.hooksPath=/dev/null apply --index "$RUNNER_TEMP/codex-result/changes.patch"
+        git diff --cached --check
+        # Do not let this agent change CI, orchestration, submodules or symlinks.
+        if ! git diff --cached --quiet -- .github .gitmodules; then
+          echo "Changes to GitHub configuration or submodules are not allowed" >&2
+          exit 1
+        fi
+        if git diff --cached --raw --no-renames | grep -Eq '^:[0-7]+ (120000|160000) |^:(120000|160000) '; then
+          echo "Symlink or gitlink changes are not allowed" >&2
+          exit 1
+        fi
+        git -c core.hooksPath=/dev/null -c user.name='Codex PR assistant' \
+          -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+          commit -m "Address PR review with Codex"
+
+    - name: Verify PR head and push without overwriting newer work
+      env:
+        GH_TOKEN: ${{ github.token }}
+        # Optional fine-grained token (contents:write), to trigger normal CI.
+        PUSH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN || github.token }}
+        OWNER: ${{ github.repository_owner }}
+      run: |
+        set -euo pipefail
+        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+          jq -e --arg sha "$HEAD_SHA" --arg ref "$HEAD_REF" --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" '
+            .state == "open" and .head.sha == $sha and .head.ref == $ref and
+            .head.repo.full_name == $repo and .user.login == $owner and .base.ref == "main"
+          ' >/dev/null
+        GH_TOKEN="$PUSH_TOKEN" gh auth setup-git
+        # Exact lease also rejects concurrent rewinds/deletions.
+        git -c core.hooksPath=/dev/null push \
+          --force-with-lease="refs/heads/$HEAD_REF:$HEAD_SHA" origin "HEAD:refs/heads/$HEAD_REF"
+        gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+          --body "Codex applied review fixes in $(git rev-parse --short HEAD). Incremental CUDA build and CTest passed on the dedicated runner. Please review the diff before resolving threads. [Run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
