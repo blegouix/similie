@@ -17,7 +17,6 @@ concurrency:
 jobs:
   authorize:
     if: >-
-      vars.CODEX_PR_ENABLED == 'true' &&
       github.event.issue.pull_request &&
       github.event.comment.user.login == github.repository_owner &&
       github.event.comment.body == '/codex fix-review'
@@ -58,15 +57,15 @@ jobs:
     env:
       PR: ${{ github.event.issue.number }}
       HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
-      CODEX_IMAGE: ${{ vars.CODEX_AGENT_IMAGE || 'similie_codex:local' }}
-      SIMILIE_IMAGE: ${{ vars.CODEX_CUDA_IMAGE || 'similie_env:latest' }}
-      THREADS: ${{ vars.COMPILATION_NUM_THREADS || '8' }}
     steps:
     - name: Check out trusted orchestration only
       uses: actions/checkout@v6
       with:
         ref: ${{ github.sha }}
         persist-credentials: false
+
+    - name: Build Codex agent image
+      run: docker --host unix:///var/run/docker.sock build -t similie_codex:latest docker/codex_pr
 
     - name: Collect unresolved owner review threads
       env:
@@ -103,7 +102,7 @@ jobs:
           jq --arg owner "$OWNER" '[.[][] | select(.user.login == $owner and .state != "DISMISSED" and .state != "PENDING" and (.body // "") != "") | {state,body,commit_id,html_url}]' \
           > "$RUNNER_TEMP/codex-review-bodies.json"
 
-    - name: Repair and independently validate
+    - name: Repair and validate with Codex
       id: repair
       env:
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -114,7 +113,9 @@ jobs:
       uses: actions/upload-artifact@v7
       with:
         name: codex-patch-${{ github.run_id }}-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/codex-result/changes.patch
+        path: |
+          ${{ runner.temp }}/codex-result/changes.patch
+          ${{ runner.temp }}/codex-result/report.json
         if-no-files-found: error
         retention-days: 1
 
@@ -122,6 +123,7 @@ jobs:
     needs: [authorize, repair]
     if: needs.repair.outputs.changed == 'true'
     runs-on: ubuntu-latest
+    environment: codex-pr-publish
     permissions:
       contents: write
       pull-requests: write
@@ -164,8 +166,8 @@ jobs:
     - name: Verify PR head and push without overwriting newer work
       env:
         GH_TOKEN: ${{ github.token }}
-        # Optional fine-grained token (contents:write), to trigger normal CI.
-        PUSH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN || github.token }}
+        # Fine-grained token (contents:write), to trigger normal CI.
+        PUSH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
         OWNER: ${{ github.repository_owner }}
       run: |
         set -euo pipefail
@@ -174,9 +176,10 @@ jobs:
             .state == "open" and .head.sha == $sha and .head.ref == $ref and
             .head.repo.full_name == $repo and .user.login == $owner and .base.ref == "main"
           ' >/dev/null
+        : "${PUSH_TOKEN:?Configure CODEX_PUSH_TOKEN in the publishing environment}"
         GH_TOKEN="$PUSH_TOKEN" gh auth setup-git
         # Exact lease also rejects concurrent rewinds/deletions.
-        git -c core.hooksPath=/dev/null push \
+        GH_TOKEN="$PUSH_TOKEN" git -c core.hooksPath=/dev/null push \
           --force-with-lease="refs/heads/$HEAD_REF:$HEAD_SHA" origin "HEAD:refs/heads/$HEAD_REF"
         gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
-          --body "Codex applied review fixes in $(git rev-parse --short HEAD). Incremental CUDA build and CTest passed on the dedicated runner. Please review the diff before resolving threads. [Run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+          --body "Codex applied review fixes in $(git rev-parse --short HEAD). Codex reported successful build and test validation on the dedicated runner. See the run artifact for validation commands and results. Please review the diff before resolving threads. [Run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
