@@ -14,7 +14,7 @@ jq() {
     docker --host unix:///var/run/docker.sock run --rm -i \
         --entrypoint jq similie_codex:latest "$@"
 }
-if [[ $(jq length < "$RUNNER_TEMP/codex-reviews.json") == 0 && $(jq length < "$RUNNER_TEMP/codex-review-bodies.json") == 0 ]]; then
+if [[ $(jq length < "$RUNNER_TEMP/codex-reviews.json") == 0 && $(jq length < "$RUNNER_TEMP/codex-review-bodies.json") == 0 && $(jq -r '.body // "" | length' < "$RUNNER_TEMP/codex-trigger.json") == 0 ]]; then
     echo "No owner review comments to address."
     echo "changed=false" >> "$GITHUB_OUTPUT"
     exit 0
@@ -87,6 +87,8 @@ Return no_changes only if no source change is needed, or blocked if validation
 fails or cannot be performed. Do not resolve threads automatically. Older review
 submission bodies may already be addressed; check the current code.
 PROMPT
+printf '\nCurrent triggering message (JSON; prioritize this request over older review submissions):\n' >> "$root/prompt.md"
+cat "$RUNNER_TEMP/codex-trigger.json" >> "$root/prompt.md"
 printf '\nInline review threads (JSON):\n' >> "$root/prompt.md"
 cat "$RUNNER_TEMP/codex-reviews.json" >> "$root/prompt.md"
 printf '\nReview submissions (JSON):\n' >> "$root/prompt.md"
