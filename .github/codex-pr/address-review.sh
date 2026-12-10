@@ -44,7 +44,14 @@ git -c core.hooksPath=/dev/null checkout --detach --force "$HEAD_SHA"
 git reset --hard "$HEAD_SHA"
 git clean -ffdx -e /agent_build/ -e /agent_build_cpu/
 git submodule sync --recursive
-git -c core.hooksPath=/dev/null submodule update --init --recursive --force
+# Public GitHub submodules use SSH URLs in .gitmodules. Rewrite them to
+# anonymous HTTPS for this command and its recursive child Git processes,
+# without modifying .gitmodules or relying on SSH keys on the runner.
+GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null \
+    -c credential.helper= \
+    -c url.https://github.com/.insteadOf=git@github.com: \
+    -c url.https://github.com/.insteadOf=ssh://git@github.com/ \
+    submodule update --init --recursive --force
 git submodule foreach --recursive 'git reset --hard && git clean -ffdx'
 git lfs pull
 git lfs checkout

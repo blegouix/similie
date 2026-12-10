@@ -51,7 +51,9 @@ inside its container. Its Docker socket launches sibling containers through
 the host daemon. Each PR retains its source checkout, home and designated
 `agent_build/` and `agent_build_cpu/` directories across invocations.
 Tracked source is reset to the authorized head and other untracked files
-are cleaned before each run. Builds should use the current UID/GID so files
+are cleaned before each run. Public GitHub submodules are initialized
+recursively over HTTPS, including those declared with SSH URLs, without
+requiring SSH keys or a GitHub access token. Builds should use the current UID/GID so files
 remain writable. The agent must determine when a changed toolchain or image
 requires reconfiguration or a fresh build. Rebuilding the Codex image does
 not invalidate the PR's build directories.
