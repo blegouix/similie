@@ -111,7 +111,7 @@ jobs:
           | select(.isResolved == false)
           | .comments.nodes |= map(select(.author.login == $owner))
           | select(.comments.nodes | length > 0)
-        ]' "$RUNNER_TEMP/codex-threads.json" > "$RUNNER_TEMP/codex-reviews.json"
+        ]' < "$RUNNER_TEMP/codex-threads.json" > "$RUNNER_TEMP/codex-reviews.json"
         # Include review submission bodies as well (not just inline comments).
         gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" |
           jq -s --arg owner "$OWNER" '[.[][] | select(.user.login == $owner and .state != "DISMISSED" and .state != "PENDING" and (.body // "") != "") | {state,body,commit_id,html_url}]' \
