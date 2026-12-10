@@ -230,8 +230,6 @@ int write_xdmf(int Nx, int Ny, int total_steps, int exported_ids, double export_
     return 1;
 }
 
-static constexpr std::size_t s_degree = 3;
-
 struct T
 {
 };
@@ -251,8 +249,6 @@ using MetricIndex = sil::tensor::TensorIdentityIndex<
         sil::tensor::Covariant<sil::tensor::MetricIndex1<X, Y>>,
         sil::tensor::Covariant<sil::tensor::MetricIndex2<X, Y>>>;
 
-using MesherXY = sil::mesher::Mesher<s_degree, X, Y>;
-
 struct DDimX : ddc::UniformPointSampling<X>
 {
 };
@@ -260,24 +256,6 @@ struct DDimX : ddc::UniformPointSampling<X>
 struct DDimY : ddc::UniformPointSampling<Y>
 {
 };
-
-/*
-struct BSplinesX : MesherXY::template bsplines_type<X>
-{
-};
-
-struct DDimX : MesherXY::template discrete_dimension_type<X>
-{
-};
-
-struct BSplinesY : MesherXY::template bsplines_type<Y>
-{
-};
-
-struct DDimY : MesherXY::template discrete_dimension_type<Y>
-{
-};
-*/
 
 // Declare natural indices taking values in {X, Y}
 struct Alpha : sil::tensor::TensorNaturalIndex<X, Y>
@@ -295,6 +273,116 @@ using BetaUp = sil::tensor::Contravariant<Beta>;
 using BetaLow = sil::tensor::Covariant<Beta>;
 
 using DummyIndex = sil::tensor::Covariant<sil::tensor::ScalarIndex>;
+
+using Exec = Kokkos::DefaultExecutionSpace;
+using Mesh = ddc::DiscreteDomain<DDimX, DDimY>;
+using Node = Mesh::discrete_element_type;
+template <int Degree, class Gradient, class Output>
+void sample_lagrange(
+        Gradient const& potential_grad,
+        Output const& reconstructed_spatial_moments,
+        Mesh const& mesh_xy,
+        std::array<double, 2> const& spacing)
+{
+    sil::exterior::LagrangeReconstruction<
+            Degree,
+            decltype(sil::exterior::Cochain(potential_grad)),
+            AlphaLow,
+            DDimX,
+            DDimY>
+            evaluator {sil::exterior::Cochain(potential_grad), mesh_xy};
+    ddc::parallel_for_each(
+            Exec(),
+            mesh_xy,
+            KOKKOS_LAMBDA(Node node) {
+                Node cell = node;
+                std::array<double, 2> point {};
+                for (std::size_t axis = 0; axis < point.size(); ++axis) {
+                    if (ddc::detail::array(node)[axis]
+                        == ddc::detail::array(mesh_xy.back())[axis]) {
+                        --ddc::detail::array(cell)[axis];
+                        point[axis] = 1.;
+                    }
+                }
+                auto const reference_gradient = evaluator(cell, point);
+                reconstructed_spatial_moments.mem(node, ddc::DiscreteElement<AlphaLow>(0))
+                        = reference_gradient[0] / spacing[0];
+                reconstructed_spatial_moments.mem(node, ddc::DiscreteElement<AlphaLow>(1))
+                        = reference_gradient[1] / spacing[1];
+            });
+}
+
+template <class Evaluator, class Coefficients, class Output>
+void sample_spline_gradient(
+        Evaluator const& evaluator,
+        Coefficients const& coefs,
+        Output const& reconstructed_spatial_moments,
+        Mesh const& mesh_xy)
+{
+    ddc::parallel_for_each(
+            Exec(),
+            mesh_xy,
+            KOKKOS_LAMBDA(Node node) {
+                ddc::Coordinate<X, Y> const coord = ddc::coordinate(node);
+                reconstructed_spatial_moments.mem(node, ddc::DiscreteElement<AlphaLow>(0))
+                        = evaluator.deriv(ddc::DiscreteElement<ddc::Deriv<X>>(1), coord, coefs);
+                reconstructed_spatial_moments.mem(node, ddc::DiscreteElement<AlphaLow>(1))
+                        = evaluator.deriv(ddc::DiscreteElement<ddc::Deriv<Y>>(1), coord, coefs);
+            });
+}
+
+template <int Degree>
+struct SplineX : ddc::splines::UniformBSplines<X, Degree, false>
+{
+};
+
+template <int Degree>
+struct SplineY : ddc::splines::UniformBSplines<Y, Degree, false>
+{
+};
+
+template <int Degree, class Input, class Output>
+auto make_spline_sampler(
+        Input const& values,
+        Output const& reconstructed_spatial_moments,
+        Mesh const& mesh_xy)
+{
+    ddc::DiscreteDomain<DDimX> const x_dom(mesh_xy);
+    ddc::DiscreteDomain<DDimY> const y_dom(mesh_xy);
+    namespace splines = sil::basis_function::splines;
+    using BX = SplineX<Degree>;
+    using BY = SplineY<Degree>;
+    using Space = Exec::memory_space;
+    constexpr auto closure = Degree == 1 ? splines::SplineBuilderClosure::GREVILLE
+                                         : splines::SplineBuilderClosure::HOMOGENEOUS_HERMITE;
+    using Builder = splines::SplineBuilder2D<
+            Exec,
+            Space,
+            BX,
+            BY,
+            DDimX,
+            DDimY,
+            closure,
+            closure,
+            closure,
+            closure,
+            splines::SplineSolver::GINKGO>;
+    using EX = splines::NullExtrapolationRule;
+    using EY = splines::NullExtrapolationRule;
+    using Evaluator = splines::SplineEvaluator2D<Exec, Space, BX, BY, DDimX, DDimY, EX, EX, EY, EY>;
+    ddc::init_discrete_space<
+            BX>(ddc::coordinate(x_dom.front()), ddc::coordinate(x_dom.back()), x_dom.size() - 1);
+    ddc::init_discrete_space<
+            BY>(ddc::coordinate(y_dom.front()), ddc::coordinate(y_dom.back()), y_dom.size() - 1);
+    Builder builder(mesh_xy);
+    ddc::Chunk coefficients(builder.batched_spline_domain(mesh_xy), ddc::DeviceAllocator<double>());
+    return [=, builder = std::move(builder), coefficients = std::move(coefficients)]() mutable {
+        builder(coefficients.span_view(), values);
+        Evaluator const evaluator(EX {}, EX {}, EY {}, EY {});
+        auto const coefs = coefficients.span_cview();
+        sample_spline_gradient(evaluator, coefs, reconstructed_spatial_moments, mesh_xy);
+    };
+}
 
 int main(int argc, char** argv)
 {
@@ -336,12 +424,6 @@ int main(int argc, char** argv)
     ddc::Coordinate<X, Y> lower_bounds(-5., -5.);
     ddc::Coordinate<X, Y> upper_bounds(5., 5.);
     ddc::DiscreteVector<DDimX, DDimY> nb_cells(2000, 2000);
-    /*
-    MesherXY mesher;
-    ddc::DiscreteDomain<DDimX, DDimY> mesh_xy = mesher.template mesh<
-            ddc::TypeSeq<DDimX, DDimY>,
-            ddc::TypeSeq<BSplinesX, BSplinesY>>(lower_bounds, upper_bounds, nb_cells);
-     */
     auto const x_dom = ddc::init_discrete_space<DDimX>(DDimX::init<DDimX>(
             ddc::select<X>(lower_bounds),
             ddc::select<X>(upper_bounds),
@@ -410,14 +492,7 @@ int main(int argc, char** argv)
     std::cout << "Space sampling = " << std::max(dx, dy)
               << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
     std::array<double, 2> const spacing {ddc::step<DDimX>(), ddc::step<DDimY>()};
-    double const flux_bound
-            = cubic ? sil::exterior::midpoint_flux_bound<sil::basis_function::splines::Spline<3>>
-                    : 1.;
-    // Keep the historical conservative spacing for the reference trajectory.
-    double const dt_max
-            = 2.0
-              / std::sqrt(
-                      mass * mass + flux_bound * 4.0 / (dx * dx) + flux_bound * 4.0 / (dy * dy));
+    double const dt_max = 2.0 / std::sqrt(mass * mass + 4.0 / (dx * dx) + 4.0 / (dy * dy));
     double const dt = 0.2 * dt_max;
     std::cout << "Time step = " << dt << " (2*pi/omega = " << 2 * std::numbers::pi / omega
               << " while the linearized CFL estimate gives maximal dt = " << dt_max << ")"
@@ -476,37 +551,20 @@ int main(int argc, char** argv)
                 sil::exterior::Cochain(spatial_moments),
                 position);
 
-    using Exec = Kokkos::DefaultExecutionSpace;
+    ddc::ChunkSpan<double const, Mesh, Kokkos::layout_right, Exec::memory_space> const
+            spline_values(half_step_potential_alloc.data_handle(), mesh_xy);
     std::optional<
-            sil::basis_function::splines::CartesianSplineBuilder<3, AlphaLow, Exec, DDimX, DDimY>>
-            spline_solve;
-    std::optional<decltype(potential_grad_alloc)> spline_storage;
-    if (cubic) {
-        spline_solve.emplace(Exec(), mesh_xy);
-        spline_storage.emplace(potential_grad_dom, ddc::DeviceAllocator<double>());
-    }
-    auto sample_moments = [&]<class Basis>(Basis, auto const& coefficients, bool export_values) {
-        sil::exterior::CartesianReconstruction<
-                Basis,
-                decltype(sil::exterior::Cochain(coefficients)),
-                AlphaLow,
-                DDimX,
-                DDimY>
-                evaluator {sil::exterior::Cochain(coefficients), mesh_xy, spacing};
-        if (export_values)
-            sil::exterior::sample_cartesian_vertices<AlphaLow>(
-                    Exec(),
-                    sil::exterior::Form(reconstructed_spatial_moments),
-                    evaluator,
-                    mesh_xy);
-        else
-            sil::exterior::sample_cartesian_edge_flux<AlphaLow>(
-                    Exec(),
-                    sil::exterior::Cochain(spatial_moments),
-                    evaluator,
-                    mesh_xy,
-                    spacing);
-    };
+            decltype(make_spline_sampler<1>(spline_values, reconstructed_spatial_moments, mesh_xy))>
+            linear_spline;
+    std::optional<
+            decltype(make_spline_sampler<3>(spline_values, reconstructed_spatial_moments, mesh_xy))>
+            cubic_spline;
+    if (cubic)
+        cubic_spline.emplace(
+                make_spline_sampler<3>(spline_values, reconstructed_spatial_moments, mesh_xy));
+    else if (method == "splines")
+        linear_spline.emplace(
+                make_spline_sampler<1>(spline_values, reconstructed_spatial_moments, mesh_xy));
 
     auto spatial_moments_host = ddc::create_mirror_view_and_copy(
             Kokkos::DefaultHostExecutionSpace(),
@@ -634,14 +692,7 @@ int main(int argc, char** argv)
                 sil::tensor::ClampExtrapolationRule {});
 
         // For this scalar model, the spatial moments cochain is exactly dphi.
-        if (cubic) {
-            sil::tensor::Tensor coefficients(*spline_storage);
-            (*spline_solve)(coefficients, potential_grad);
-            sample_moments(sil::basis_function::splines::Spline<3> {}, coefficients, false);
-        } else {
-            // Midpoint flux equals the input edge integral for these bases.
-            ddc::parallel_deepcopy(spatial_moments, potential_grad);
-        }
+        ddc::parallel_deepcopy(spatial_moments, potential_grad);
         // Compute minus the divergence \delta \pi of the spatial moments
         // The dual closure prescribes zero exterior flux on all four sides.
         codifferential(
@@ -682,17 +733,14 @@ int main(int argc, char** argv)
                 });
 
         if (i % nb_iter_between_exports == 0) {
-            if (cubic)
-                sample_moments(
-                        sil::basis_function::splines::Spline<3> {},
-                        sil::tensor::Tensor(*spline_storage),
-                        true);
-            else if (method == "splines")
-                sample_moments(sil::basis_function::splines::Spline<1> {}, potential_grad, true);
+            if (cubic_spline)
+                (*cubic_spline)();
+            else if (linear_spline)
+                (*linear_spline)();
             else if (method == "lagrange" && order == "2")
-                sample_moments(sil::basis_function::Lagrange<2> {}, potential_grad, true);
+                sample_lagrange<2>(potential_grad, reconstructed_spatial_moments, mesh_xy, spacing);
             else if (method == "lagrange")
-                sample_moments(sil::basis_function::Lagrange<1> {}, potential_grad, true);
+                sample_lagrange<1>(potential_grad, reconstructed_spatial_moments, mesh_xy, spacing);
             else
                 (*reconstruct_spatial_moments)(
                         sil::exterior::Form(reconstructed_spatial_moments),
@@ -734,8 +782,7 @@ int main(int argc, char** argv)
                           << std::endl;
                 return EXIT_FAILURE;
             }
-            if (!cubic)
-                central_potential_values.push_back(central_potential_value);
+            central_potential_values.push_back(central_potential_value);
 #endif
             double const time = i * dt;
             ddc::PdiEvent("export")
@@ -843,9 +890,8 @@ int main(int argc, char** argv)
             return EXIT_FAILURE;
         }
     }
-    if (!cubic)
-        std::cout << "Central potential non-regression check passed with max error "
-                  << std::setprecision(17) << max_error << " <= " << tolerance << std::endl;
+    std::cout << "Central potential non-regression check passed with max error "
+              << std::setprecision(17) << max_error << " <= " << tolerance << std::endl;
 #endif
 
     return EXIT_SUCCESS;

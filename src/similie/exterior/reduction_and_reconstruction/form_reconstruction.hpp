@@ -7,27 +7,26 @@
 #include <array>
 #include <cassert>
 
-#include <similie/basis_function/cartesian_evaluator.hpp>
+#include <similie/basis_function/lagrange.hpp>
 #include <similie/exterior/cochain_indices.hpp>
 #include <similie/exterior/quadrature/quadrature.hpp>
 #include <similie/exterior/reduction_and_reconstruction/reduction_and_reconstruction.hpp>
 
 namespace sil::exterior {
 
-template <basis_function::CartesianBasis Basis, CochainType Input, class Index, class... Grid>
-class CartesianReconstruction
+template <basis_function::ReferenceCellBasis Basis, CochainType Input, class Index, class... Grid>
+class ReferenceCellReconstruction
 {
     using Coefficients = typename Input::coefficients_type;
     Coefficients m_coefficients;
-    basis_function::CartesianEvaluator<Basis, Coefficients, Index, Grid...> m_evaluator;
+    basis_function::ReferenceCellEvaluator<Basis, Coefficients, Index, Grid...> m_evaluator;
 
 public:
-    KOKKOS_FUNCTION CartesianReconstruction(
+    KOKKOS_FUNCTION ReferenceCellReconstruction(
             Input const& cochain,
-            ddc::DiscreteDomain<Grid...> const& domain,
-            std::array<double, sizeof...(Grid)> const& spacing)
+            ddc::DiscreteDomain<Grid...> const& domain)
         : m_coefficients(cochain.coefficients())
-        , m_evaluator(domain, spacing)
+        , m_evaluator(domain)
     {
     }
 
@@ -80,10 +79,7 @@ public:
 };
 template <int Degree, class Input, class Index, class... Grid>
 using LagrangeReconstruction
-        = CartesianReconstruction<basis_function::Lagrange<Degree>, Input, Index, Grid...>;
-template <int Degree, class Input, class Index, class... Grid>
-using SplineReconstruction
-        = CartesianReconstruction<basis_function::splines::Spline<Degree>, Input, Index, Grid...>;
+        = ReferenceCellReconstruction<basis_function::Lagrange<Degree>, Input, Index, Grid...>;
 
 namespace detail {
 // Integrate coefficients of a reference form on the oriented faces of a cell.
@@ -115,23 +111,17 @@ KOKKOS_FUNCTION auto integrate_reference_form(
 }
 } // namespace detail
 
-// Integrate a physical form on a uniform rectangular cell. Transverse
-// coordinates select the face and its trace, including at patch boundaries.
+// Integrate a form already expressed in reference coordinates.
 template <class Index, std::size_t Order = 2, class Evaluator, class Element, std::size_t Dim>
-KOKKOS_FUNCTION auto reduce_cartesian_form(
+KOKKOS_FUNCTION auto reduce_reference_form(
         Evaluator const& evaluate,
         Element const& cell,
-        std::array<double, Dim> const& origin,
-        std::array<double, Dim> const& spacing)
+        std::array<double, Dim> const& origin)
 {
     return detail::integrate_reference_form<
             Index,
             Order>(cell, origin, [&](auto node, auto const& point, auto component) {
-        double measure = 1;
-        for (std::size_t axis = 0; axis < Dim; ++axis)
-            if (basis_function::detail::spans_axis<Index>(component, axis))
-                measure *= spacing[axis];
-        return measure * evaluate(node, point)[component.template uid<Index>()];
+        return evaluate(node, point)[component.template uid<Index>()];
     });
 }
 
@@ -203,76 +193,5 @@ KOKKOS_FUNCTION void reduce_form(
         output.mem(component) = integral[component.template uid<Index>()];
     });
 }
-
-// Midpoint sampling converts the reconstructed physical component into the
-// edge-scaled flux consumed by the Cartesian DEC codifferential. The outer
-// padded edge has zero exterior flux. Vertex sampling returns physical forms.
-template <class Index, class Exec, class Output, class Method, class... Grid>
-void sample_cartesian_vertices(
-        Exec const& exec,
-        Form<Output> const& output,
-        Method const& method,
-        ddc::DiscreteDomain<Grid...> const& domain)
-{
-    ddc::parallel_for_each(
-            exec,
-            domain,
-            KOKKOS_LAMBDA(ddc::DiscreteElement<Grid...> node) {
-                auto cell = node;
-                std::array<double, sizeof...(Grid)> point {};
-                for (std::size_t axis = 0; axis < point.size(); ++axis)
-                    if (ddc::detail::array(node)[axis] == ddc::detail::array(domain.back())[axis]) {
-                        --ddc::detail::array(cell)[axis];
-                        point[axis] = 1;
-                    }
-                auto const value = method(cell, point);
-                ddc::device_for_each(output.accessor().domain(), [&](auto component) {
-                    output.mem(node, component) = value[component.template uid<Index>()];
-                });
-            });
-}
-
-template <class Index, class Exec, CochainType Output, class Method, class... Grid>
-void sample_cartesian_edge_flux(
-        Exec const& exec,
-        Output const& output,
-        Method const& method,
-        ddc::DiscreteDomain<Grid...> const& domain,
-        std::array<double, sizeof...(Grid)> const& spacing)
-{
-    static_assert(Index::rank() == 1);
-    ddc::parallel_for_each(
-            exec,
-            domain,
-            KOKKOS_LAMBDA(ddc::DiscreteElement<Grid...> node) {
-                auto cell = node;
-                std::array<double, sizeof...(Grid)> point {};
-                for (std::size_t axis = 0; axis < point.size(); ++axis)
-                    if (ddc::detail::array(node)[axis] == ddc::detail::array(domain.back())[axis]) {
-                        --ddc::detail::array(cell)[axis];
-                        point[axis] = 1;
-                    }
-                ddc::device_for_each(output.accessor().domain(), [&](auto component) {
-                    auto const direction = component.template uid<Index>();
-                    if (point[direction] == 1) {
-                        output.mem(node, component) = 0;
-                    } else {
-                        point[direction] = .5;
-                        output.mem(node, component)
-                                = spacing[direction] * method(cell, point)[direction];
-                        point[direction] = 0;
-                    }
-                });
-            });
-}
-
-// For natural cubic splines the edge moment solve has symbol 1 - 2s/3
-// and midpoint evaluation has symbol 1 - s/2, s = sin^2(theta/2).
-// Both matrices use the same reflected edge closure. Their ratio is at
-// most 3/2. Linear and quadratic Lagrange edge forms integrate exactly by
-// the midpoint rule, as do linear splines.
-template <class Basis>
-inline constexpr double midpoint_flux_bound
-        = std::is_same_v<Basis, basis_function::splines::Spline<3>> ? 1.5 : 1.;
 
 } // namespace sil::exterior

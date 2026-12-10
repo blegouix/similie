@@ -32,6 +32,12 @@ target_link_libraries(2d_vector_laplacian
 add_executable(2d_scalar_field 2d_scalar_field.cpp)
 similie_configure_example_correctness(2d_scalar_field)
 add_dependencies(2d_scalar_field similie_physics_generated)
+if(Kokkos_ENABLE_CUDA)
+    # NVCC rewrites multidimensional subscripts in the generated DDC spline
+    # host stubs. Use mdspan's parenthesized indexing for this target.
+    target_compile_definitions(2d_scalar_field PRIVATE MDSPAN_USE_BRACKET_OPERATOR=0)
+endif()
+
 
 target_link_libraries(2d_scalar_field
     PUBLIC
