@@ -67,6 +67,8 @@ it as blocked rather than proceeding autonomously.
 Run a real build and relevant tests after the final modifications; iterate
 until they pass or report blocked. Return status validated only if those
 commands actually succeeded, with their commands and results in validation.
+For explicitly non-mutating diagnostic requests, perform the requested checks
+and return no_changes with their results if no source change is needed.
 Return no_changes only if no source change is needed, or blocked if validation
 fails or cannot be performed. Do not resolve threads automatically. Older review
 submission bodies may already be addressed; check the current code.
@@ -123,6 +125,8 @@ if git diff --cached --raw --no-renames | grep -Eq '^:[0-7]+ (120000|160000) |^:
     exit 1
 fi
 if git diff --cached --quiet; then
+    mkdir -p "$RUNNER_TEMP/codex-result"
+    cp "$root/report.json" "$RUNNER_TEMP/codex-result/report.json"
     echo "changed=false" >> "$GITHUB_OUTPUT"
     exit 0
 fi

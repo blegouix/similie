@@ -6,7 +6,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 # Codex PR assistant (experimental)
 
 Submit a normal GitHub review on an owner-authored, same-repository PR targeting
-main, then post exactly `/codex fix-review` in the PR Conversation. The existing
+main. Start the review summary with `/codex fix-review` and submit the review.
+The workflow listens to `pull_request_review` (submitted), not issue comments. The existing
 AI Review workflow remains unchanged; regular CI also supports explicit dispatch.
 
 ## One-time setup
@@ -17,21 +18,26 @@ AI Review workflow remains unchanged; regular CI also supports explicit dispatch
    jq and flock. Verify that the existing runner is isolated from unrelated
    data, workloads and credentials before granting Codex Docker socket access.
 2. In GitHub Settings → Environments, create `codex-pr-assistant` with the
-   environment secret `OPENAI_API_KEY`. Restrict this environment to the default
-   branch and consider required reviewers. No GitHub PAT or additional secret
+   environment secret `OPENAI_API_KEY`. Allow the intended PR deployment refs
+   (`refs/pull/*/merge`) and use required reviewers to approve trusted runs.
+   Do not rely on the workflow's own owner checks to protect secrets from a
+   modified PR workflow. No GitHub PAT or additional secret
    is needed; the hosted publisher uses the automatically issued `GITHUB_TOKEN`.
-3. Merge this workflow into main. No repository configuration variables or
-   manually built Docker images are required.
+3. Submit an owner review on a same-repository PR containing the workflow.
+   The review trigger can be tested before merging; the explicit dispatch
+   targets must be present on main for post-push CI to work. No repository
+   configuration variables or manually built Docker images are required.
 
 Public repository runners can be targeted by other workflows; a label alone
 is not an access boundary. Restrict access at runner-group level where possible;
 otherwise consider a private automation repository before deploying. Only
-trusted owner branches are accepted by this workflow.
+trusted owner branches are accepted by this workflow. GitHub loads the workflow
+from the PR merge ref, so inspect changes to workflows before approving a run.
 
 ## Behavior
 
 Each authorized invocation automatically builds `similie_codex:latest`
-from the trusted default-branch `docker/codex_pr/Dockerfile`, using normal
+from the authorized reviewed revision's `docker/codex_pr/Dockerfile`, using normal
 Docker layer caching. The image contains Codex CLI, Node.js, Git, Docker CLI
 and Buildx, not the project toolchain. Codex reads the PR's `AGENTS.md` and
 autonomously manages its development environment, images, compilation, tests
@@ -68,7 +74,8 @@ synthetic merge commit; normal pull_request CI is unchanged. Depending on branch
 protection, a normal merge-commit check may still need approval. The existing
 read-only AI Review workflow is not explicitly dispatched. Review threads remain open
 for the human reviewer. There is no automatic commit on failure or no-op.
-The report and patch are attached to the workflow run. Validation is now
+The completion report is attached even for a successful no-op; the patch is
+attached when changes are validated. Validation is now
 agent-directed and self-reported, not an independent fixed build/test gate;
 regular CI remains authoritative.
 

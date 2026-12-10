@@ -2,74 +2,26 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # AI-GENERATED
 name: Codex PR assistant
-run-name: Codex PR assistant · PR #${{ github.event.issue.number }}
+run-name: Codex PR assistant · PR #${{ github.event.pull_request.number }}
 
 on:
-  issue_comment:
-    types: [created]
-  # Temporary pre-merge smoke test; remove before merging PR #156.
-  pull_request:
-    types: [opened, synchronize, reopened]
-    branches: [main]
+  pull_request_review:
+    types: [submitted]
 
 permissions: {}
 
 concurrency:
-  group: codex-pr-${{ github.event.issue.number || github.event.pull_request.number }}
+  group: codex-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
-  pre-merge-smoke:
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.number == 156 &&
-      github.event.pull_request.user.login == github.repository_owner &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.head.ref == 'codex-pr-assistant'
-    runs-on: [self-hosted, linux]
-    environment: base-ci-run
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-    - name: Build Codex agent image
-      run: docker --host unix:///var/run/docker.sock build -t similie_codex:latest docker/codex_pr
-    - name: Verify Codex CLI, Docker socket and nested bind mounts
-      shell: bash
-      run: |
-        set -euo pipefail
-        root=$(mktemp -d "$RUNNER_TEMP/codex-smoke.XXXXXX")
-        root=$(realpath "$root")
-        trap 'rm -rf "$root"' EXIT
-        mkdir -p "$root/source/agent_build" "$root/home"
-        printf '%s\n' 'persistent build marker' > "$root/source/agent_build/marker"
-        docker --host unix:///var/run/docker.sock run --rm \
-          --user "$(id -u):$(id -g)" --group-add "$(stat -c '%g' /var/run/docker.sock)" \
-          --cap-drop ALL --security-opt no-new-privileges \
-          --mount "type=bind,src=$root,dst=$root" \
-          --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
-          --workdir "$root/source" --entrypoint /bin/bash -e "HOME=$root/home" \
-          similie_codex:latest --noprofile --norc -c '
-            set -euo pipefail
-            codex --version
-            codex exec --help >/dev/null
-            docker version
-            docker buildx version
-            docker run --rm --user "$(id -u):$(id -g)" \
-              --mount "type=bind,src=$PWD,dst=$PWD" --workdir "$PWD" \
-              --entrypoint /bin/bash similie_codex:latest -c "test -f agent_build/marker && touch agent_build/nested"
-          '
-        test -f "$root/source/agent_build/nested"
-        echo "Codex image and nested Docker workspace smoke test passed."
-
   authorize:
     if: >-
-      github.event.issue.pull_request &&
-      github.event.comment.user.login == github.repository_owner &&
-      github.event.comment.body == '/codex fix-review'
+      github.event.review.user.login == github.repository_owner &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      startsWith(github.event.review.body, '/codex fix-review')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -82,13 +34,16 @@ jobs:
       id: pr
       env:
         GH_TOKEN: ${{ github.token }}
-        PR: ${{ github.event.issue.number }}
+        PR: ${{ github.event.pull_request.number }}
         OWNER: ${{ github.repository_owner }}
+        EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        REVIEW_SHA: ${{ github.event.review.commit_id }}
       run: |
         set -euo pipefail
+        [[ "$EVENT_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEW_SHA" == "$EVENT_HEAD_SHA" ]]
         gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$RUNNER_TEMP/pr.json"
-        jq -e --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" '
-          .state == "open" and .head.repo.full_name == $repo and
+        jq -e --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" --arg sha "$EVENT_HEAD_SHA" '
+          .state == "open" and .head.sha == $sha and .head.repo.full_name == $repo and
           .user.login == $owner and .base.ref == "main" and .head.ref != "main"
         ' "$RUNNER_TEMP/pr.json" >/dev/null
         echo "head_sha=$(jq -r .head.sha "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
@@ -105,13 +60,13 @@ jobs:
     outputs:
       changed: ${{ steps.repair.outputs.changed }}
     env:
-      PR: ${{ github.event.issue.number }}
+      PR: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
     steps:
-    - name: Check out trusted orchestration only
+    - name: Check out authorized reviewed orchestration
       uses: actions/checkout@v6
       with:
-        ref: ${{ github.sha }}
+        ref: ${{ needs.authorize.outputs.head_sha }}
         persist-credentials: false
 
     - name: Build Codex agent image
@@ -158,6 +113,15 @@ jobs:
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       run: bash .github/codex-pr/repair.sh
 
+    - name: Upload Codex completion report
+      if: always() && steps.repair.outcome == 'success'
+      uses: actions/upload-artifact@v7
+      with:
+        name: codex-report-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/codex-result/report.json
+        if-no-files-found: ignore
+        retention-days: 7
+
     - name: Upload validated patch
       if: steps.repair.outputs.changed == 'true'
       uses: actions/upload-artifact@v7
@@ -178,7 +142,7 @@ jobs:
       pull-requests: write
       actions: write
     env:
-      PR: ${{ github.event.issue.number }}
+      PR: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
       HEAD_REF: ${{ needs.authorize.outputs.head_ref }}
     steps:
