@@ -5,14 +5,59 @@ name: lint
 on:
   push: { branches: [ main ] }
   pull_request:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open owner-authored PR number
+        required: true
+        type: string
+      target_sha:
+        description: Exact current PR head commit to validate
+        required: true
+        type: string
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == github.ref_protected && github.run_id || github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pr_number || (github.ref == github.ref_protected && github.run_id) || github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: read
 jobs:
+  dispatch-context:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+    - name: Validate explicit PR dispatch
+      if: github.event_name == 'workflow_dispatch'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ inputs.pr_number }}
+        TARGET: ${{ inputs.target_sha }}
+        OWNER: ${{ github.repository_owner }}
+      run: |
+        set -euo pipefail
+        [[ "$GITHUB_REF" == refs/heads/main ]]
+        [[ "$GITHUB_ACTOR" == "$OWNER" || "$GITHUB_ACTOR" == 'github-actions[bot]' ]]
+        [[ "$PR" =~ ^[1-9][0-9]*$ && "$TARGET" =~ ^[0-9a-f]{40}$ ]]
+        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+          jq -e --arg sha "$TARGET" --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" '
+            .state == "open" and .head.sha == $sha and .head.repo.full_name == $repo and
+            .user.login == $owner and .base.ref == "main" and .head.ref != "main"
+          ' >/dev/null
+        gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$TARGET" \
+          -f context='lint' -f state=pending \
+          -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+          -f description='Explicit PR CI dispatch started'
+
   lint:
+    needs: dispatch-context
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.target_sha || github.sha }}
+        persist-credentials: false
     - uses: actions/setup-python@v6
       with:
         python-version: '3.12'
@@ -35,3 +80,25 @@ jobs:
     - name: REUSE Compliance Check
       if: always()
       uses: fsfe/reuse-action@v4
+
+  dispatch-status:
+    if: always() && github.event_name == 'workflow_dispatch' && needs.dispatch-context.result == 'success'
+    needs: [dispatch-context, lint]
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+    - name: Publish explicit PR commit status
+      if: always() && github.event_name == 'workflow_dispatch' && needs.dispatch-context.result == 'success'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TARGET: ${{ inputs.target_sha }}
+        RESULT: ${{ needs.lint.result }}
+      run: |
+        set -euo pipefail
+        state=failure
+        if [ "$RESULT" = success ]; then state=success; fi
+        gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$TARGET" \
+          -f context='lint' -f state="$state" \
+          -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+          -f description="Explicit PR CI: $state"

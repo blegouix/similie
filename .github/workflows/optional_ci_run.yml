@@ -51,7 +51,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: optional-ci-${{ github.event_name }}-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ github.event.workflow_run.head_branch || inputs.base_run_id }}
+  group: optional-ci-${{ github.event_name }}-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ (github.event.workflow_run.event == 'workflow_dispatch' && format('{0}', github.event.workflow_run.id)) || github.event.workflow_run.head_branch || inputs.base_run_id }}
   cancel-in-progress: true
 
 # Approve either deployment independently after base-ci-run succeeds.

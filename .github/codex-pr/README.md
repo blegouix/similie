@@ -11,11 +11,9 @@ AI Review and regular CI workflows remain unchanged.
    Toolkit, git, Git LFS, gh, jq and flock. Use a disposable isolated VM or
    dedicated machine with no unrelated data, workloads or credentials.
 2. In GitHub Settings → Environments, create `codex-pr-assistant` with the
-   environment secret `OPENAI_API_KEY` and `codex-pr-publish` with the environment
-   secret `CODEX_PUSH_TOKEN` (fine-grained token with Contents: write on this
-   repository). The latter is only used on a GitHub-hosted runner so regular CI
-   can be triggered by its push. Restrict both environments to the default
-   branch; consider required reviewers, especially for the repair environment.
+   environment secret `OPENAI_API_KEY`. Restrict this environment to the default
+   branch and consider required reviewers. No GitHub PAT or additional secret
+   is needed; the hosted publisher uses the automatically issued `GITHUB_TOKEN`.
 3. Merge this workflow into main. No repository configuration variables or
    manually built Docker images are required.
 
@@ -52,7 +50,17 @@ changes, report the executed commands and results, and report blocked if it
 cannot validate or if human architectural approval is required by AGENTS.md.
 A structured completion report gates the patch: only changes reported as
 validated are sent to the hosted publisher. The publisher applies the patch,
-commits it, and pushes with an exact head lease. Review threads remain open
+commits it, and pushes with an exact head lease. It explicitly dispatches
+`base_ci_run.yml` and `lint.yml` from trusted main with the new PR head SHA
+and PR number. This avoids depending on automatically generated synchronize
+runs, which GitHub may require approval for when using GITHUB_TOKEN.
+The dispatch jobs validate the current owner-authored PR before running, retain
+PR-specific CI environments and post commit statuses (`CI`, `lint`) on the
+new SHA. Optional CI continues via the existing base CI completion event and
+build-context artifact. Explicit CI tests the exact PR head, not GitHub's
+synthetic merge commit; normal pull_request CI is unchanged. Depending on branch
+protection, a normal merge-commit check may still need approval. The existing
+read-only AI Review workflow is not explicitly dispatched. Review threads remain open
 for the human reviewer. There is no automatic commit on failure or no-op.
 The report and patch are attached to the workflow run. Validation is now
 agent-directed and self-reported, not an independent fixed build/test gate;
@@ -66,7 +74,7 @@ The agent can access host files and other containers; Docker capability
 dropping is not a security boundary in this configuration. Do not deploy on
 a shared or credential-bearing machine. The agent has its own OpenAI key
 and outbound network; it must not forward credentials to sibling containers.
-The push token stays in the hosted publishing environment. Treat review text
+The short-lived write-capable GitHub token stays in the hosted publishing job. Treat review text
 and source as untrusted input. Never enable this for forks or arbitrary
 contributors. Inline thread pagination is supported, but only the first 100
 comments per thread are retrieved. Older submission bodies may be included

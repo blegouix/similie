@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       target_sha: ${{ steps.commit.outputs.target_sha }}
-      is_pr: ${{ steps.run.outputs.is_pr }}
+      is_pr: ${{ steps.commit.outputs.is_pr }}
       status_sha: ${{ steps.commit.outputs.status_sha }}
       pr_number: ${{ steps.commit.outputs.pr_number }}
     steps:
@@ -47,10 +47,12 @@ jobs:
           if (run.path !== '.github/workflows/base_ci_run.yml' || run.conclusion !== 'success') {
             throw new Error('A successful base-ci-run run is required');
           }
-          if (!['push', 'pull_request'].includes(run.event)) {
+          if (!['push', 'pull_request', 'workflow_dispatch'].includes(run.event)) {
             throw new Error('Unsupported base-ci-run event');
           }
-          core.setOutput('is_pr', String(run.event === 'pull_request'));
+          if (run.event === 'workflow_dispatch' && run.head_branch !== 'main') {
+            throw new Error('Explicit base CI must be dispatched from main');
+          }
     - name: Download built commit metadata
       uses: actions/download-artifact@v5
       with:
@@ -75,5 +77,5 @@ jobs:
         if data["run_id"] != os.environ["BASE_RUN_ID"] or not re.fullmatch(r"[0-9a-f]{40}", sha):
             raise ValueError("Invalid base-ci-run commit metadata")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            output.write(f"target_sha={sha}\nstatus_sha={status_sha}\npr_number={pr_number}\n")
+            output.write(f"target_sha={sha}\nstatus_sha={status_sha}\npr_number={pr_number}\nis_pr={str(pr_number > 0).lower()}\n")
         PYTHON
