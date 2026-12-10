@@ -1,0 +1,269 @@
+# SPDX-FileCopyrightText: 2026 Baptiste Legouix
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# AI-GENERATED
+name: codex-pr-assistant
+run-name: codex-pr-assistant · PR #${{ github.event.pull_request.number || github.event.issue.number }}
+
+on:
+  pull_request_review:
+    types: [submitted]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: codex-pr-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    if: >-
+      (github.event_name == 'pull_request_review' &&
+       github.event.review.user.login == github.repository_owner &&
+       github.event.pull_request.user.login == github.repository_owner &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.base.ref == 'main' &&
+       contains(github.event.review.body, '/codex address-review')) ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       github.event.comment.user.login == github.repository_owner &&
+       contains(github.event.comment.body, '/codex address-review'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      accepted: ${{ steps.pr.outputs.accepted }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      head_ref: ${{ steps.pr.outputs.head_ref }}
+    steps:
+    - name: Authorize current PR head
+      id: pr
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        OWNER: ${{ github.repository_owner }}
+        EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        REVIEW_SHA: ${{ github.event.review.commit_id }}
+      run: |
+        set -euo pipefail
+        # Read untrusted message text as data. Accept an exact command line,
+        # including CRLF and surrounding whitespace, anywhere in the message.
+        if ! jq -er '(.review.body // .comment.body // "") | split("\n") | any(.[]; test("^[ \\t]*/codex[ \\t]+address-review[ \\t\\r]*$"))' "$GITHUB_EVENT_PATH" >/dev/null; then
+          echo "No standalone Codex command found."
+          exit 0
+        fi
+        if [ "$GITHUB_EVENT_NAME" = pull_request_review ]; then
+          [[ "$EVENT_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEW_SHA" == "$EVENT_HEAD_SHA" ]]
+        fi
+        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$RUNNER_TEMP/pr.json"
+        jq -e --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" --arg sha "$EVENT_HEAD_SHA" '
+          .state == "open" and ($sha == "" or .head.sha == $sha) and .head.repo.full_name == $repo and
+          .user.login == $owner and .base.ref == "main" and .head.ref != "main"
+        ' "$RUNNER_TEMP/pr.json" >/dev/null
+        echo "head_sha=$(jq -r .head.sha "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
+        echo "head_ref=$(jq -r .head.ref "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
+        echo "accepted=true" >> "$GITHUB_OUTPUT"
+
+  address-review:
+    needs: authorize
+    if: needs.authorize.outputs.accepted == 'true'
+    runs-on: [self-hosted, linux]
+    environment: codex-pr-assistant
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.address-review.outputs.changed }}
+      report_url: ${{ steps.report.outputs.artifact-url }}
+    env:
+      PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+      HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+    steps:
+    - name: Check out orchestration for the authorized event
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ github.event_name == 'issue_comment' && github.sha || needs.authorize.outputs.head_sha }}
+        persist-credentials: false
+
+    - name: Build Codex agent image
+      run: docker --host unix:///var/run/docker.sock build -t similie_codex:latest docker/codex_pr
+
+    - name: Collect unresolved owner review threads
+      env:
+        GH_TOKEN: ${{ github.token }}
+        OWNER: ${{ github.repository_owner }}
+      run: |
+        set -euo pipefail
+        # Run the API client in the freshly built image, not on the host.
+        # This temporary container has a read-only GitHub token but no Docker socket.
+        gh() {
+          docker --host unix:///var/run/docker.sock run --rm -e GH_TOKEN \
+            --entrypoint gh similie_codex:latest "$@"
+        }
+        jq() {
+          docker --host unix:///var/run/docker.sock run --rm -i \
+            --entrypoint jq similie_codex:latest "$@"
+        }
+        gh api graphql --paginate \
+          -f query='query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
+            repository(owner:$owner,name:$name) {
+              pullRequest(number:$number) {
+                reviewThreads(first:50,after:$endCursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { isResolved isOutdated path line originalLine
+                    comments(first:100) {
+                      pageInfo { hasNextPage }
+                      nodes { author { login } body url }
+                    }
+                  }
+                }
+              }
+            }
+          }' -f owner="$OWNER" -f name="${GITHUB_REPOSITORY#*/}" -F number="$PR" \
+          | jq -s '.' > "$RUNNER_TEMP/codex-threads.json"
+        jq -e 'all(.[]; (.errors // []) | length == 0)' < "$RUNNER_TEMP/codex-threads.json" >/dev/null
+        jq --arg owner "$OWNER" '[
+          .[].data.repository.pullRequest.reviewThreads.nodes[]
+          | select(.isResolved == false)
+          | .comments.nodes |= map(select(.author.login == $owner))
+          | select(.comments.nodes | length > 0)
+        ]' < "$RUNNER_TEMP/codex-threads.json" > "$RUNNER_TEMP/codex-reviews.json"
+        # Include the triggering message itself, including Conversation comments.
+        jq '{body: (.review.body // .comment.body), url: (.review.html_url // .comment.html_url), event: (.review | if . == null then "issue_comment" else "pull_request_review" end)}' < "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/codex-trigger.json"
+        # Include review submission bodies as well (not just inline comments).
+        gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" |
+          jq -s --arg owner "$OWNER" '[.[][] | select(.user.login == $owner and .state != "DISMISSED" and .state != "PENDING" and (.body // "") != "") | {state,body,commit_id,html_url}]' \
+          > "$RUNNER_TEMP/codex-review-bodies.json"
+
+    - name: Address review and validate with Codex
+      id: address-review
+      env:
+        CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      run: bash .github/codex-pr/address-review.sh
+
+    - name: Upload Codex completion report
+      id: report
+      if: always() && (steps.address-review.outcome == 'success' || steps.address-review.outcome == 'failure')
+      uses: actions/upload-artifact@v7
+      with:
+        name: codex-report-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/codex-result/report.json
+          ${{ runner.temp }}/codex-result/response.txt
+        if-no-files-found: ignore
+        retention-days: 7
+
+    - name: Upload validated patch
+      if: steps.address-review.outputs.changed == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: codex-patch-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/codex-result/changes.patch
+          ${{ runner.temp }}/codex-result/report.json
+        if-no-files-found: error
+        retention-days: 1
+
+  publish:
+    needs: [authorize, address-review]
+    if: needs.address-review.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+      HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+      HEAD_REF: ${{ needs.authorize.outputs.head_ref }}
+    steps:
+    - name: Check out exact authorized revision
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ needs.authorize.outputs.head_sha }}
+        lfs: false
+        submodules: false
+        persist-credentials: false
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: codex-patch-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/codex-result
+
+    - name: Apply patch without executing PR code
+      run: |
+        set -euo pipefail
+        git -c core.hooksPath=/dev/null apply --index "$RUNNER_TEMP/codex-result/changes.patch"
+        git diff --cached --check
+        # Do not let this agent change CI, orchestration, submodules or symlinks.
+        if ! git diff --cached --quiet -- .github .gitmodules; then
+          echo "Changes to GitHub configuration or submodules are not allowed" >&2
+          exit 1
+        fi
+        if git diff --cached --raw --no-renames | grep -Eq '^:[0-7]+ (120000|160000) |^:(120000|160000) '; then
+          echo "Symlink or gitlink changes are not allowed" >&2
+          exit 1
+        fi
+        git -c core.hooksPath=/dev/null -c user.name='codex-pr-assistant' \
+          -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+          commit -m "Address PR review with Codex"
+
+    - name: Verify PR head and push without overwriting newer work
+      env:
+        GH_TOKEN: ${{ github.token }}
+        OWNER: ${{ github.repository_owner }}
+      run: |
+        set -euo pipefail
+        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+          jq -e --arg sha "$HEAD_SHA" --arg ref "$HEAD_REF" --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" '
+            .state == "open" and .head.sha == $sha and .head.ref == $ref and
+            .head.repo.full_name == $repo and .user.login == $owner and .base.ref == "main"
+          ' >/dev/null
+        gh auth setup-git
+        # Exact lease also rejects concurrent rewinds/deletions.
+        git -c core.hooksPath=/dev/null push \
+          --force-with-lease="refs/heads/$HEAD_REF:$HEAD_SHA" origin "HEAD:refs/heads/$HEAD_REF"
+        new_sha=$(git rev-parse HEAD)
+        # Dispatch trusted main workflows for the exact new PR head.
+        # Do not rely on the approval-gated synchronize event from GITHUB_TOKEN.
+        failed=0
+        for workflow in base_ci_run.yml lint.yml; do
+          gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref main \
+            -f pr_number="$PR" -f target_sha="$new_sha" || failed=1
+        done
+        if [ "$failed" = 0 ]; then
+          ci_message="Base CI and lint were dispatched explicitly."
+        else
+          ci_message="One or more CI dispatches failed; see the Actions log and dispatch manually."
+        fi
+        gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+          --body "Codex applied review fixes in $new_sha. Codex reported successful build and test validation on the self-hosted runner. $ci_message Please review the diff before resolving threads. [Run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+        exit "$failed"
+
+  reply:
+    needs: [authorize, address-review, publish]
+    if: always() && needs.authorize.outputs.accepted == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+      TRIGGER_URL: ${{ github.event.review.html_url || github.event.comment.html_url }}
+      REPORT_URL: ${{ needs.address-review.outputs.report_url }}
+      AGENT_RESULT: ${{ needs.address-review.result }}
+      PUBLISH_RESULT: ${{ needs.publish.result }}
+    steps:
+    - name: Reply to the triggering message
+      run: |
+        set -euo pipefail
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        body=$(printf 'In response to [your request](%s):\n\nCodex execution: **%s**. Publishing: **%s**.\n\n[Agent answer and job summary](%s)' "$TRIGGER_URL" "$AGENT_RESULT" "$PUBLISH_RESULT" "$run_url")
+        if [[ -n "$REPORT_URL" ]]; then
+          body=$(printf '%s\n\n[Download the agent response](%s)' "$body" "$REPORT_URL")
+        fi
+        gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "$body"

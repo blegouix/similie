@@ -11,13 +11,56 @@ on:
     branches: [ main ]
   pull_request:
     types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open owner-authored PR number
+        required: true
+        type: string
+      target_sha:
+        description: Exact current PR head commit to validate
+        required: true
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
   cancel-in-progress: true
 
+env:
+  TARGET_SHA: ${{ inputs.target_sha || github.sha }}
+
 jobs:
+  dispatch-context:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+    - name: Validate explicit PR dispatch
+      if: github.event_name == 'workflow_dispatch'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ inputs.pr_number }}
+        TARGET: ${{ inputs.target_sha }}
+        OWNER: ${{ github.repository_owner }}
+      run: |
+        set -euo pipefail
+        [[ "$GITHUB_REF" == refs/heads/main ]]
+        [[ "$GITHUB_ACTOR" == "$OWNER" || "$GITHUB_ACTOR" == 'github-actions[bot]' ]]
+        [[ "$PR" =~ ^[1-9][0-9]*$ && "$TARGET" =~ ^[0-9a-f]{40}$ ]]
+        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+          jq -e --arg sha "$TARGET" --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" '
+            .state == "open" and .head.sha == $sha and .head.repo.full_name == $repo and
+            .user.login == $owner and .base.ref == "main" and .head.ref != "main"
+          ' >/dev/null
+        gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$TARGET" \
+          -f context='CI' -f state=pending \
+          -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+          -f description='Explicit PR CI dispatch started'
+
   build-cuda-docker-env:
+    needs: dispatch-context
     runs-on: [self-hosted, linux]
     environment:
       name: base-ci-run
@@ -25,7 +68,7 @@ jobs:
     - name: Checkout built branch
       uses: actions/checkout@v6
       with:
-        ref: ${{ github.sha }}
+        ref: ${{ inputs.target_sha || github.sha }}
     - name: Check GPU visibility on runner
       run: |
         if command -v nvidia-smi; then
@@ -37,11 +80,12 @@ jobs:
       run: |
         DOCKER_BUILDKIT=1 docker build \
           --build-arg BACKEND=cuda \
-          -t "similie_env:${GITHUB_SHA}" \
+          -t "similie_env:${TARGET_SHA}" \
           -t similie_env:latest \
           docker/similie_env
 
   build-cpu-docker-env:
+    needs: dispatch-context
     runs-on: [self-hosted, linux]
     environment:
       name: base-ci-run
@@ -49,13 +93,13 @@ jobs:
     - name: Checkout built branch
       uses: actions/checkout@v6
       with:
-        ref: ${{ github.sha }}
+        ref: ${{ inputs.target_sha || github.sha }}
     - name: Build CPU similie_env_cpu image
       run: |
         DOCKER_BUILDKIT=1 docker build \
           --build-arg BACKEND=cpu \
           --build-arg BASE_IMAGE=ubuntu:26.04 \
-          -t "similie_env_cpu:${GITHUB_SHA}" \
+          -t "similie_env_cpu:${TARGET_SHA}" \
           -t similie_env_cpu:latest \
           docker/similie_env
 
@@ -66,14 +110,14 @@ jobs:
       group: similie-persistent-cuda-build
       cancel-in-progress: false
     environment:
-      name: ${{ github.event_name == 'pull_request' && 'build-cuda' || 'base-ci-run' }}
+      name: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'build-cuda' || 'base-ci-run' }}
     env:
       COMPILATION_NUM_THREADS: ${{ vars.COMPILATION_NUM_THREADS || '8' }}
     steps:
     - name: Checkout built branch
       uses: actions/checkout@v6
       with:
-        ref: ${{ github.sha }}
+        ref: ${{ inputs.target_sha || github.sha }}
         submodules: recursive
         fetch-depth: 0
         lfs: true
@@ -82,7 +126,7 @@ jobs:
     - name: Clear persistent CUDA build
       run: |
         set -euo pipefail
-        echo "IMAGE_TAG=similie_env:${GITHUB_SHA}" >> "${GITHUB_ENV}"
+        echo "IMAGE_TAG=similie_env:${TARGET_SHA}" >> "${GITHUB_ENV}"
         echo "CACHE_ROOT=${RUNNER_WORKSPACE}/builds/cuda" >> "${GITHUB_ENV}"
         rm -rf "${RUNNER_WORKSPACE}/builds/cuda"
     - name: Populate CUDA commit workspace
@@ -119,7 +163,7 @@ jobs:
             make -j"${COMPILATION_NUM_THREADS}" -C "${CACHE_ROOT}/build"
           '
     - name: Tag persistent CUDA build
-      run: printf '%s\n' "${GITHUB_SHA}" > "${CACHE_ROOT}/COMMIT_SHA"
+      run: printf '%s\n' "${TARGET_SHA}" > "${CACHE_ROOT}/COMMIT_SHA"
 
   build-omp-debug:
     needs: build-cpu-docker-env
@@ -128,14 +172,14 @@ jobs:
       group: similie-persistent-omp-build
       cancel-in-progress: false
     environment:
-      name: ${{ github.event_name == 'pull_request' && 'build-omp-debug' || 'base-ci-run' }}
+      name: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'build-omp-debug' || 'base-ci-run' }}
     env:
       COMPILATION_NUM_THREADS: ${{ vars.COMPILATION_NUM_THREADS || '8' }}
     steps:
     - name: Checkout built branch
       uses: actions/checkout@v6
       with:
-        ref: ${{ github.sha }}
+        ref: ${{ inputs.target_sha || github.sha }}
         submodules: recursive
         fetch-depth: 0
         lfs: true
@@ -144,7 +188,7 @@ jobs:
     - name: Clear persistent OMP debug build
       run: |
         set -euo pipefail
-        echo "IMAGE_TAG=similie_env_cpu:${GITHUB_SHA}" >> "${GITHUB_ENV}"
+        echo "IMAGE_TAG=similie_env_cpu:${TARGET_SHA}" >> "${GITHUB_ENV}"
         echo "CACHE_ROOT=${RUNNER_WORKSPACE}/builds/omp-debug" >> "${GITHUB_ENV}"
         rm -rf "${RUNNER_WORKSPACE}/builds/omp-debug"
     - name: Populate OpenMP commit workspace
@@ -183,13 +227,15 @@ jobs:
             make -j"${COMPILATION_NUM_THREADS}" -C "${CACHE_ROOT}/build_omp"
           '
     - name: Tag persistent OMP debug build
-      run: printf '%s\n' "${GITHUB_SHA}" > "${CACHE_ROOT}/COMMIT_SHA"
+      run: printf '%s\n' "${TARGET_SHA}" > "${CACHE_ROOT}/COMMIT_SHA"
 
   publish-build-context:
     needs: [build-cuda, build-omp-debug]
     runs-on: ubuntu-latest
     steps:
     - name: Record the exact built commit (including PR merge commits)
+      env:
+        DISPATCH_PR: ${{ inputs.pr_number }}
       run: |
         python3 - <<'PYTHON'
         import json, os
@@ -197,10 +243,10 @@ jobs:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         pr = event.get("pull_request", {})
         Path(os.environ["RUNNER_TEMP"], "base-ci-context.json").write_text(json.dumps({
-            "target_sha": os.environ["GITHUB_SHA"],
+            "target_sha": os.environ["TARGET_SHA"],
             "run_id": os.environ["GITHUB_RUN_ID"],
-            "status_sha": pr.get("head", {}).get("sha", os.environ["GITHUB_SHA"]),
-            "pr_number": pr.get("number", 0),
+            "status_sha": pr.get("head", {}).get("sha", os.environ["TARGET_SHA"]),
+            "pr_number": pr.get("number", int(os.environ.get("DISPATCH_PR") or "0")),
         }))
         PYTHON
     - uses: actions/upload-artifact@v7
@@ -214,9 +260,9 @@ jobs:
     needs: build-cuda
     runs-on: [self-hosted, linux]
     environment:
-      name: ${{ github.event_name == 'pull_request' && 'tests-cuda' || 'base-ci-run' }}
+      name: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'tests-cuda' || 'base-ci-run' }}
     env:
-      TARGET_SHA: ${{ github.sha }}
+      TARGET_SHA: ${{ inputs.target_sha || github.sha }}
     steps:
     - name: Set build paths
       run: |
@@ -252,9 +298,9 @@ jobs:
     needs: build-omp-debug
     runs-on: [self-hosted, linux]
     environment:
-      name: ${{ github.event_name == 'pull_request' && 'tests-omp-debug' || 'base-ci-run' }}
+      name: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'tests-omp-debug' || 'base-ci-run' }}
     env:
-      TARGET_SHA: ${{ github.sha }}
+      TARGET_SHA: ${{ inputs.target_sha || github.sha }}
     steps:
     - name: Set build paths
       run: |
@@ -288,27 +334,27 @@ jobs:
     needs: build-cuda
     uses: ./.github/workflows/example_laplacian.yml
     with:
-      target_sha: ${{ github.sha }}
-      ci_environment: ${{ github.event_name == 'pull_request' && 'laplacians-cuda' || 'base-ci-run' }}
+      target_sha: ${{ inputs.target_sha || github.sha }}
+      ci_environment: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'laplacians-cuda' || 'base-ci-run' }}
 
   example-2d_vector_laplacian:
     needs: build-cuda
     uses: ./.github/workflows/example_laplacian_vector.yml
     with:
-      target_sha: ${{ github.sha }}
-      ci_environment: ${{ github.event_name == 'pull_request' && 'laplacians-cuda' || 'base-ci-run' }}
+      target_sha: ${{ inputs.target_sha || github.sha }}
+      ci_environment: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'laplacians-cuda' || 'base-ci-run' }}
 
   example-kretschmann_scalar:
     needs: build-omp-debug
     uses: ./.github/workflows/example_kretschmann_scalar.yml
     with:
-      target_sha: ${{ github.sha }}
-      ci_environment: ${{ github.event_name == 'pull_request' && 'examples-omp-debug' || 'base-ci-run' }}
+      target_sha: ${{ inputs.target_sha || github.sha }}
+      ci_environment: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && 'examples-omp-debug' || 'base-ci-run' }}
 
   ci-result:
     name: CI
     if: always()
-    needs: [build-cuda-docker-env, build-cpu-docker-env, build-cuda, build-omp-debug, publish-build-context, tests-cuda, tests-omp-debug, example-2d_laplacian, example-2d_vector_laplacian, example-kretschmann_scalar]
+    needs: [dispatch-context, build-cuda-docker-env, build-cpu-docker-env, build-cuda, build-omp-debug, publish-build-context, tests-cuda, tests-omp-debug, example-2d_laplacian, example-2d_vector_laplacian, example-kretschmann_scalar]
     runs-on: ubuntu-latest
     steps:
     - name: Require every base CI job to succeed
@@ -324,3 +370,25 @@ jobs:
             sys.exit(1)
         print("Builds, tests and required examples passed")
         PYTHON
+
+  dispatch-status:
+    if: always() && github.event_name == 'workflow_dispatch' && needs.dispatch-context.result == 'success'
+    needs: [dispatch-context, ci-result]
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+    - name: Publish explicit PR commit status
+      if: always() && github.event_name == 'workflow_dispatch' && needs.dispatch-context.result == 'success'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TARGET: ${{ inputs.target_sha }}
+        RESULT: ${{ needs.ci-result.result }}
+      run: |
+        set -euo pipefail
+        state=failure
+        if [ "$RESULT" = success ]; then state=success; fi
+        gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$TARGET" \
+          -f context='CI' -f state="$state" \
+          -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+          -f description="Explicit PR CI: $state"
