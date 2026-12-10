@@ -9,7 +9,7 @@
 
 #include <Kokkos_Core.hpp>
 
-namespace sil::exterior::basis_function {
+namespace sil::basis_function {
 // Stencil on one axis, with indices relative to the first patch vertex.
 struct BasisWeights
 {
@@ -53,6 +53,7 @@ struct Lagrange
     }
 };
 
+namespace splines {
 template <int Degree>
 struct Spline
 {
@@ -90,4 +91,5 @@ struct Spline
         return result;
     }
 };
-} // namespace sil::exterior::basis_function
+} // namespace splines
+} // namespace sil::basis_function

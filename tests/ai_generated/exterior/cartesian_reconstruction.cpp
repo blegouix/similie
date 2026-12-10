@@ -3,6 +3,7 @@
 // AI-GENERATED
 
 #include <gtest/gtest.h>
+#include <similie/basis_function/splines.hpp>
 #include <similie/exterior/reduction_and_reconstruction/cartesian_reconstruction.hpp>
 
 namespace {
@@ -30,6 +31,11 @@ using Domain = ddc::DiscreteDomain<GridX, GridY>;
 using Element = Domain::discrete_element_type;
 using Point = std::array<double, 2>;
 namespace ext = sil::exterior;
+namespace basis = sil::basis_function;
+static_assert(std::is_same_v<ddc::splines::SplineBuilderClosure, ddc::SplineBuilderClosure>);
+static_assert(std::is_same_v<
+              ddc::splines::UniformBSplines<X, 3, false>,
+              ddc::UniformBSplines<X, 3, false>>);
 
 KOKKOS_FUNCTION double potential(int x, int y)
 {
@@ -63,14 +69,25 @@ void check_patch(int nx = 6, int ny = 4)
                 edge.mem(node, ddc::DiscreteElement<Edge>(1))
                         = potential(x, y + 1) - potential(x, y);
             });
-    if constexpr (std::is_same_v<Basis, ext::basis_function::Spline<3>>) {
-        ext::CubicSplineCoefficients<Scalar, Exec, GridX, GridY> scalar_solve(domain);
-        ext::CubicSplineCoefficients<Edge, Exec, GridX, GridY> edge_solve(domain);
-        scalar_solve(Exec(), scalar_coeff, scalar);
-        edge_solve(Exec(), edge_coeff, edge);
+    if constexpr (std::is_same_v<Basis, basis::splines::Spline<3>>) {
+        basis::splines::CartesianSplineBuilder<3, Scalar, Exec, GridX, GridY>
+                scalar_solve(Exec(), domain);
+        basis::splines::CartesianSplineBuilder<3, Edge, Exec, GridX, GridY>
+                edge_solve(Exec(), domain);
+        scalar_solve(scalar_coeff.coefficients(), scalar.coefficients());
+        edge_solve(edge_coeff.coefficients(), edge.coefficients());
     } else {
-        ddc::parallel_deepcopy(scalar_coeff.coefficients(), scalar.coefficients());
-        ddc::parallel_deepcopy(edge_coeff.coefficients(), edge.coefficients());
+        auto const build = [&] {
+            if constexpr (std::is_same_v<Basis, basis::splines::Spline<1>>)
+                return basis::splines::
+                        CartesianSplineBuilder<1, Scalar, Exec, GridX, GridY>(Exec(), domain);
+            else if constexpr (std::is_same_v<Basis, basis::Lagrange<2>>)
+                return basis::LagrangeBuilder<2, Exec, GridX, GridY>(Exec(), domain);
+            else
+                return basis::LagrangeBuilder<1, Exec, GridX, GridY>(Exec(), domain);
+        }();
+        build(scalar_coeff.coefficients(), scalar.coefficients());
+        build(edge_coeff.coefficients(), edge.coefficients());
     }
     Point const spacing {.4, .7};
     ext::CartesianReconstruction<
@@ -103,7 +120,7 @@ void check_patch(int nx = 6, int ny = 4)
                     --ddc::detail::array(cell)[1];
                     point[1] = 1.;
                 }
-                if constexpr (std::is_same_v<Basis, ext::basis_function::Constant>) {
+                if constexpr (std::is_same_v<Basis, basis::Constant>) {
                     if (point[0] || point[1])
                         return 0.;
                 }
@@ -121,7 +138,7 @@ void check_patch(int nx = 6, int ny = 4)
                 return error;
             });
     EXPECT_LT(integral_error, 1.e-11);
-    if constexpr (!std::is_same_v<Basis, ext::basis_function::Constant>) {
+    if constexpr (!std::is_same_v<Basis, basis::Constant>) {
         Domain const cells(domain.front(), ddc::DiscreteVector<GridX, GridY>(nx - 1, ny - 1));
         double const derivative_error = ddc::parallel_transform_reduce(
                 Exec(),
@@ -168,8 +185,8 @@ void check_cubic_flux()
                 input.mem(node, ddc::DiscreteElement<Edge>(1)) = 0;
             });
     Point const spacing {.3, .7};
-    ext::CubicSplineCoefficients<Edge, Exec, GridX, GridY> solve(domain);
-    solve(Exec(), coeff, input);
+    basis::splines::CartesianSplineBuilder<3, Edge, Exec, GridX, GridY> solve(Exec(), domain);
+    solve(coeff.coefficients(), input.coefficients());
     ext::SplineReconstruction<3, std::remove_cv_t<decltype(coeff)>, Edge, GridX, GridY>
             evaluator(coeff, domain, spacing);
     ext::sample_cartesian_edge_flux<Edge>(Exec(), flux, evaluator, domain, spacing);
@@ -187,7 +204,7 @@ void check_cubic_flux()
             });
     EXPECT_LT(error, 1.e-12);
     EXPECT_GT(gain, 1.45);
-    EXPECT_LE(gain, ext::midpoint_flux_bound<ext::basis_function::Spline<3>>);
+    EXPECT_LE(gain, ext::midpoint_flux_bound<basis::splines::Spline<3>>);
 }
 struct SecondDirection : sil::tensor::TensorNaturalIndex<X, Y>
 {
@@ -224,11 +241,13 @@ void check_curl()
                 face.mem(node, ddc::DiscreteElement<Area>(0))
                         = potential(x + 1, y) - potential(x, y);
             });
-    if constexpr (std::is_same_v<Basis, ext::basis_function::Spline<3>>) {
-        ext::CubicSplineCoefficients<Edge, Exec, GridX, GridY> edge_solve(grid);
-        ext::CubicSplineCoefficients<Area, Exec, GridX, GridY> face_solve(grid);
-        edge_solve(Exec(), edge_coeff, edge);
-        face_solve(Exec(), face_coeff, face);
+    if constexpr (std::is_same_v<Basis, basis::splines::Spline<3>>) {
+        basis::splines::CartesianSplineBuilder<3, Edge, Exec, GridX, GridY>
+                edge_solve(Exec(), grid);
+        basis::splines::CartesianSplineBuilder<3, Area, Exec, GridX, GridY>
+                face_solve(Exec(), grid);
+        edge_solve(edge_coeff.coefficients(), edge.coefficients());
+        face_solve(face_coeff.coefficients(), face.coefficients());
     } else {
         ddc::parallel_deepcopy(edge_coeff.coefficients(), edge.coefficients());
         ddc::parallel_deepcopy(face_coeff.coefficients(), face.coefficients());
@@ -257,9 +276,9 @@ void check_curl()
 
 TEST(CartesianReconstruction, CurlCommutesOnFaces)
 {
-    check_curl<ext::basis_function::Lagrange<1>>();
-    check_curl<ext::basis_function::Lagrange<2>>();
-    check_curl<ext::basis_function::Spline<3>>();
+    check_curl<basis::Lagrange<1>>();
+    check_curl<basis::Lagrange<2>>();
+    check_curl<basis::splines::Spline<3>>();
 }
 void check_mapped_reduction()
 {
@@ -314,26 +333,26 @@ TEST(CartesianReconstruction, CubicMidpointFluxBound)
 
 TEST(CartesianReconstruction, Constant)
 {
-    check_patch<ext::basis_function::Constant>();
+    check_patch<basis::Constant>();
 }
 TEST(CartesianReconstruction, LinearLagrange)
 {
-    check_patch<ext::basis_function::Lagrange<1>>();
+    check_patch<basis::Lagrange<1>>();
 }
 TEST(CartesianReconstruction, QuadraticLagrange)
 {
-    check_patch<ext::basis_function::Lagrange<2>>();
+    check_patch<basis::Lagrange<2>>();
 }
 TEST(CartesianReconstruction, LinearSpline)
 {
-    check_patch<ext::basis_function::Spline<1>>();
+    check_patch<basis::splines::Spline<1>>();
 }
 TEST(CartesianReconstruction, CubicSpline)
 {
-    check_patch<ext::basis_function::Spline<3>>();
+    check_patch<basis::splines::Spline<3>>();
 }
 TEST(CartesianReconstruction, OneCellNaturalSpline)
 {
-    check_patch<ext::basis_function::Spline<3>>(2, 2);
+    check_patch<basis::splines::Spline<3>>(2, 2);
 }
 } // namespace

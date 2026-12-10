@@ -15,9 +15,9 @@
 #include <vector>
 
 #include <ddc/ddc.hpp>
-#include <ddc/kernels/splines.hpp>
 #include <ddc/pdi.hpp>
 
+#include <similie/basis_function/splines.hpp>
 #include <similie/physics/scalar_field/scalar_field_with_power_coupling.hpp>
 #include <similie/similie.hpp>
 
@@ -411,7 +411,7 @@ int main(int argc, char** argv)
               << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
     std::array<double, 2> const spacing {ddc::step<DDimX>(), ddc::step<DDimY>()};
     double const flux_bound
-            = cubic ? sil::exterior::midpoint_flux_bound<sil::exterior::basis_function::Spline<3>>
+            = cubic ? sil::exterior::midpoint_flux_bound<sil::basis_function::splines::Spline<3>>
                     : 1.;
     // Keep the historical conservative spacing for the reference trajectory.
     double const dt_max
@@ -477,11 +477,12 @@ int main(int argc, char** argv)
                 position);
 
     using Exec = Kokkos::DefaultExecutionSpace;
-    std::optional<sil::exterior::CubicSplineCoefficients<AlphaLow, Exec, DDimX, DDimY>>
+    std::optional<
+            sil::basis_function::splines::CartesianSplineBuilder<3, AlphaLow, Exec, DDimX, DDimY>>
             spline_solve;
     std::optional<decltype(potential_grad_alloc)> spline_storage;
     if (cubic) {
-        spline_solve.emplace(mesh_xy);
+        spline_solve.emplace(Exec(), mesh_xy);
         spline_storage.emplace(potential_grad_dom, ddc::DeviceAllocator<double>());
     }
     auto sample_moments = [&]<class Basis>(Basis, auto const& coefficients, bool export_values) {
@@ -635,11 +636,8 @@ int main(int argc, char** argv)
         // For this scalar model, the spatial moments cochain is exactly dphi.
         if (cubic) {
             sil::tensor::Tensor coefficients(*spline_storage);
-            (*spline_solve)(
-                    Exec(),
-                    sil::exterior::Cochain(coefficients),
-                    sil::exterior::Cochain(potential_grad));
-            sample_moments(sil::exterior::basis_function::Spline<3> {}, coefficients, false);
+            (*spline_solve)(coefficients, potential_grad);
+            sample_moments(sil::basis_function::splines::Spline<3> {}, coefficients, false);
         } else {
             // Midpoint flux equals the input edge integral for these bases.
             ddc::parallel_deepcopy(spatial_moments, potential_grad);
@@ -686,15 +684,15 @@ int main(int argc, char** argv)
         if (i % nb_iter_between_exports == 0) {
             if (cubic)
                 sample_moments(
-                        sil::exterior::basis_function::Spline<3> {},
+                        sil::basis_function::splines::Spline<3> {},
                         sil::tensor::Tensor(*spline_storage),
                         true);
             else if (method == "splines")
-                sample_moments(sil::exterior::basis_function::Spline<1> {}, potential_grad, true);
+                sample_moments(sil::basis_function::splines::Spline<1> {}, potential_grad, true);
             else if (method == "lagrange" && order == "2")
-                sample_moments(sil::exterior::basis_function::Lagrange<2> {}, potential_grad, true);
+                sample_moments(sil::basis_function::Lagrange<2> {}, potential_grad, true);
             else if (method == "lagrange")
-                sample_moments(sil::exterior::basis_function::Lagrange<1> {}, potential_grad, true);
+                sample_moments(sil::basis_function::Lagrange<1> {}, potential_grad, true);
             else
                 (*reconstruct_spatial_moments)(
                         sil::exterior::Form(reconstructed_spatial_moments),
