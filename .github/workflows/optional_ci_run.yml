@@ -5,6 +5,9 @@
 name: optional-ci-run
 
 on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
   workflow_run:
     workflows: [base-ci-run]
     types: [completed]
@@ -51,24 +54,28 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: optional-ci-${{ github.event_name }}-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ (github.event.workflow_run.event == 'workflow_dispatch' && format('{0}', github.event.workflow_run.id)) || github.event.workflow_run.head_branch || inputs.base_run_id }}
+  group: optional-ci-${{ github.event_name }}-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ (github.event.workflow_run.event == 'workflow_dispatch' && format('{0}', github.event.workflow_run.id)) || github.event.workflow_run.head_branch || github.event.pull_request.number || inputs.base_run_id }}
   cancel-in-progress: true
 
-# Approve either deployment independently after base-ci-run succeeds.
+# Approve the optional environments independently after base CI succeeds.
 # The automatic CI workflow has no dependency on these approval-gated jobs.
 jobs:
   build-context:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event != 'pull_request')
     uses: ./.github/workflows/base_ci_context.yml
     with:
-      base_run_id: ${{ inputs.base_run_id || format('{0}', github.event.workflow_run.id) }}
+      base_run_id: ${{ inputs.base_run_id || (github.event_name == 'workflow_run' && format('{0}', github.event.workflow_run.id)) || '' }}
 
   scalar-field-reset-labels:
     needs: build-context
     if: github.event_name != 'workflow_dispatch' || inputs.run_scalar_field
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: 2d-scalar-field
       result: pending
@@ -85,7 +92,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.run_tgv
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: taylor-green-vortex
       result: pending
@@ -104,7 +111,7 @@ jobs:
     if: always() && needs.build-context.result == 'success' && (needs.scalar-field.result == 'success' || needs.scalar-field.result == 'failure')
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: 2d-scalar-field
       result: ${{ needs.scalar-field.result }}
@@ -114,7 +121,7 @@ jobs:
     if: always() && needs.build-context.result == 'success' && (needs.taylor-green-vortex.result == 'success' || needs.taylor-green-vortex.result == 'failure')
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: taylor-green-vortex
       result: ${{ needs.taylor-green-vortex.result }}
@@ -124,7 +131,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.run_onelab_inductor
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: onelab-inductor
       result: pending
@@ -142,7 +149,7 @@ jobs:
     if: always() && needs.build-context.result == 'success' && (needs.onelab-inductor.result == 'success' || needs.onelab-inductor.result == 'failure')
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: onelab-inductor
       result: ${{ needs.onelab-inductor.result }}
@@ -152,7 +159,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.run_onelab_elasticity
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: onelab-elasticity
       result: pending
@@ -170,7 +177,7 @@ jobs:
     if: always() && needs.build-context.result == 'success' && (needs.onelab-elasticity.result == 'success' || needs.onelab-elasticity.result == 'failure')
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: onelab-elasticity
       result: ${{ needs.onelab-elasticity.result }}
@@ -180,7 +187,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.run_onelab_potential_flow
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: onelab-potential-flow
       result: pending
@@ -198,7 +205,7 @@ jobs:
     if: always() && needs.build-context.result == 'success' && (needs.onelab-potential-flow.result == 'success' || needs.onelab-potential-flow.result == 'failure')
     uses: ./.github/workflows/optional_ci_labels.yml
     with:
-      pr_number: ${{ needs.build-context.outputs.pr_number }}
+      pr_number: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.build-context.outputs.pr_number || '0' }}
       status_sha: ${{ needs.build-context.outputs.status_sha }}
       task: onelab-potential-flow
       result: ${{ needs.onelab-potential-flow.result }}
