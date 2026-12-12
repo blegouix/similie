@@ -6,16 +6,19 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ddc/ddc.hpp>
-#include <ddc/kernels/splines.hpp>
 #include <ddc/pdi.hpp>
 
+#include <similie/basis_function/constant.hpp>
+#include <similie/basis_function/splines.hpp>
 #include <similie/physics/scalar_field/scalar_field_with_power_coupling.hpp>
 #include <similie/similie.hpp>
 
@@ -228,8 +231,6 @@ int write_xdmf(int Nx, int Ny, int total_steps, int exported_ids, double export_
     return 1;
 }
 
-static constexpr std::size_t s_degree = 3;
-
 struct T
 {
 };
@@ -249,8 +250,6 @@ using MetricIndex = sil::tensor::TensorIdentityIndex<
         sil::tensor::Covariant<sil::tensor::MetricIndex1<X, Y>>,
         sil::tensor::Covariant<sil::tensor::MetricIndex2<X, Y>>>;
 
-using MesherXY = sil::mesher::Mesher<s_degree, X, Y>;
-
 struct DDimX : ddc::UniformPointSampling<X>
 {
 };
@@ -258,24 +257,6 @@ struct DDimX : ddc::UniformPointSampling<X>
 struct DDimY : ddc::UniformPointSampling<Y>
 {
 };
-
-/*
-struct BSplinesX : MesherXY::template bsplines_type<X>
-{
-};
-
-struct DDimX : MesherXY::template discrete_dimension_type<X>
-{
-};
-
-struct BSplinesY : MesherXY::template bsplines_type<Y>
-{
-};
-
-struct DDimY : MesherXY::template discrete_dimension_type<Y>
-{
-};
-*/
 
 // Declare natural indices taking values in {X, Y}
 struct Alpha : sil::tensor::TensorNaturalIndex<X, Y>
@@ -294,8 +275,212 @@ using BetaLow = sil::tensor::Covariant<Beta>;
 
 using DummyIndex = sil::tensor::Covariant<sil::tensor::ScalarIndex>;
 
+using Exec = Kokkos::DefaultExecutionSpace;
+using Mesh = ddc::DiscreteDomain<DDimX, DDimY>;
+using Node = Mesh::discrete_element_type;
+namespace basis = sil::basis_function;
+
+template <class Basis, class Evaluator>
+struct ReferenceGradient
+{
+    Evaluator evaluator;
+    Mesh mesh;
+    std::array<double, 2> spacing;
+
+    template <class Coefficients>
+    KOKKOS_FUNCTION std::array<double, 2> operator()(
+            Node const& node,
+            Coefficients const& coefficients) const
+    {
+        basis::ReferenceCellPoint<DDimX, DDimY> point {node, {}};
+        if constexpr (!std::is_same_v<Basis, basis::Constant>) {
+            for (std::size_t axis = 0; axis < point.coordinates.size(); ++axis) {
+                if (ddc::detail::array(node)[axis] == ddc::detail::array(mesh.back())[axis]) {
+                    --ddc::detail::array(point.cell)[axis];
+                    point.coordinates[axis] = 1.;
+                }
+            }
+        }
+        // The cochain components are edge integrals in reference coordinates.
+        std::array<double, 2> const reference = evaluator(point, coefficients);
+        return {reference[0] / spacing[0], reference[1] / spacing[1]};
+    }
+};
+
+template <class Evaluator>
+struct SplineGradient
+{
+    Evaluator evaluator;
+
+    template <class Coefficients>
+    KOKKOS_FUNCTION std::array<double, 2> operator()(
+            Node const& node,
+            Coefficients const& coefficients) const
+    {
+        ddc::Coordinate<X, Y> const coord = ddc::coordinate(node);
+        return {evaluator.deriv(ddc::DiscreteElement<ddc::Deriv<X>>(1), coord, coefficients),
+                evaluator.deriv(ddc::DiscreteElement<ddc::Deriv<Y>>(1), coord, coefficients)};
+    }
+};
+
+template <class Evaluator, class Coefficients, class Output>
+    requires basis::
+            BasisFunctionEvaluatorConcept<Evaluator, Node, Coefficients, std::array<double, 2>>
+        void sample_gradient(
+                Evaluator const& evaluator,
+                Coefficients const& coefficients,
+                Output const& output,
+                Mesh const& mesh)
+{
+    ddc::parallel_for_each(
+            Exec(),
+            mesh,
+            KOKKOS_LAMBDA(Node node) {
+                std::array<double, 2> const gradient = evaluator(node, coefficients);
+                output.mem(node, ddc::DiscreteElement<AlphaLow>(0)) = gradient[0];
+                output.mem(node, ddc::DiscreteElement<AlphaLow>(1)) = gradient[1];
+            });
+}
+
+template <
+        class Builder,
+        class Evaluator,
+        class Allocation,
+        class Coefficients,
+        class EvaluationCoefficients,
+        class Input,
+        class Output>
+std::move_only_function<void()> make_gradient_sampler(
+        Builder builder,
+        Evaluator evaluator,
+        Allocation allocation,
+        Coefficients const& coefficients,
+        EvaluationCoefficients const& evaluation_coefficients,
+        Input const& input,
+        Output const& output,
+        Mesh const& mesh)
+{
+    static_assert(basis::BasisFunctionBuilderConcept<Builder, Coefficients, Input>);
+    return [=, builder = std::move(builder), storage = std::move(allocation)] {
+        static_cast<void>(storage); // Keep the coefficient views alive.
+        builder(coefficients, input);
+        sample_gradient(evaluator, evaluation_coefficients, output, mesh);
+    };
+}
+template <class Basis, class Builder, class Evaluator, class Input, class Output>
+std::move_only_function<void()> make_reference_sampler(
+        Builder builder,
+        Evaluator evaluator,
+        Input const& input,
+        Output const& output,
+        Mesh const& mesh,
+        std::array<double, 2> const& spacing)
+{
+    ddc::Chunk storage(input.domain(), ddc::DeviceAllocator<double>());
+    sil::tensor::Tensor const coefficients(storage);
+    static_assert(basis::BasisFunctionEvaluatorConcept<
+                  Evaluator,
+                  basis::ReferenceCellPoint<DDimX, DDimY>,
+                  Input,
+                  std::array<double, 2>>);
+    return make_gradient_sampler(
+            builder,
+            ReferenceGradient<Basis, Evaluator> {evaluator, mesh, spacing},
+            std::move(storage),
+            coefficients,
+            coefficients,
+            input,
+            output,
+            mesh);
+}
+
+template <int Degree>
+struct SplineX : ddc::splines::UniformBSplines<X, Degree, false>
+{
+};
+
+template <int Degree>
+struct SplineY : ddc::splines::UniformBSplines<Y, Degree, false>
+{
+};
+
+template <int Degree, class Input, class Output>
+std::move_only_function<void()> make_spline_sampler(
+        Input const& values,
+        Output const& reconstructed_spatial_moments,
+        Mesh const& mesh_xy)
+{
+    ddc::DiscreteDomain<DDimX> const x_dom(mesh_xy);
+    ddc::DiscreteDomain<DDimY> const y_dom(mesh_xy);
+    namespace splines = sil::basis_function::splines;
+    using BX = SplineX<Degree>;
+    using BY = SplineY<Degree>;
+    using Space = Exec::memory_space;
+    constexpr auto closure = Degree == 1 ? splines::SplineBuilderClosure::GREVILLE
+                                         : splines::SplineBuilderClosure::HOMOGENEOUS_HERMITE;
+    using Builder = splines::SplineBuilder2D<
+            Exec,
+            Space,
+            BX,
+            BY,
+            DDimX,
+            DDimY,
+            closure,
+            closure,
+            closure,
+            closure,
+            splines::SplineSolver::GINKGO>;
+    using Rule = splines::NullExtrapolationRule;
+    using Evaluator
+            = splines::SplineEvaluator2D<Exec, Space, BX, BY, DDimX, DDimY, Rule, Rule, Rule, Rule>;
+    ddc::init_discrete_space<
+            BX>(ddc::coordinate(x_dom.front()), ddc::coordinate(x_dom.back()), x_dom.size() - 1);
+    ddc::init_discrete_space<
+            BY>(ddc::coordinate(y_dom.front()), ddc::coordinate(y_dom.back()), y_dom.size() - 1);
+    Builder builder(mesh_xy);
+    ddc::Chunk storage(builder.batched_spline_domain(mesh_xy), ddc::DeviceAllocator<double>());
+    auto const coefficients = storage.span_view();
+    auto const evaluation_coefficients = storage.span_cview();
+    static_assert(basis::BasisFunctionEvaluatorConcept<
+                  Evaluator,
+                  ddc::Coordinate<X, Y>,
+                  decltype(evaluation_coefficients),
+                  double>);
+    return make_gradient_sampler(
+            std::move(builder),
+            SplineGradient {Evaluator(Rule {}, Rule {}, Rule {}, Rule {})},
+            std::move(storage),
+            coefficients,
+            evaluation_coefficients,
+            values,
+            reconstructed_spatial_moments,
+            mesh_xy);
+}
+
 int main(int argc, char** argv)
 {
+    std::string_view method = "cell-local-constant-form";
+    std::string_view order = "1";
+    bool explicit_order = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view option(argv[i]);
+        if (option.starts_with("--reconstruction="))
+            method = option.substr(sizeof("--reconstruction=") - 1);
+        else if (option == "--splines")
+            method = "splines";
+        else if (option.starts_with("--reconstruction-order=")) {
+            order = option.substr(sizeof("--reconstruction-order=") - 1);
+            explicit_order = true;
+        }
+    }
+    bool const local = method == "cell-local-constant-form";
+    bool const cubic = method == "splines" && order == "3";
+    if (!((local && !explicit_order) || (method == "lagrange" && (order == "1" || order == "2"))
+          || (method == "splines" && (order == "1" || cubic)))) {
+        std::cerr << "Choose --reconstruction=cell-local-constant-form, lagrange (order 1 or 2), "
+                     "or splines (order 1 or 3). Default order is 1.\n";
+        return EXIT_FAILURE;
+    }
     // Initialize PDI, Kokkos and DDC
     PC_tree_t conf_pdi = PC_parse_string(PDI_CFG);
     PC_errhandler(PC_NULL_HANDLER);
@@ -312,12 +497,6 @@ int main(int argc, char** argv)
     ddc::Coordinate<X, Y> lower_bounds(-5., -5.);
     ddc::Coordinate<X, Y> upper_bounds(5., 5.);
     ddc::DiscreteVector<DDimX, DDimY> nb_cells(2000, 2000);
-    /*
-    MesherXY mesher;
-    ddc::DiscreteDomain<DDimX, DDimY> mesh_xy = mesher.template mesh<
-            ddc::TypeSeq<DDimX, DDimY>,
-            ddc::TypeSeq<BSplinesX, BSplinesY>>(lower_bounds, upper_bounds, nb_cells);
-     */
     auto const x_dom = ddc::init_discrete_space<DDimX>(DDimX::init<DDimX>(
             ddc::select<X>(lower_bounds),
             ddc::select<X>(upper_bounds),
@@ -385,11 +564,12 @@ int main(int argc, char** argv)
             = (ddc::get<Y>(upper_bounds) - ddc::get<Y>(lower_bounds)) / ddc::get<DDimY>(nb_cells);
     std::cout << "Space sampling = " << std::max(dx, dy)
               << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
-    double const dt_max
-            = 2.0 / std::sqrt(mass * mass + 4.0 / (dx * dx) + 4.0 / (dy * dy)); // TOJUSTIFY
+    std::array<double, 2> const spacing {ddc::step<DDimX>(), ddc::step<DDimY>()};
+    double const dt_max = 2.0 / std::sqrt(mass * mass + 4.0 / (dx * dx) + 4.0 / (dy * dy));
     double const dt = 0.2 * dt_max;
     std::cout << "Time step = " << dt << " (2*pi/omega = " << 2 * std::numbers::pi / omega
-              << " while CFL condition estimates maximal dt = " << dt_max << ")" << std::endl;
+              << " while the linearized CFL estimate gives maximal dt = " << dt_max << ")"
+              << std::endl;
     std::cout << "Space sampling = " << std::max(dx, dy)
               << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
 
@@ -430,17 +610,39 @@ int main(int argc, char** argv)
     ddc::Chunk
             reconstructed_spatial_moments_alloc(potential_grad_dom, ddc::DeviceAllocator<double>());
     sil::tensor::Tensor reconstructed_spatial_moments(reconstructed_spatial_moments_alloc);
-    sil::exterior::StagedOperator<sil::exterior::Reconstruction<
-            ddc::TypeSeq<AlphaLow>,
-            decltype(position),
-            ddc::DiscreteElement<DDimX, DDimY>,
-            sil::exterior::CellComplex::Primal,
-            sil::tensor::TensorScalingIndex>>
-            reconstruct_spatial_moments {
-                    Kokkos::DefaultExecutionSpace(),
-                    sil::exterior::Form(reconstructed_spatial_moments),
-                    sil::exterior::Cochain(spatial_moments),
-                    position};
+    std::move_only_function<void()> reconstruct_moments;
+    if (method == "splines") {
+        ddc::ChunkSpan<double const, Mesh, Kokkos::layout_right, Exec::memory_space> const
+                samples(half_step_potential_alloc.data_handle(), mesh_xy);
+        reconstruct_moments
+                = cubic ? make_spline_sampler<3>(samples, reconstructed_spatial_moments, mesh_xy)
+                        : make_spline_sampler<1>(samples, reconstructed_spatial_moments, mesh_xy);
+    } else if (local) {
+        using Evaluator
+                = basis::ConstantEvaluator<decltype(spatial_moments), AlphaLow, DDimX, DDimY>;
+        reconstruct_moments = make_reference_sampler<basis::Constant>(
+                basis::ConstantBuilder<Exec, DDimX, DDimY>(Exec(), mesh_xy),
+                Evaluator(mesh_xy),
+                spatial_moments,
+                reconstructed_spatial_moments,
+                mesh_xy,
+                spacing);
+    } else {
+        auto const make_lagrange = [&]<int Degree>() {
+            using Evaluator = basis::
+                    LagrangeEvaluator<Degree, decltype(spatial_moments), AlphaLow, DDimX, DDimY>;
+            return make_reference_sampler<basis::Lagrange<Degree>>(
+                    basis::LagrangeBuilder<Degree, Exec, DDimX, DDimY>(Exec(), mesh_xy),
+                    Evaluator(mesh_xy),
+                    spatial_moments,
+                    reconstructed_spatial_moments,
+                    mesh_xy,
+                    spacing);
+        };
+        reconstruct_moments = order == "2" ? make_lagrange.template operator()<2>()
+                                           : make_lagrange.template operator()<1>();
+    }
+
 
     auto spatial_moments_host = ddc::create_mirror_view_and_copy(
             Kokkos::DefaultHostExecutionSpace(),
@@ -609,9 +811,7 @@ int main(int argc, char** argv)
                 });
 
         if (i % nb_iter_between_exports == 0) {
-            reconstruct_spatial_moments(
-                    sil::exterior::Form(reconstructed_spatial_moments),
-                    sil::exterior::Cochain(spatial_moments));
+            reconstruct_moments();
             ddc::parallel_deepcopy(spatial_moments_host, reconstructed_spatial_moments);
             ddc::parallel_deepcopy(temporal_moment_host, temporal_moment);
             ddc::parallel_deepcopy(potential_host, potential);

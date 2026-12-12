@@ -4,7 +4,8 @@
 #pragma once
 
 #include <ddc/ddc.hpp>
-#include <ddc/kernels/splines.hpp>
+
+#include <similie/basis_function/splines.hpp>
 
 namespace sil {
 
@@ -17,13 +18,14 @@ template <std::size_t D, class CDim>
 class Mesher1D
 {
 public:
-    static constexpr ddc::SplineBuilderClosure BoundCond = ddc::SplineBuilderClosure::GREVILLE;
+    static constexpr ddc::splines::SplineBuilderClosure BoundCond
+            = ddc::splines::SplineBuilderClosure::GREVILLE;
 
-    using bsplines_type = ddc::UniformBSplines<CDim, D, CDim::PERIODIC>;
+    using bsplines_type = ddc::splines::UniformBSplines<CDim, D, CDim::PERIODIC>;
 
 private:
     template <class T>
-    using greville_points_type = ddc::GrevilleInterpolationPoints<T, BoundCond, BoundCond>;
+    using greville_points_type = ddc::splines::GrevilleInterpolationPoints<T, BoundCond, BoundCond>;
 
 public:
     using discrete_dimension_type =
@@ -51,14 +53,15 @@ template <std::size_t D, class... CDim>
 class Mesher
 {
 public:
-    static constexpr ddc::SplineBuilderClosure BoundCond = ddc::SplineBuilderClosure::GREVILLE;
+    static constexpr ddc::splines::SplineBuilderClosure BoundCond
+            = ddc::splines::SplineBuilderClosure::GREVILLE;
 
     template <class T>
-    using bsplines_type = ddc::UniformBSplines<T, D, T::PERIODIC>;
+    using bsplines_type = ddc::splines::UniformBSplines<T, D, T::PERIODIC>;
 
 private:
     template <class T>
-    using greville_points_type = ddc::GrevilleInterpolationPoints<T, BoundCond, BoundCond>;
+    using greville_points_type = ddc::splines::GrevilleInterpolationPoints<T, BoundCond, BoundCond>;
 
 public:
     template <class T>
