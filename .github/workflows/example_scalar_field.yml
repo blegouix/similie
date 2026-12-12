@@ -46,7 +46,54 @@ jobs:
         test -f "${BUILD_ROOT}/COMMIT_SHA" || { echo "Missing persistent build at ${BUILD_ROOT}" >&2; exit 1; }
         test "$(cat "${BUILD_ROOT}/COMMIT_SHA")" = "${TARGET_SHA}" || { echo "Build commit tag does not match ${TARGET_SHA}" >&2; exit 1; }
         test -d "${BUILD_ROOT}/build"
+    - name: Run small 2d_scalar_field with constant reconstruction
+      id: small-constant
+      shell: bash
+      env:
+        BASIS: cell-local-constant-form
+        ORDER: ''
+      run: &run-small-scalar-field |
+        set -euo pipefail
+        result_dir="${RUNNER_TEMP}/2d-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${BASIS}"
+        mkdir -p "${result_dir}"
+        args=(--small "--reconstruction=${BASIS}")
+        if [[ -n "${ORDER}" ]]; then
+          args+=("--reconstruction-order=${ORDER}")
+        fi
+        docker run --rm --gpus all \
+          --user "$(id -u):$(id -g)" \
+          -e HOME="${BUILD_ROOT}/home" \
+          -e CACHE_ROOT="${BUILD_ROOT}" \
+          -v "${CACHE_ROOT}:${BUILD_ROOT}" \
+          -v "${result_dir}:/results" \
+          -w /results \
+          "${IMAGE_TAG}" \
+          "${BUILD_ROOT}/build/examples/2d_scalar_field" "${args[@]}" \
+          2>&1 | tee "${result_dir}/run.log"
+        test -s "${result_dir}/2d_scalar_field.h5"
+        test -s "${result_dir}/2d_scalar_field.xmf"
+    - name: Run small 2d_scalar_field with quadratic Lagrange reconstruction
+      shell: bash
+      env:
+        BASIS: lagrange
+        ORDER: '2'
+      run: *run-small-scalar-field
+    - name: Run small 2d_scalar_field with cubic spline reconstruction
+      shell: bash
+      env:
+        BASIS: splines
+        ORDER: '3'
+      run: *run-small-scalar-field
+    - name: Upload small example outputs
+      if: always() && (steps.small-constant.outcome == 'success' || steps.small-constant.outcome == 'failure')
+      uses: actions/upload-artifact@v7
+      with:
+        name: example-2d_scalar_field-small
+        retention-days: 15
+        if-no-files-found: error
+        path: ${{ runner.temp }}/2d-scalar-field-${{ github.run_id }}-${{ github.run_attempt }}/
     - name: Run 2d_scalar_field on GPU
+      id: long-run
       shell: bash
       run: |
         set -o pipefail
@@ -67,7 +114,7 @@ jobs:
             ./examples/2d_scalar_field
           ' 2>&1 | tee -a "${EXAMPLE_LOG}"
     - name: Upload example outputs
-      if: always()
+      if: always() && (steps.long-run.outcome == 'success' || steps.long-run.outcome == 'failure')
       uses: actions/upload-artifact@v7
       with:
         name: example-2d_scalar_field

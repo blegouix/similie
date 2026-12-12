@@ -462,9 +462,12 @@ int main(int argc, char** argv)
     std::string_view method = "cell-local-constant-form";
     std::string_view order = "1";
     bool explicit_order = false;
+    bool small_run = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view option(argv[i]);
-        if (option.starts_with("--reconstruction="))
+        if (option == "--small")
+            small_run = true;
+        else if (option.starts_with("--reconstruction="))
             method = option.substr(sizeof("--reconstruction=") - 1);
         else if (option == "--splines")
             method = "splines";
@@ -496,7 +499,8 @@ int main(int argc, char** argv)
     // Produce mesh
     ddc::Coordinate<X, Y> lower_bounds(-5., -5.);
     ddc::Coordinate<X, Y> upper_bounds(5., 5.);
-    ddc::DiscreteVector<DDimX, DDimY> nb_cells(2000, 2000);
+    int const grid_size = small_run ? 512 : 2000;
+    ddc::DiscreteVector<DDimX, DDimY> const nb_cells(grid_size, grid_size);
     auto const x_dom = ddc::init_discrete_space<DDimX>(DDimX::init<DDimX>(
             ddc::select<X>(lower_bounds),
             ddc::select<X>(upper_bounds),
@@ -703,7 +707,7 @@ int main(int argc, char** argv)
     // ------------------
 
     int const nb_iter_between_exports = 100;
-    int const nb_iter = 20000;
+    int const nb_iter = small_run ? nb_iter_between_exports + 1 : 20000;
     ddc::expose_to_pdi("Nt", (nb_iter - 1) / nb_iter_between_exports + 1);
     std::remove("2d_scalar_field.h5");
 
@@ -843,13 +847,14 @@ int main(int argc, char** argv)
                             potential.extent<DDimY>() / 2,
                             0));
             std::cout << "Potential center = " << central_potential_value << std::endl;
-#if defined(SIMILIE_ASSERT_EXAMPLE_RESULTS_CORRECTNESS)
             if (!std::isfinite(central_potential_value)) {
                 std::cerr << "ERROR: central potential is not finite at iteration " << i
                           << std::endl;
                 return EXIT_FAILURE;
             }
-            central_potential_values.push_back(central_potential_value);
+#if defined(SIMILIE_ASSERT_EXAMPLE_RESULTS_CORRECTNESS)
+            if (!small_run)
+                central_potential_values.push_back(central_potential_value);
 #endif
             double const time = i * dt;
             ddc::PdiEvent("export")
@@ -875,6 +880,8 @@ int main(int argc, char** argv)
     }
 
 #if defined(SIMILIE_ASSERT_EXAMPLE_RESULTS_CORRECTNESS)
+    if (small_run)
+        return EXIT_SUCCESS;
     std::array<double, 200> const expected_central_potential_values
             = {0.67492215011843792,    -0.40246684614292494,   -0.1336233694933959,
                0.58230657047397394,    -0.64970537624010127,   0.29154778164661815,
