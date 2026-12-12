@@ -15,4 +15,10 @@ struct Constant
     }
 };
 
+template <class Coefficients, class Index, class... Grid>
+using ConstantEvaluator = ReferenceCellEvaluator<Constant, Coefficients, Index, Grid...>;
+
+template <class Exec, class... Grid>
+using ConstantBuilder = ReferenceCellBuilder<Exec, Grid...>;
+
 } // namespace sil::basis_function

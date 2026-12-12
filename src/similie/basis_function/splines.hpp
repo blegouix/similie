@@ -6,6 +6,8 @@
 
 #include <ddc/kernels/splines.hpp>
 
+#include "concepts.hpp"
+
 namespace sil::basis_function::splines {
 
 // Keep DDC's scalar spline kernel types available through the basis module.

@@ -70,15 +70,24 @@ void check_patch(int nx = 6, int ny = 4)
                 edge.mem(node, ddc::DiscreteElement<Edge>(1))
                         = potential(x, y + 1) - potential(x, y);
             });
-    if constexpr (std::is_same_v<Basis, basis::Constant>) {
-        ddc::parallel_deepcopy(scalar_coeff.coefficients(), scalar.coefficients());
-        ddc::parallel_deepcopy(edge_coeff.coefficients(), edge.coefficients());
-    } else {
-        constexpr int degree = std::is_same_v<Basis, basis::Lagrange<2>> ? 2 : 1;
-        basis::LagrangeBuilder<degree, Exec, GridX, GridY> const build(Exec(), domain);
-        build(scalar_coeff.coefficients(), scalar.coefficients());
-        build(edge_coeff.coefficients(), edge.coefficients());
-    }
+    using Coefficients = typename decltype(edge_coeff)::coefficients_type;
+    using Evaluator = basis::ReferenceCellEvaluator<Basis, Coefficients, Edge, GridX, GridY>;
+    static_assert(basis::BasisFunctionEvaluatorConcept<
+                  Evaluator,
+                  basis::ReferenceCellPoint<GridX, GridY>,
+                  Coefficients,
+                  std::array<double, 2>>);
+    auto const build = [&] {
+        if constexpr (std::is_same_v<Basis, basis::Constant>)
+            return basis::ConstantBuilder<Exec, GridX, GridY>(Exec(), domain);
+        else {
+            constexpr int degree = std::is_same_v<Basis, basis::Lagrange<2>> ? 2 : 1;
+            return basis::LagrangeBuilder<degree, Exec, GridX, GridY>(Exec(), domain);
+        }
+    }();
+    static_assert(basis::BasisFunctionBuilderConcept<decltype(build), Coefficients, Coefficients>);
+    build(scalar_coeff.coefficients(), scalar.coefficients());
+    build(edge_coeff.coefficients(), edge.coefficients());
     ext::ReferenceCellReconstruction<
             Basis,
             std::remove_cv_t<decltype(scalar_coeff)>,

@@ -34,7 +34,9 @@ public:
             ddc::DiscreteElement<Grid...> const& cell,
             std::array<double, sizeof...(Grid)> const& point) const
     {
-        return Form(m_evaluator(cell, point, m_coefficients));
+        return Form(m_evaluator(
+                basis_function::ReferenceCellPoint<Grid...> {cell, point},
+                m_coefficients));
     }
 };
 
