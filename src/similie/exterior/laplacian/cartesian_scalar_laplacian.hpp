@@ -19,36 +19,49 @@ template <class GridX, class GridY, class Evaluator, int Degree>
 struct SplineReferenceGradient
 {
     Evaluator evaluator;
-    std::array<double, 2> spacing;
+    ddc::DiscreteElement<GridX, GridY> origin;
 
-    template <class Coefficients>
-    KOKKOS_FUNCTION std::array<double, 2> operator()(
-            basis_function::ReferenceCellPoint<GridX, GridY> const& point,
-            Coefficients const& coefficients) const
+    static constexpr std::size_t dimension = 2;
+
+private:
+    using X = typename GridX::continuous_dimension_type;
+    using Y = typename GridY::continuous_dimension_type;
+    KOKKOS_FUNCTION std::array<ddc::Coordinate<X, Y>, 2> traces(
+            basis_function::ReferenceCellPoint<GridX, GridY> const& point) const
     {
-        using X = typename GridX::continuous_dimension_type;
-        using Y = typename GridY::continuous_dimension_type;
-        ddc::Coordinate<X, Y> coord = ddc::coordinate(point.cell);
-        ddc::get<X>(coord) += point.coordinates[0] * spacing[0];
-        ddc::get<Y>(coord) += point.coordinates[1] * spacing[1];
+        double const x = point.cell.template uid<GridX>() - origin.template uid<GridX>();
+        double const y = point.cell.template uid<GridY>() - origin.template uid<GridY>();
+        ddc::Coordinate<X, Y> const coord(x + point.coordinates[0], y + point.coordinates[1]);
         // A linear spline has two derivative traces at a knot. Its
         // longitudinal derivative is constant inside the requested cell.
         auto x_trace = coord;
         auto y_trace = coord;
         if constexpr (Degree == 1) {
-            ddc::get<X>(x_trace) = ddc::get<X>(ddc::coordinate(point.cell)) + .5 * spacing[0];
-            ddc::get<Y>(y_trace) = ddc::get<Y>(ddc::coordinate(point.cell)) + .5 * spacing[1];
+            ddc::get<X>(x_trace) = x + .5;
+            ddc::get<Y>(y_trace) = y + .5;
         }
-        return {spacing[0]
-                        * evaluator
-                                  .deriv(ddc::DiscreteElement<ddc::Deriv<X>>(1),
-                                         x_trace,
-                                         coefficients),
-                spacing[1]
-                        * evaluator
-                                  .deriv(ddc::DiscreteElement<ddc::Deriv<Y>>(1),
-                                         y_trace,
-                                         coefficients)};
+        return {x_trace, y_trace};
+    }
+
+public:
+    template <class Coefficients>
+    KOKKOS_FUNCTION std::array<double, 2> operator()(
+            basis_function::ReferenceCellPoint<GridX, GridY> const& point,
+            Coefficients const& coefficients) const
+    {
+        auto const [x_trace, y_trace] = traces(point);
+        return {evaluator.deriv(ddc::DiscreteElement<ddc::Deriv<X>>(1), x_trace, coefficients),
+                evaluator.deriv(ddc::DiscreteElement<ddc::Deriv<Y>>(1), y_trace, coefficients)};
+    }
+    template <class Output>
+    KOKKOS_FUNCTION void adjoint(
+            Output const& output,
+            basis_function::ReferenceCellPoint<GridX, GridY> const& point,
+            std::array<double, 2> const& values) const
+    {
+        auto const [x_trace, y_trace] = traces(point);
+        evaluator.template deriv_adjoint<X>(output, x_trace, values[0]);
+        evaluator.template deriv_adjoint<Y>(output, y_trace, values[1]);
     }
 };
 
@@ -99,8 +112,8 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
 {
     using Node = ddc::DiscreteElement<GridX, GridY>;
     using Point = basis_function::ReferenceCellPoint<GridX, GridY>;
-    static_assert(basis_function::BasisFunctionBuilderConcept<Builder, Coefficients, Input>);
-    static_assert(basis_function::BasisFunctionEvaluatorConcept<
+    static_assert(basis_function::BasisFunctionBuilderNDConcept<Builder, Coefficients, Input>);
+    static_assert(basis_function::BasisFunctionEvaluatorNDConcept<
                   Evaluator,
                   Point,
                   EvaluationCoefficients,

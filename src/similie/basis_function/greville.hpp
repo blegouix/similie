@@ -17,6 +17,49 @@ struct GrevilleGrid : ddc::NonUniformPointSampling<Axis>
 {
 };
 
+namespace detail {
+template <bool Transpose, class Boundary, class Exec, class Samples, class Input>
+void transfer_greville(Exec const& exec, Samples const& samples, Input const& input)
+{
+    ddc::parallel_for_each(
+            exec,
+            samples.domain(),
+            KOKKOS_LAMBDA(typename Samples::discrete_element_type node) {
+                static_cast<void>(samples);
+                auto source = input.domain().front();
+                std::array<int, 2> count {};
+                std::array<double, 2> t {};
+                for (int axis = 0; axis < 2; ++axis) {
+                    int const n = ddc::detail::array(input.domain().extents())[axis];
+                    int const k = ddc::detail::array(node)[axis]
+                                  - ddc::detail::array(samples.domain().front())[axis];
+                    bool const extra = k == 1 || k == n;
+                    count[axis] = extra ? 4 : 1;
+                    t[axis] = k == 1 ? 1. / 3. : 8. / 3.;
+                    ddc::detail::array(source)[axis] += k <= 1       ? 0
+                                                        : k == n     ? n - 4
+                                                        : k == n + 1 ? n - 1
+                                                                     : k - 1;
+                }
+                double value = 0.;
+                for (int i = 0; i < count[0]; ++i)
+                    for (int j = 0; j < count[1]; ++j) {
+                        auto sample = source;
+                        ddc::detail::array(sample)[0] += i;
+                        ddc::detail::array(sample)[1] += j;
+                        double const w = Boundary::weight(i, count[0] - 1, t[0])
+                                         * Boundary::weight(j, count[1] - 1, t[1]);
+                        if constexpr (Transpose)
+                            Kokkos::atomic_add(&input(sample), w * samples(node));
+                        else
+                            value += w * input(sample);
+                    }
+                if constexpr (!Transpose)
+                    samples(node) = value;
+            });
+}
+} // namespace detail
+
 template <class Exec, class Builder, class Grid, class Boundary = OpenBoundary>
 class GrevilleBuilder2D
 {
@@ -33,40 +76,19 @@ public:
     {
     }
 
-    template <class Output, class Input>
-    void operator()(Output const& coefficients, Input const& input) const
+    static constexpr std::size_t dimension = 2;
+    template <class Coefficients, class Input>
+    void operator()(Coefficients const& coefficients, Input const& input) const
     {
-        auto const samples = m_samples.span_view();
-        ddc::parallel_for_each(
-                m_exec,
-                samples.domain(),
-                KOKKOS_LAMBDA(typename Grid::discrete_element_type node) {
-                    auto source = input.domain().front();
-                    std::array<int, 2> count {};
-                    std::array<double, 2> t {};
-                    for (int axis = 0; axis < 2; ++axis) {
-                        int const n = ddc::detail::array(input.domain().extents())[axis];
-                        int const k = ddc::detail::array(node)[axis];
-                        bool const extra = k == 1 || k == n;
-                        count[axis] = extra ? 4 : 1;
-                        t[axis] = k == 1 ? 1. / 3. : 8. / 3.;
-                        ddc::detail::array(source)[axis] += k <= 1       ? 0
-                                                            : k == n     ? n - 4
-                                                            : k == n + 1 ? n - 1
-                                                                         : k - 1;
-                    }
-                    double value = 0.;
-                    for (int i = 0; i < count[0]; ++i)
-                        for (int j = 0; j < count[1]; ++j) {
-                            auto sample = source;
-                            ddc::detail::array(sample)[0] += i;
-                            ddc::detail::array(sample)[1] += j;
-                            value += Boundary::weight(i, count[0] - 1, t[0])
-                                     * Boundary::weight(j, count[1] - 1, t[1]) * input(sample);
-                        }
-                    samples(node) = value;
-                });
-        m_builder(coefficients, samples.span_cview());
+        detail::transfer_greville<false, Boundary>(m_exec, m_samples.span_view(), input);
+        m_builder(coefficients, m_samples.span_cview());
+    }
+    template <class Output, class Coefficients>
+    void adjoint(Output const& output, Coefficients const& coefficients) const
+    {
+        m_builder.adjoint(m_samples.span_view(), coefficients);
+        ddc::parallel_fill(m_exec, output, 0.);
+        detail::transfer_greville<true, Boundary>(m_exec, m_samples.span_cview(), output);
     }
 };
 } // namespace sil::basis_function

@@ -73,20 +73,21 @@ void check_patch(int nx = 6, int ny = 4)
             });
     using Coefficients = typename decltype(edge_coeff)::coefficients_type;
     using Evaluator = basis::ReferenceCellEvaluator<Basis, Coefficients, Edge, GridX, GridY>;
-    static_assert(basis::BasisFunctionEvaluatorConcept<
+    static_assert(basis::BasisFunctionEvaluatorNDConcept<
                   Evaluator,
                   basis::ReferenceCellPoint<GridX, GridY>,
                   Coefficients,
                   std::array<double, 2>>);
     auto const build = [&] {
         if constexpr (std::is_same_v<Basis, basis::Constant>)
-            return basis::ConstantBuilder<Exec, GridX, GridY>(Exec(), domain);
+            return basis::ConstantBuilderND<Exec, GridX, GridY>(Exec(), domain);
         else {
             constexpr int degree = std::is_same_v<Basis, basis::Lagrange<2>> ? 2 : 1;
-            return basis::LagrangeBuilder<degree, Exec, GridX, GridY>(Exec(), domain);
+            return basis::LagrangeBuilderND<degree, Exec, GridX, GridY>(Exec(), domain);
         }
     }();
-    static_assert(basis::BasisFunctionBuilderConcept<decltype(build), Coefficients, Coefficients>);
+    static_assert(
+            basis::BasisFunctionBuilderNDConcept<decltype(build), Coefficients, Coefficients>);
     build(scalar_coeff.coefficients(), scalar.coefficients());
     build(edge_coeff.coefficients(), edge.coefficients());
     ext::ReferenceCellReconstruction<
@@ -201,7 +202,7 @@ void check_curl()
                         = potential(x + 1, y) - potential(x, y);
             });
     constexpr int degree = std::is_same_v<Basis, basis::Lagrange<2>> ? 2 : 1;
-    basis::LagrangeBuilder<degree, Exec, GridX, GridY> const build(Exec(), grid);
+    basis::LagrangeBuilderND<degree, Exec, GridX, GridY> const build(Exec(), grid);
     build(face_coeff.coefficients(), face.coefficients());
     build(edge_coeff.coefficients(), edge.coefficients());
     ext::ReferenceCellReconstruction<
@@ -312,7 +313,7 @@ void check_dual_flux()
         field.mem(node, ddc::DiscreteElement<Edge>(0)) = y * y;
         field.mem(node, ddc::DiscreteElement<Edge>(1)) = x * x;
     });
-    using Evaluator = basis::LagrangeEvaluator<Degree, decltype(field), Edge, GridX, GridY>;
+    using Evaluator = basis::LagrangeEvaluatorND<Degree, decltype(field), Edge, GridX, GridY>;
     ext::CartesianEdgeHodge<GridX, GridY, Evaluator> const hodge {grid, Evaluator(grid)};
     // The mean of t^2 over [k-1/2,k+1/2] is k^2 + 1/12.
     // Linear interpolation instead integrates the two secants.
@@ -330,5 +331,95 @@ TEST(ReferenceCellReconstruction, DualEdgeReduction)
 {
     check_dual_flux<1>();
     check_dual_flux<2>();
+}
+template <bool Local, class... Grids>
+void check_reference_adjoint(ddc::DiscreteDomain<Grids...> const& grid)
+{
+    using Node = ddc::DiscreteElement<Grids...>;
+    using Location = basis::ReferenceCellPoint<Grids...>;
+    ddc::DiscreteDomain<Grids..., Scalar> const
+            domain(grid, sil::tensor::TensorAccessor<Scalar>::domain());
+    ddc::Chunk x(domain, ddc::DeviceAllocator<double>()), c(domain, ddc::DeviceAllocator<double>()),
+            dual(domain, ddc::DeviceAllocator<double>()),
+            result(domain, ddc::DeviceAllocator<double>());
+    sil::tensor::Tensor input(x), coefficients(c), output(dual), samples(result);
+    using Field = decltype(input);
+    using Builder = std::conditional_t<
+            Local,
+            basis::ConstantBuilderND<Exec, Grids...>,
+            basis::LagrangeBuilderND<2, Exec, Grids...>>;
+    using Evaluator = std::conditional_t<
+            Local,
+            basis::ConstantEvaluatorND<Field, Scalar, Grids...>,
+            basis::LagrangeEvaluatorND<2, Field, Scalar, Grids...>>;
+    if constexpr (sizeof...(Grids) == 1) {
+        static_assert(std::is_same_v<
+                      Builder,
+                      std::conditional_t<
+                              Local,
+                              basis::ConstantBuilder<Exec, Grids...>,
+                              basis::LagrangeBuilder<2, Exec, Grids...>>>);
+        static_assert(std::is_same_v<
+                      Evaluator,
+                      std::conditional_t<
+                              Local,
+                              basis::ConstantEvaluator<Field, Scalar, Grids...>,
+                              basis::LagrangeEvaluator<2, Field, Scalar, Grids...>>>);
+        static_assert(basis::BasisFunctionBuilderConcept<Builder, Field, Field>);
+        static_assert(basis::BasisFunctionEvaluatorConcept<
+                      Evaluator,
+                      Location,
+                      Field,
+                      std::array<double, 1>>);
+    } else {
+        static_assert(basis::BasisFunctionBuilderNDConcept<Builder, Field, Field>);
+        static_assert(basis::BasisFunctionEvaluatorNDConcept<
+                      Evaluator,
+                      Location,
+                      Field,
+                      std::array<double, 1>>);
+    }
+    Builder const builder(Exec(), grid);
+    Evaluator const evaluator(grid);
+    ddc::DiscreteElement<Scalar> const scalar(0);
+    ddc::parallel_for_each(
+            Exec(),
+            grid,
+            KOKKOS_LAMBDA(Node i) {
+                input.mem(i, scalar) = Kokkos::cos((double(i.template uid<Grids>()) + ...));
+                output.mem(i, scalar) = 0.;
+            });
+    builder(coefficients, input);
+    auto const cells
+            = grid.remove_last(ddc::DiscreteVector<Grids...>(ddc::DiscreteVector<Grids>(1)...));
+    double const forward = ddc::parallel_transform_reduce(
+            Exec(),
+            cells,
+            0.,
+            ddc::reducer::sum<double>(),
+            KOKKOS_LAMBDA(Node i) {
+                Location point {i, {}};
+                point.coordinates.fill(.37);
+                double const w = Kokkos::sin((double(i.template uid<Grids>()) + ...));
+                evaluator.adjoint(output, point, {w});
+                return w * evaluator(point, coefficients)[0];
+            });
+    builder.adjoint(samples, output);
+    double const reverse = ddc::parallel_transform_reduce(
+            Exec(),
+            grid,
+            0.,
+            ddc::reducer::sum<double>(),
+            KOKKOS_LAMBDA(Node i) { return samples.mem(i, scalar) * input.mem(i, scalar); });
+    EXPECT_NEAR(forward, reverse, 1.e-11);
+}
+
+TEST(ReferenceCellReconstruction, Adjoints)
+{
+    Domain const grid(Element(2, 5), ddc::DiscreteVector<GridX, GridY>(6, 5));
+    check_reference_adjoint<true>(ddc::DiscreteDomain<GridX>(grid));
+    check_reference_adjoint<false>(ddc::DiscreteDomain<GridX>(grid));
+    check_reference_adjoint<true>(grid);
+    check_reference_adjoint<false>(grid);
 }
 } // namespace

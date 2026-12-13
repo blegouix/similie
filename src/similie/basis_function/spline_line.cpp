@@ -28,7 +28,7 @@ using Exec = Kokkos::DefaultHostExecutionSpace;
 using Rule = ddc::NullExtrapolationRule;
 template <int Axis>
 using Evaluator
-        = ddc::SplineEvaluator<Exec, Kokkos::HostSpace, Basis<Axis>, Grid<Axis>, Rule, Rule>;
+        = splines::SplineEvaluator<Exec, Kokkos::HostSpace, Basis<Axis>, Grid<Axis>, Rule, Rule>;
 
 template <int Axis>
 void initialize(int intervals)
@@ -49,7 +49,7 @@ LineBuilder make_line(int cells)
     auto const domain = Points<Axis>::template get_domain<Grid<Axis>>();
     if (domain.size() != cells + 1)
         return {};
-    using Builder = ddc::SplineBuilder<
+    using Builder = splines::SplineBuilder<
             Exec,
             Kokkos::HostSpace,
             Basis<Axis>,

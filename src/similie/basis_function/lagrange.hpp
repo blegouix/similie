@@ -80,17 +80,13 @@ class ReferenceCellEvaluator
     using Value = std::array<double, Index::mem_size()>;
     ddc::DiscreteDomain<Grid...> m_domain;
 
-public:
-    KOKKOS_FUNCTION ReferenceCellEvaluator(ddc::DiscreteDomain<Grid...> const& domain)
-        : m_domain(domain)
+    template <class Components, class Action>
+    KOKKOS_FUNCTION void for_each_weight(
+            Point const& point,
+            Components const& components,
+            Action const& action) const
     {
-    }
-
-    KOKKOS_FUNCTION Value operator()(Point const& point, Coefficients const& coefficients) const
-    {
-        assert(m_domain == coefficients.non_indices_domain());
-        Value value {};
-        ddc::device_for_each(coefficients.accessor().domain(), [&](auto component) {
+        ddc::device_for_each(components, [&](auto component) {
             std::size_t samples = 1;
             std::array<BasisWeights, sizeof...(Grid)> axes;
             for (std::size_t axis = 0; axis < axes.size(); ++axis) {
@@ -106,7 +102,6 @@ public:
                                 edge);
                 samples *= axes[axis].count;
             }
-            double sum = 0;
             for (std::size_t sample = 0; sample < samples; ++sample) {
                 std::size_t remainder = sample;
                 Element node = m_domain.front();
@@ -117,11 +112,44 @@ public:
                     ddc::detail::array(node)[axis] += axes[axis].first + i;
                     weight *= axes[axis].weights[i];
                 }
-                sum += weight * coefficients.mem(node, component);
+                action(node, component, weight);
             }
-            value[component.template uid<Index>()] = sum;
         });
+    }
+
+public:
+    static constexpr std::size_t dimension = sizeof...(Grid);
+    KOKKOS_FUNCTION ReferenceCellEvaluator(ddc::DiscreteDomain<Grid...> const& domain)
+        : m_domain(domain)
+    {
+    }
+
+    KOKKOS_FUNCTION Value operator()(Point const& point, Coefficients const& coefficients) const
+    {
+        assert(m_domain == coefficients.non_indices_domain());
+        Value value {};
+        for_each_weight(
+                point,
+                coefficients.accessor().domain(),
+                [&](Element node, auto component, double weight) {
+                    value[component.template uid<Index>()]
+                            += weight * coefficients.mem(node, component);
+                });
         return value;
+    }
+
+    template <class Output>
+    KOKKOS_FUNCTION void adjoint(Output const& output, Point const& point, Value const& value) const
+    {
+        assert(m_domain == output.non_indices_domain());
+        for_each_weight(
+                point,
+                output.accessor().domain(),
+                [&](Element node, auto component, double weight) {
+                    Kokkos::atomic_add(
+                            &output.mem(node, component),
+                            weight * value[component.template uid<Index>()]);
+                });
     }
 };
 
@@ -139,6 +167,7 @@ class ReferenceCellBuilder
     ddc::DiscreteDomain<Grid...> m_domain;
 
 public:
+    static constexpr std::size_t dimension = sizeof...(Grid);
     ReferenceCellBuilder(Exec const& exec, ddc::DiscreteDomain<Grid...> const& domain)
         : m_exec(exec)
         , m_domain(domain)
@@ -151,10 +180,21 @@ public:
         assert(coefficients.non_indices_domain() == m_domain);
         ddc::parallel_deepcopy(m_exec, coefficients, samples);
     }
+
+    template <class Output, class Input>
+    void adjoint(Output const& samples, Input const& coefficients) const
+    {
+        (*this)(samples, coefficients);
+    }
 };
 
 template <int Degree, class Exec, class... Grid>
     requires(Degree == 1 || Degree == 2)
 using LagrangeBuilder = ReferenceCellBuilder<Exec, Grid...>;
+
+template <int Degree, class Coefficients, class Index, class... Grid>
+using LagrangeEvaluatorND = ReferenceCellEvaluator<Lagrange<Degree>, Coefficients, Index, Grid...>;
+template <int Degree, class Exec, class... Grid>
+using LagrangeBuilderND = LagrangeBuilder<Degree, Exec, Grid...>;
 
 } // namespace sil::basis_function

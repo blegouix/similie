@@ -21,4 +21,9 @@ using ConstantEvaluator = ReferenceCellEvaluator<Constant, Coefficients, Index, 
 template <class Exec, class... Grid>
 using ConstantBuilder = ReferenceCellBuilder<Exec, Grid...>;
 
+template <class Coefficients, class Index, class... Grid>
+using ConstantEvaluatorND = ReferenceCellEvaluator<Constant, Coefficients, Index, Grid...>;
+template <class Exec, class... Grid>
+using ConstantBuilderND = ReferenceCellBuilder<Exec, Grid...>;
+
 } // namespace sil::basis_function

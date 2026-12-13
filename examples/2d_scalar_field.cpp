@@ -293,7 +293,6 @@ template <int Degree, class Input, class Bind>
 std::move_only_function<void(bool)> make_spline_laplacian(
         Input const& values,
         Bind const& bind,
-        std::array<double, 2> const& spacing,
         Mesh const& mesh_xy)
 {
     ddc::DiscreteDomain<DDimX> const x_dom(mesh_xy);
@@ -303,49 +302,52 @@ std::move_only_function<void(bool)> make_spline_laplacian(
     using BY = SplineY<Degree>;
     using Space = Exec::memory_space;
     constexpr auto closure = splines::SplineBuilderClosure::GREVILLE;
-    using GX = std::conditional_t<Degree == 1, DDimX, basis::GrevilleGrid<X>>;
-    using GY = std::conditional_t<Degree == 1, DDimY, basis::GrevilleGrid<Y>>;
-    using Builder = splines::SplineBuilder2D<
+    using GX = basis::GrevilleGrid<X>;
+    using GY = basis::GrevilleGrid<Y>;
+    using Bases = ddc::TypeSeq<BX, BY>;
+    using Grids = ddc::TypeSeq<GX, GY>;
+    using Builder = splines::SplineBuilderND<
             Exec,
             Space,
-            BX,
-            BY,
-            GX,
-            GY,
+            Bases,
+            Grids,
             closure,
             closure,
-            closure,
-            closure,
-            splines::SplineSolver::GINKGO>;
+            splines::SplineSolver::LAPACK>;
     using Rule = splines::NullExtrapolationRule;
-    using Evaluator
-            = splines::SplineEvaluator2D<Exec, Space, BX, BY, GX, GY, Rule, Rule, Rule, Rule>;
+    using Evaluator = splines::
+            SplineEvaluatorND<Exec, Space, Bases, Grids, ddc::TypeSeq<Rule, Rule, Rule, Rule>>;
+    // Unit knot spacing makes the linear Greville collocation matrix
+    // exactly diagonal. The Hodge applies the physical mesh spacing.
     ddc::init_discrete_space<
-            BX>(ddc::coordinate(x_dom.front()), ddc::coordinate(x_dom.back()), x_dom.size() - 1);
+            BX>(ddc::Coordinate<X>(0.), ddc::Coordinate<X>(x_dom.size() - 1), x_dom.size() - 1);
     ddc::init_discrete_space<
-            BY>(ddc::coordinate(y_dom.front()), ddc::coordinate(y_dom.back()), y_dom.size() - 1);
-    auto const grid = [&] {
-        if constexpr (Degree == 1)
-            return mesh_xy;
-        else {
-            using PX = splines::GrevilleInterpolationPoints<BX, closure, closure>;
-            using PY = splines::GrevilleInterpolationPoints<BY, closure, closure>;
-            ddc::init_discrete_space<GX>(PX::template get_sampling<GX>());
-            ddc::init_discrete_space<GY>(PY::template get_sampling<GY>());
-            return ddc::DiscreteDomain<
-                    GX,
-                    GY>(PX::template get_domain<GX>(), PY::template get_domain<GY>());
-        }
-    }();
+            BY>(ddc::Coordinate<Y>(0.), ddc::Coordinate<Y>(y_dom.size() - 1), y_dom.size() - 1);
+    using PX = splines::GrevilleInterpolationPoints<BX, closure, closure>;
+    using PY = splines::GrevilleInterpolationPoints<BY, closure, closure>;
+    ddc::init_discrete_space<GX>(PX::template get_sampling<GX>());
+    ddc::init_discrete_space<GY>(PY::template get_sampling<GY>());
+    ddc::DiscreteDomain<GX, GY> const
+            grid(PX::template get_domain<GX>(), PY::template get_domain<GY>());
     Builder builder(grid);
     ddc::Chunk storage(builder.batched_spline_domain(grid), ddc::DeviceAllocator<double>());
     auto const coefficients = storage.span_view();
     auto const evaluation_coefficients = storage.span_cview();
-    static_assert(basis::BasisFunctionEvaluatorConcept<
+    static_assert(basis::BasisFunctionEvaluatorNDConcept<
                   Evaluator,
                   ddc::Coordinate<X, Y>,
                   decltype(evaluation_coefficients),
                   double>);
+    auto const samples = [&] {
+        if constexpr (Degree == 1)
+            return ddc::ChunkSpan<
+                    double const,
+                    ddc::DiscreteDomain<GX, GY>,
+                    Kokkos::layout_right,
+                    Space>(values.data_handle(), grid);
+        else
+            return values;
+    }();
     auto prepare = [&] {
         if constexpr (Degree == 1)
             return std::move(builder);
@@ -358,11 +360,11 @@ std::move_only_function<void(bool)> make_spline_laplacian(
                     DDimX,
                     DDimY,
                     Evaluator,
-                    Degree> {Evaluator(Rule {}, Rule {}, Rule {}, Rule {}), spacing},
+                    Degree> {Evaluator(Rule {}, Rule {}, Rule {}, Rule {}), mesh_xy.front()},
             std::move(storage),
             coefficients,
             evaluation_coefficients,
-            values);
+            samples);
 }
 
 int main(int argc, char** argv)
@@ -602,8 +604,8 @@ int main(int argc, char** argv)
     if (method == "splines") {
         ddc::ChunkSpan<double const, Mesh, Kokkos::layout_right, Exec::memory_space> const
                 samples(half_step_potential_alloc.data_handle(), mesh_xy);
-        laplacian = cubic ? make_spline_laplacian<3>(samples, bind, spacing, mesh_xy)
-                          : make_spline_laplacian<1>(samples, bind, spacing, mesh_xy);
+        laplacian = cubic ? make_spline_laplacian<3>(samples, bind, mesh_xy)
+                          : make_spline_laplacian<1>(samples, bind, mesh_xy);
     } else {
         auto const make_reference = [&]<class Basis>() {
             using Evaluator = basis::
