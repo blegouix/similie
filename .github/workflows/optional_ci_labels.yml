@@ -52,22 +52,28 @@ jobs:
             {name: `${task}-passed`, color: '2da44e'},
             {name: `${task}-failed`, color: 'cf222e'}
           ];
-          for (const label of labels) {
-            try {
-              const {data: existing} = await github.rest.issues.getLabel({...context.repo, name: label.name});
-              if (existing.color !== label.color) await github.rest.issues.updateLabel({...context.repo, ...label});
-            } catch (error) {
-              if (error.status !== 404) throw error;
-              await github.rest.issues.createLabel({...context.repo, ...label});
+          const keep = result === 'success' ? labels[0] : result === 'failure' ? labels[1] : null;
+          const current = new Set(pr.labels.map(label => label.name));
+          try {
+            for (const label of labels) {
+              if (label.name === keep?.name || !current.has(label.name)) continue;
+              try {
+                await github.rest.issues.removeLabel({...context.repo, issue_number: number, name: label.name});
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
             }
-          }
-          const keep = result === 'success' ? labels[0].name : result === 'failure' ? labels[1].name : null;
-          for (const label of labels) {
-            if (label.name === keep) continue;
-            try {
-              await github.rest.issues.removeLabel({...context.repo, issue_number: number, name: label.name});
-            } catch (error) {
-              if (error.status !== 404) throw error;
+            if (keep && !current.has(keep.name)) {
+              try {
+                const {data: existing} = await github.rest.issues.getLabel({...context.repo, name: keep.name});
+                if (existing.color !== keep.color) await github.rest.issues.updateLabel({...context.repo, ...keep});
+              } catch (error) {
+                if (error.status !== 404) throw error;
+                await github.rest.issues.createLabel({...context.repo, ...keep});
+              }
+              await github.rest.issues.addLabels({...context.repo, issue_number: number, labels: [keep.name]});
             }
+          } catch (error) {
+            if (error.status !== 403) throw error;
+            core.warning(`GitHub denied a PR label update for ${task}: ${error.message}`);
           }
-          if (keep) await github.rest.issues.addLabels({...context.repo, issue_number: number, labels: [keep]});
