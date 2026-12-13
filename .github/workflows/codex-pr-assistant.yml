@@ -24,11 +24,11 @@ jobs:
        github.event.pull_request.user.login == github.repository_owner &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.base.ref == 'main' &&
-       contains(github.event.review.body, '/codex address-review')) ||
+       contains(github.event.review.body, '/codex run')) ||
       (github.event_name == 'issue_comment' &&
        github.event.issue.pull_request &&
        github.event.comment.user.login == github.repository_owner &&
-       contains(github.event.comment.body, '/codex address-review'))
+       contains(github.event.comment.body, '/codex run'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -50,7 +50,7 @@ jobs:
         set -euo pipefail
         # Read untrusted message text as data. Accept an exact command line,
         # including CRLF and surrounding whitespace, anywhere in the message.
-        if ! jq -er '(.review.body // .comment.body // "") | split("\n") | any(.[]; test("^[ \\t]*/codex[ \\t]+address-review[ \\t\\r]*$"))' "$GITHUB_EVENT_PATH" >/dev/null; then
+        if ! jq -er '(.review.body // .comment.body // "") | split("\n") | any(.[]; test("^[ \\t]*/codex[ \\t]+run[ \\t\\r]*$"))' "$GITHUB_EVENT_PATH" >/dev/null; then
           echo "No standalone Codex command found."
           exit 0
         fi
