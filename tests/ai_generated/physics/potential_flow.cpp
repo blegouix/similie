@@ -246,3 +246,81 @@ TEST(PotentialFlow, CoupledCylinderSolve)
     std::filesystem::remove(mesh_file);
     std::filesystem::remove(result_file);
 }
+
+TEST(PotentialFlow, ReconstructionChoices)
+{
+    using Method = potential_flow::Reconstruction;
+    EXPECT_EQ(potential_flow::Inputs {}.reconstruction, Method::Lagrange1);
+    EXPECT_EQ(potential_flow::reconstruction_method(0.), Method::Constant);
+    EXPECT_EQ(potential_flow::reconstruction_method(1.), Method::Lagrange1);
+    EXPECT_EQ(potential_flow::reconstruction_method(2.), Method::Lagrange2);
+    EXPECT_EQ(potential_flow::reconstruction_method(3.), Method::Spline1);
+    EXPECT_EQ(potential_flow::reconstruction_method(4.), Method::Spline3);
+    EXPECT_THROW(potential_flow::reconstruction_method(1.5), std::invalid_argument);
+    EXPECT_THROW(potential_flow::reconstruction_method(5.), std::invalid_argument);
+}
+
+TEST(PotentialFlow, CubicGradientKeepsWakeTracesSeparate)
+{
+    // At the two ends of the open strip, the jump in the potential
+    // must not be smoothed across the cut. Use a cubic in knot coordinates.
+    using sil::basis_function::Span;
+    auto coordinate = [](int i, int cells) {
+        int const cell = std::min(i, cells - 1);
+        auto const s = Span::support(cell, cells, 3);
+        return s.knot + s.parameter(cell, i - cell);
+    };
+    auto const net = sil::basis_function::control_net(
+            10,
+            7,
+            [&](int i, int j) {
+                double const x = coordinate(i, 9), y = coordinate(j, 6);
+                return std::array<double, 2> {x * x * x + x * y * y + 3 * y, 0.};
+            },
+            {9});
+    for (int i = 0; i < 9; ++i)
+        for (int j = 0; j < 6; ++j) {
+            sil::exterior::PatchGradient const
+                    patch {Span::support(i, 9, 3), Span::support(j, 6, 3)};
+            for (double fraction : {0., .25, 1.}) {
+                double const x = patch.x.knot + patch.x.parameter(i, fraction);
+                double const y = patch.y.knot + patch.y.parameter(j, fraction);
+                auto const sample = patch.rectilinear(
+                        i,
+                        j,
+                        coordinate(i + 1, 9) - coordinate(i, 9),
+                        coordinate(j + 1, 6) - coordinate(j, 6),
+                        fraction,
+                        fraction);
+                std::array<double, 2> result {};
+                for (int a = 0; a < patch.count(); ++a)
+                    for (int d = 0; d < 2; ++d)
+                        result[d] += sample.gradient[a][d] * net[patch.i(a) + 10 * patch.j(a)][0];
+                EXPECT_NEAR(result[0], 3 * x * x + y * y, 1.e-9);
+                EXPECT_NEAR(result[1], 2 * x * y + 3, 1.e-9);
+            }
+        }
+}
+
+TEST(PotentialFlow, GrevilleCoefficientSupport)
+{
+    using sil::basis_function::Span;
+    for (int cells : {9, 6, 4, 8, 3}) {
+        auto build = sil::basis_function::greville_line_builder(cells);
+        std::vector<double> samples(cells + 1);
+        samples[cells / 2] = 1.;
+        auto c = samples;
+        build(c);
+        EXPECT_GT(std::abs(c[1]), 1.e-6);
+        for (int i = 0; i < cells; ++i) {
+            auto const s = Span::support(i, cells, 3);
+            for (double t : {0., 1.}) {
+                auto const w = s.weights(s.parameter(i, t));
+                double value = 0.;
+                for (int k = 0; k < 4; ++k)
+                    value += c[s.first + k] * w.value[k];
+                EXPECT_NEAR(value, samples[i + int(t)], 1.e-10);
+            }
+        }
+    }
+}

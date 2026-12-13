@@ -96,6 +96,7 @@ jobs:
             case_name="${{ matrix.case.name }}"
             output_dir="${PWD}/onelab_elasticity_cases/${case_name}"
             mkdir -p "${output_dir}"
+            export SIMILIE_RECONSTRUCTION=lagrange-2
             SIMILIE_ONELAB_BUILD_DIR="${PWD}" \
             SIMILIE_ONELAB_MESH_FILE="${output_dir}/wrench2D.msh" \
             SIMILIE_ONELAB_RESULT_FILE="${output_dir}/similie_elasticity_inputs.pos" \

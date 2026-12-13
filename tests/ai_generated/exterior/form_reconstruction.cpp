@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <similie/basis_function/constant.hpp>
 #include <similie/basis_function/splines.hpp>
+#include <similie/exterior/discrete_hodge_star/cartesian_edge_hodge.hpp>
 #include <similie/exterior/reduction_and_reconstruction/form_reconstruction.hpp>
 
 namespace {
@@ -295,5 +296,39 @@ TEST(ReferenceCellReconstruction, LinearLagrange)
 TEST(ReferenceCellReconstruction, QuadraticLagrange)
 {
     check_patch<basis::Lagrange<2>>();
+}
+
+template <int Degree>
+void check_dual_flux()
+{
+    Domain const grid(Element(2, 5), ddc::DiscreteVector<GridX, GridY>(5, 5));
+    ddc::DiscreteDomain<GridX, GridY, Edge> const
+            edges(grid, sil::tensor::TensorAccessor<Edge>::domain());
+    ddc::Chunk data(edges, ddc::HostAllocator<double>());
+    sil::tensor::Tensor field(data);
+    ddc::host_for_each(grid, [&](Element node) {
+        double const x = node.uid<GridX>() - 2;
+        double const y = node.uid<GridY>() - 5;
+        field.mem(node, ddc::DiscreteElement<Edge>(0)) = y * y;
+        field.mem(node, ddc::DiscreteElement<Edge>(1)) = x * x;
+    });
+    using Evaluator = basis::LagrangeEvaluator<Degree, decltype(field), Edge, GridX, GridY>;
+    ext::CartesianEdgeHodge<GridX, GridY, Evaluator> const hodge {grid, Evaluator(grid)};
+    // The mean of t^2 over [k-1/2,k+1/2] is k^2 + 1/12.
+    // Linear interpolation instead integrates the two secants.
+    double const offset = Degree == 1 ? .25 : 1. / 12.;
+    for (int axis = 0; axis < 2; ++axis) {
+        EXPECT_NEAR(hodge(Element(4, 7), axis, field), 4. + offset, 1.e-13);
+        EXPECT_NEAR(hodge(grid.front(), axis, field), offset, 1.e-13);
+        EXPECT_DOUBLE_EQ(hodge(grid.back(), axis, field), 0.);
+    }
+    EXPECT_NEAR(hodge(Element(2, 9), 0, field), 14. + offset, 1.e-13);
+    EXPECT_NEAR(hodge(Element(6, 5), 1, field), 14. + offset, 1.e-13);
+}
+
+TEST(ReferenceCellReconstruction, DualEdgeReduction)
+{
+    check_dual_flux<1>();
+    check_dual_flux<2>();
 }
 } // namespace

@@ -463,7 +463,7 @@ surface_measure, gap_length, length_z = parse_mesh_airgap_geometry(
     mesh_file, airgap_tag, logged_length_z
 )
 mu0 = 4.0e-7 * math.pi
-# SimiLie reports conventional inductance N*Phi/I for the represented geometry.
+# SimiLie uses N*Phi/I in 2D and the volume integral of B.H divided by I^2 in 3D.
 # GetDP's post-processing additionally restores the inherited symmetry copies.
 similie_l = similie_logged_l * symmetry_factor
 # AIRGAP covers the entire central pole of the full device. With zero core

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # AI-GENERATED
 
+configure_file(check_scalar_reconstruction.py check_scalar_reconstruction.py COPYONLY)
+
 add_subdirectory(exterior)
 add_subdirectory(domain_decomposition)
 add_subdirectory(physics)

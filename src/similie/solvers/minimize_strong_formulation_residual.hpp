@@ -143,6 +143,7 @@ struct StrongFormulationSolverSettings
     double chebyshev_upper_bound = 1.5;
     unsigned int ir_iterations = 8U;
     double ir_relaxation_factor = 1.0;
+    double multigrid_relaxation_factor = 0.8;
 };
 
 struct StrongFormulationSolverDiagnostics
@@ -992,6 +993,29 @@ inline PreconditionerType selected_preconditioner(StrongFormulationSolverSetting
     return parse_preconditioner(value);
 }
 
+template <class OperatorModel, class State>
+std::shared_ptr<gko::matrix::Csr<double, gko::int32>> build_solver_matrix(
+        std::shared_ptr<gko::Executor const> const& gko_exec,
+        OperatorModel const& model,
+        State const& state,
+        StrongFormulationSolverSettings const& settings)
+{
+    if constexpr (requires { model.assemble_diagonal(state); }) {
+        if (settings.use_matrix_free
+            && selected_preconditioner(settings) == PreconditionerType::Jacobi
+            && settings.jacobi_max_block_size == 1
+            && !env_flag_enabled("SIMILIE_MATRIX_DIAGNOSTICS")
+            && !env_flag_enabled("SIMILIE_COMPARE_MATRIX_FREE_APPLY")) {
+            auto const diagonal = model.assemble_diagonal(state);
+            return csr_from_matrix_data(gko_exec, diagonal);
+        }
+    }
+    if constexpr (OperatorModel::IS_LINEAR)
+        return build_matrix(gko_exec, model);
+    else
+        return build_matrix(gko_exec, model, state);
+}
+
 inline std::shared_ptr<gko::LinOp const> build_identity_preconditioner(
         std::shared_ptr<gko::Executor const> const& gko_exec,
         gko::size_type size)
@@ -1015,7 +1039,7 @@ inline std::shared_ptr<gko::LinOp const> build_preconditioner(
         // Fixed smoothing keeps this V-cycle a linear preconditioner.
         auto coarse = gko::solver::Ir<double>::build()
                               .with_solver(build_jacobi_preconditioner_factory(gko_exec, settings))
-                              .with_relaxation_factor(0.8)
+                              .with_relaxation_factor(settings.multigrid_relaxation_factor)
                               .with_default_initial_guess(gko::solver::initial_guess_mode::zero)
                               .with_criteria(gko::stop::Iteration::build().with_max_iters(20U))
                               .on(gko_exec);
@@ -1024,7 +1048,7 @@ inline std::shared_ptr<gko::LinOp const> build_preconditioner(
                 .with_min_coarse_rows(32U)
                 .with_max_levels(20U)
                 .with_smoother_iters(2U)
-                .with_smoother_relax(0.8)
+                .with_smoother_relax(settings.multigrid_relaxation_factor)
                 .with_post_uses_pre(true)
                 .with_coarsest_solver(std::move(coarse))
                 .with_default_initial_guess(gko::solver::initial_guess_mode::zero)
@@ -1521,7 +1545,7 @@ StrongFormulationSolverDiagnostics minimize_strong_formulation_residual(
                           << preconditioner_name(preconditioner_type) << '\n';
             preconditioner = detail::build_identity_preconditioner(gko_exec, operator_model.size());
         } else {
-            matrix = detail::build_matrix(gko_exec, operator_model);
+            matrix = detail::build_solver_matrix(gko_exec, operator_model, solution, settings);
             auto const actual_matrix_build_end = std::chrono::steady_clock::now();
             preconditioner = detail::build_preconditioner(
                     gko_exec,
@@ -1619,7 +1643,7 @@ StrongFormulationSolverDiagnostics minimize_strong_formulation_residual(
                 break;
             }
 
-            auto matrix = detail::build_matrix(gko_exec, operator_model, solution);
+            auto matrix = detail::build_solver_matrix(gko_exec, operator_model, solution, settings);
             auto preconditioner = detail::build_preconditioner(
                     gko_exec,
                     std::static_pointer_cast<gko::LinOp const>(matrix),

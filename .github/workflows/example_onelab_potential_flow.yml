@@ -110,6 +110,9 @@ jobs:
             output_dir="${PWD}/onelab_potential_flow_cases/${{ matrix.case.name }}"
             mkdir -p "${output_dir}"
             cd "${output_dir}"
+            if [ "${{ matrix.case.object }}" = 1 ]; then
+              export SIMILIE_RECONSTRUCTION=splines-3
+            fi
             SIMILIE_ONELAB_BUILD_DIR="${CACHE_ROOT}/build" \
             SIMILIE_ONELAB_MESH_FILE="${output_dir}/magnus.msh" \
               "/similie-ci/src/examples/onelab_potential_flow/run_similie_onelab.sh" \
@@ -129,8 +132,13 @@ jobs:
             test -s "${output_dir}/output.txt"
             python3 /similie-ci/src/examples/onelab_potential_flow/check_reference.py \
               similie.log output.txt --imposed-circulation ${{ matrix.case.impose_circulation }}
+            export_check=(--check-exports)
+            if [ "${{ matrix.case.object }}" = 1 ]; then
+              python3 /similie-ci/src/tests/ai_generated/check_airfoil_splines.py similie_potential_flow.pos
+              export_check=()
+            fi
             python3 /similie-ci/src/examples/onelab_potential_flow/check_fields.py \
-              similie_potential_flow.pos getdp_potential.pos --check-exports
+              similie_potential_flow.pos getdp_potential.pos "${export_check[@]}"
           ' 2>&1 | tee -a "${EXAMPLE_LOG}"
     - name: Upload example outputs
       if: always()

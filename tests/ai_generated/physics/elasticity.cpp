@@ -221,6 +221,23 @@ TEST(Elasticity, ReconstructedEnergyConvergesUnderRefinement)
         if (previous_error > 0.0)
             EXPECT_NEAR(error, previous_error / 4.0, 1e-10);
         previous_error = error;
+        elasticity::detail::ElasticityOperator2D<Memory, Equations> const quadratic(
+                n,
+                n,
+                x,
+                y,
+                equations,
+                active,
+                clamped,
+                sil::basis_function::Reconstruction::Lagrange2);
+        double quadratic_work = 0.;
+        auto const higher = elasticity::detail::assemble_matrix_data(quadratic);
+        for (auto const& entry : higher.nonzeros)
+            if (entry.row % 2 == 0 && entry.column % 2 == 0)
+                quadratic_work += x_host(entry.row / 2) * y_host(entry.row / 2) * entry.value
+                                  * x_host(entry.column / 2) * y_host(entry.column / 2);
+        EXPECT_NEAR(quadratic_work, exact, 1.e-10);
+        EXPECT_LT(std::abs(quadratic_work - exact), error);
     }
 }
 

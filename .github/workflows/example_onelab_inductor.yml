@@ -112,7 +112,7 @@ jobs:
             mkdir -p "${HOME}"
             case_name="${{ matrix.case.name }}"
             # Use the library algebraic multigrid for the scalar 2D problem.
-            # The 3D vector problem retains its configured SpdIsai preconditioner.
+            # The 3D vector problem retains its configured Jacobi preconditioner.
             if [ "${{ matrix.case.dimension }}" = 2 ]; then
               export SIMILIE_PRECONDITIONER=multigrid
             fi
@@ -123,6 +123,7 @@ jobs:
             if [ "${{ matrix.case.dimension }}" = 3 ]; then
               mesh_args=(-setnumber "Input/11Mesh control (Nbr of divisions)/4Refinement factor" 1)
             fi
+            export SIMILIE_RECONSTRUCTION=splines-3
             SIMILIE_ONELAB_BUILD_DIR="${PWD}" \
             SIMILIE_ONELAB_MESH_FILE="${output_dir}/inductor.msh" \
             SIMILIE_ONELAB_RESULT_FILE="${output_dir}/similie_magnetostatics_inputs.pos" \

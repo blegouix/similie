@@ -72,6 +72,11 @@ jobs:
           2>&1 | tee "${result_dir}/run.log"
         test -s "${result_dir}/2d_scalar_field.h5"
         test -s "${result_dir}/2d_scalar_field.xmf"
+        docker run --rm --user "$(id -u):$(id -g)" \
+          -v "${BUILD_ROOT}/build/tests/ai_generated:/checks:ro" \
+          -v "${result_dir}:/results:ro" "${IMAGE_TAG}" \
+          python3 /checks/check_scalar_reconstruction.py \
+          /results/2d_scalar_field.h5 "${BASIS}" "${ORDER:-1}"
     - name: Run small 2d_scalar_field with quadratic Lagrange reconstruction
       shell: bash
       env:

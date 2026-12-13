@@ -11,6 +11,7 @@
 #include <ddc/ddc.hpp>
 
 #include "concepts.hpp"
+#include "open_boundary.hpp"
 
 namespace sil::basis_function {
 // Stencil on one axis, with indices relative to the first patch vertex.
@@ -27,7 +28,7 @@ concept ReferenceCellBasis = requires(int cell, double t, int cells, bool edge) 
     { Basis::weights(cell, t, cells, edge) } -> std::same_as<BasisWeights>;
 };
 
-template <int Degree>
+template <int Degree, class Boundary = OpenBoundary>
 struct Lagrange
 {
     static_assert(Degree == 1 || Degree == 2);
@@ -35,7 +36,7 @@ struct Lagrange
     {
         assert(cell < cells);
         if constexpr (Degree == 2) {
-            int const start = cell - cell % 2;
+            int const start = Boundary::first(cell, Degree);
             if (start + 2 <= cells) {
                 double const x = cell - start + t;
                 if (edge)
