@@ -22,9 +22,12 @@
 #include <vector>
 
 #include <ginkgo/core/base/matrix_data.hpp>
+#include <similie/exterior/formulation.hpp>
+#include <similie/exterior/integration/dual_flux.hpp>
 #include <similie/exterior/quadrature/quadrature.hpp>
 #include <similie/exterior/reduction_and_reconstruction/patch_gradient.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_reconstructed_derivative.hpp>
+#include <similie/feec/galerkin.hpp>
 #include <similie/physics/elasticity/linear_elasticity.hpp>
 #include <similie/physics/hamilton_equations.hpp>
 #include <similie/solvers/minimize_strong_formulation_residual.hpp>
@@ -37,6 +40,7 @@ namespace similie::onelab_interface::elasticity_onelab {
 
 struct Inputs
 {
+    sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation;
     sil::basis_function::Reconstruction reconstruction
             = sil::basis_function::Reconstruction::Lagrange1;
     double young_modulus = 200.0e9;
@@ -169,12 +173,12 @@ void publish_outputs(
             "Solver iterations",
             static_cast<double>(result.solver_diagnostics.iterations),
             "Solver iterations",
-            "Number of iterations performed by the strong-formulation solver.");
+            "Number of iterations performed by the stationary solver.");
     publish_output_string(
             "Solver backend",
             solver_settings.use_matrix_free ? "matrix-free" : "assembled-matrix",
             "Solver backend",
-            "Backend used by the stationary strong-formulation solver.",
+            "Backend used by the stationary solver.",
             "generic");
     publish_output_number(
             "Final relative residual",
@@ -415,10 +419,14 @@ class ElasticityOperator2D
     columns_view_type m_columns;
     coefficients_view_type m_coefficients;
     int_view_type m_counts;
+    bool m_galerkin;
 
 public:
     static constexpr bool IS_LINEAR = true;
-    static constexpr bool IS_SYMMETRIC = true;
+    bool is_symmetric() const
+    {
+        return m_galerkin;
+    }
 
     ElasticityOperator2D(
             std::size_t nx,
@@ -429,12 +437,14 @@ public:
             int_view_type active,
             int_view_type dirichlet,
             sil::basis_function::Reconstruction method
-            = sil::basis_function::Reconstruction::Lagrange1)
+            = sil::basis_function::Reconstruction::Lagrange1,
+            sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation)
         : m_nx(nx)
         , m_ny(ny)
         , m_columns("similie_elasticity_flux_columns", 2 * nx * ny, MAX_ROW_ENTRIES)
         , m_coefficients("similie_elasticity_flux_coefficients", 2 * nx * ny, MAX_ROW_ENTRIES)
         , m_counts("similie_elasticity_flux_counts", 2 * nx * ny)
+        , m_galerkin(formulation == sil::exterior::Formulation::FEEC)
     {
         auto const x = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), node_x);
         auto const y = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), node_y);
@@ -443,7 +453,7 @@ public:
                 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dirichlet);
         std::vector<std::map<std::size_t, double>> rows(2 * nx * ny);
         int const order = sil::basis_function::degree(method);
-        if (order > 1) {
+        if (order > 1 || !m_galerkin) {
             auto const position = [&](int u, int v) {
                 return std::array<double, 2> {x(u + nx * v), y(u + nx * v)};
             };
@@ -453,39 +463,42 @@ public:
             using sil::basis_function::Span;
             for (int j = 0; j < ny - 1; ++j) {
                 auto const sy = Span::support(j, ny - 1, order);
-                if (j && sy.first == Span::support(j - 1, ny - 1, order).first)
+                if (m_galerkin && j && sy.first == Span::support(j - 1, ny - 1, order).first)
                     continue;
                 for (int i = 0; i < nx - 1; ++i) {
                     auto const sx = Span::support(i, nx - 1, order);
-                    if (i && sx.first == Span::support(i - 1, nx - 1, order).first)
+                    if (m_galerkin && i && sx.first == Span::support(i - 1, nx - 1, order).first)
                         continue;
                     sil::exterior::PatchGradient const patch {sx, sy};
                     auto const index = [&](int a) { return patch.i(a) + nx * patch.j(a); };
-                    patch.integrate(
-                            [&](int u, int v) {
-                                return order == 3 ? geometry[u + nx * v] : position(u, v);
-                            },
-                            [&](auto const& gradients, double weight) {
-                                for (int a = 0; a < patch.count(); ++a)
-                                    for (int component = 0; component < 2; ++component) {
-                                        auto const [dx, dy] = gradients[a];
-                                        auto const stress = linear_elasticity_stress(
-                                                equations,
-                                                physics::elasticity::DisplacementToStrain::
-                                                        from_gradient(
-                                                                component == 0 ? dx : 0.,
-                                                                component == 1 ? dy : 0.,
-                                                                component == 0 ? dy : 0.,
-                                                                component == 1 ? dx : 0.));
-                                        for (int b = 0; b < patch.count(); ++b) {
-                                            auto const [tx, ty] = gradients[b];
-                                            rows[2 * index(b)][2 * index(a) + component]
-                                                    += weight * (tx * stress.xx + ty * stress.xy);
-                                            rows[2 * index(b) + 1][2 * index(a) + component]
-                                                    += weight * (tx * stress.xy + ty * stress.yy);
-                                        }
-                                    }
-                            });
+                    auto const control = [&](int u, int v) {
+                        return order == 3 ? geometry[u + nx * v] : position(u, v);
+                    };
+                    auto const add = [&](auto const& gradients,
+                                         int b,
+                                         auto const& normal,
+                                         double weight) {
+                        for (int a = 0; a < patch.count(); ++a)
+                            for (int component = 0; component < 2; ++component) {
+                                auto const [dx, dy] = gradients[a];
+                                auto const stress = linear_elasticity_stress(
+                                        equations,
+                                        physics::elasticity::DisplacementToStrain::from_gradient(
+                                                component == 0 ? dx : 0.,
+                                                component == 1 ? dy : 0.,
+                                                component == 0 ? dy : 0.,
+                                                component == 1 ? dx : 0.));
+                                auto const [tx, ty] = normal;
+                                rows[2 * index(b)][2 * index(a) + component]
+                                        += weight * (tx * stress.xx + ty * stress.xy);
+                                rows[2 * index(b) + 1][2 * index(a) + component]
+                                        += weight * (tx * stress.xy + ty * stress.yy);
+                            }
+                    };
+                    if (m_galerkin)
+                        sil::feec::integrate_test_gradient(patch, control, add);
+                    else
+                        sil::exterior::integrate_dual_flux(patch, i, j, control, add);
                 }
             }
         } else {
@@ -506,7 +519,7 @@ public:
                     for (std::size_t a = 0; a < 4; ++a)
                         positions[a] = {x(nodes[a]), y(nodes[a])};
                     DisplacementCellReconstruction2D const reconstruction(positions);
-                    sil::exterior::assemble_bilinear_form(
+                    sil::feec::assemble_bilinear_form(
                             sil::exterior::VertexQuadrature<2>(),
                             8,
                             8,
@@ -784,7 +797,7 @@ Result run_on_quadrilateral_grid(
             continue;
         double const force
                 = -inputs.applied_force * load_weights[node] / (inputs.thickness * loaded_length);
-        if (order != 3) {
+        if (order != 3 || inputs.formulation == sil::exterior::Formulation::StrongFormulation) {
             rhs_host(2 * node + 1, 0) = force;
             continue;
         }
@@ -810,7 +823,8 @@ Result run_on_quadrilateral_grid(
             equations,
             active,
             dirichlet,
-            inputs.reconstruction);
+            inputs.reconstruction,
+            inputs.formulation);
 
     detail::log_info(logger, "SimiLie starting linear elasticity solve");
     result.solver_diagnostics = solvers::minimize_strong_formulation_residual(

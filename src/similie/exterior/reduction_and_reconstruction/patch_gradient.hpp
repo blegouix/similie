@@ -44,6 +44,8 @@ struct PatchGradient
     {
         std::array<std::array<double, 2>, 16> gradient {};
         double measure;
+        // Rows of |det J| J^{-1}, the oriented measures of constant-coordinate cuts.
+        std::array<std::array<double, 2>, 2> normal {};
     };
 
     // Restrict the tensor basis to a physical rectilinear cell. The
@@ -55,6 +57,7 @@ struct PatchGradient
         double const du = (x.parameter(cell_i, 1.) - x.parameter(cell_i, 0.)) / dx;
         double const dv = (y.parameter(cell_j, 1.) - y.parameter(cell_j, 0.)) / dy;
         sample.measure = dx * dy;
+        sample.normal = {{{dy, 0.}, {0., dx}}};
         for (int a = 0; a < count(); ++a) {
             int const m = i(a) - x.first, n = j(a) - y.first;
             sample.gradient[a]
@@ -84,6 +87,9 @@ struct PatchGradient
         if (!std::isfinite(det) || std::abs(det) < 1.e-30)
             throw std::runtime_error("Singular reconstructed patch");
         sample.measure = std::abs(det);
+        double const orientation = det < 0. ? -1. : 1.;
+        sample.normal
+                = {{{orientation * yv, -orientation * xv}, {-orientation * yu, orientation * xu}}};
         for (int a = 0; a < count(); ++a) {
             auto const [du, dv] = sample.gradient[a];
             sample.gradient[a] = {(du * yv - dv * yu) / det, (dv * xu - du * xv) / det};

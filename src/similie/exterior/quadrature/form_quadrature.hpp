@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <similie/basis_function/form_basis.hpp>
 #include <similie/exterior/reduction_and_reconstruction/mapped_cell.hpp>
 #include <similie/exterior/structured_complex.hpp>
@@ -20,7 +22,7 @@ class FormQuadrature3D
     GridTopology3D m_topology;
     int m_nx, m_ny, m_nz;
     int m_points;
-    std::array<double, 4> m_nodes {}, m_weights {};
+    std::array<double, 4> m_nodes {}, m_weights {}, m_lower {};
 
     template <int N>
     void initialize_rule()
@@ -28,6 +30,16 @@ class FormQuadrature3D
         for (int q = 0; q < N; ++q) {
             m_nodes[q] = GaussLegendreQuadrature<1, N>::point(q)[0];
             m_weights[q] = GaussLegendreQuadrature<1, N>::weight(q);
+        }
+        // Each Gauss sample represents a subinterval of length w_q.
+        // Shift every dual vertex by the same Gauss offset in its cell.
+        // Average the part of this subinterval below the vertex over
+        // all offsets. The rest belongs to the opposite dual edge.
+        double left = 0.;
+        for (int q = 0; q < N; ++q) {
+            for (int r = 0; r < N; ++r)
+                m_lower[q] += m_weights[r] * std::clamp((m_nodes[r] - left) / m_weights[q], 0., 1.);
+            left += m_weights[q];
         }
     }
 
@@ -39,6 +51,7 @@ public:
         Line const* line[3];
         MapSample3D const* map;
         double reference_weight;
+        std::array<double, 3> lower;
         KOKKOS_FUNCTION double weight() const
         {
             return line[0]->width * line[1]->width * line[2]->width * reference_weight
@@ -160,7 +173,8 @@ public:
                  &m_lines[1](m_points * j + b),
                  &m_lines[2](m_points * k + c)},
                 m_maps.data() ? &m_maps(q) : nullptr,
-                m_weights[a] * m_weights[b] * m_weights[c]};
+                m_weights[a] * m_weights[b] * m_weights[c],
+                {m_lower[a], m_lower[b], m_lower[c]}};
     }
 };
 } // namespace sil::exterior

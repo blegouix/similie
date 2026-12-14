@@ -243,6 +243,16 @@ TEST(PotentialFlow, CoupledCylinderSolve)
     EXPECT_EQ(reordered.domain_count, 5);
     EXPECT_NEAR(reordered.mass_flow_rate, result.mass_flow_rate, 1.e-8);
     EXPECT_NEAR(reordered.max_speed, result.max_speed, 1.e-8);
+    EXPECT_EQ(inputs.formulation, sil::exterior::Formulation::StrongFormulation);
+    inputs.reconstruction = sil::basis_function::Reconstruction::Lagrange2;
+    for (auto formulation :
+         {sil::exterior::Formulation::StrongFormulation, sil::exterior::Formulation::FEEC}) {
+        inputs.formulation = formulation;
+        auto const higher = potential_flow::run(mesh_file, result_file, inputs, settings);
+        EXPECT_EQ(higher.circulation, inputs.circulation);
+        EXPECT_TRUE(std::isfinite(higher.mass_flow_rate));
+        EXPECT_LT(higher.solver_diagnostics.final_relative_residual, 1.e-8);
+    }
     std::filesystem::remove(mesh_file);
     std::filesystem::remove(result_file);
 }

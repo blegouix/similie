@@ -109,29 +109,4 @@ template <class Rule, class Evaluator, class Measure>
     return result;
 }
 
-/** Assemble a local bilinear form from independently evaluated trial responses
- * and test functions. The callback decides how local entries are accumulated.
- * \important This operator and documentation is fully AI-generated.
- */
-template <class Rule, class Measure, class TrialResponse, class Pairing, class Accumulate>
-KOKKOS_FUNCTION void assemble_bilinear_form(
-        Rule const& rule,
-        std::size_t trial_count,
-        std::size_t test_count,
-        Measure const& measure,
-        TrialResponse const& response,
-        Pairing const& pairing,
-        Accumulate const& accumulate)
-{
-    for (std::size_t sample = 0; sample < Rule::size; ++sample) {
-        auto const point = rule.point(sample);
-        double const weight = rule.weight(sample) * measure(point, sample);
-        for (std::size_t trial = 0; trial < trial_count; ++trial) {
-            auto const trial_response = response(trial, point, sample);
-            for (std::size_t test = 0; test < test_count; ++test)
-                accumulate(test, trial, weight * pairing(test, trial_response, point, sample));
-        }
-    }
-}
-
 } // namespace sil::exterior

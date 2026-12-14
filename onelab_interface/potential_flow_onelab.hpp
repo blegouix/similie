@@ -20,8 +20,10 @@
 #include <ddc/ddc.hpp>
 
 #include <similie/domain_decomposition/laplacian.hpp>
+#include <similie/exterior/formulation.hpp>
 #include <similie/exterior/integration/integration.hpp>
 #include <similie/exterior/laplacian/patch_laplacian.hpp>
+#include <similie/feec/galerkin.hpp>
 #include <similie/physics/hamilton_equations.hpp>
 #include <similie/physics/scalar_field/scalar_field_with_power_coupling.hpp>
 
@@ -196,6 +198,7 @@ PotentialFlowSamples sample_potential_flow_field(
 
 struct Inputs
 {
+    sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation;
     Reconstruction reconstruction = Reconstruction::Lagrange1;
     double velocity = 100.0 / 3.6;
     double box_size = 7.0;
@@ -475,7 +478,7 @@ inline Result run(
         return order == 3 ? geometry[i + (ni + 1) * j] : strip_point(i, j);
     };
     auto const [system, jump_rhs] = [&] {
-        if (order > 1)
+        if (order > 1 || inputs.formulation == sil::exterior::Formulation::FEEC)
             return sil::exterior::assemble_strip_laplacian(
                     spans,
                     nodes_j,
@@ -489,7 +492,8 @@ inline Result run(
                         if (boundary[row] == 11)
                             return inputs.velocity * inputs.box_size;
                         return std::nullopt;
-                    });
+                    },
+                    inputs.formulation);
         auto const base_domains = bind_indexed_domains(1.0);
         solvers::AssembledLinearSystem const system
                 = sil::domain_decomposition::assemble_domain_decomposition_laplacian<GradientIndex>(

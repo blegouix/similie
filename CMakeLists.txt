@@ -111,6 +111,7 @@ if(NOT "${SIMILIE_BUILD_ONLY_DOCUMENTATION}")
   set(SIMILIE_INTERNAL_TARGETS
       csr
       exterior
+      feec
       mesher
       misc
       physics

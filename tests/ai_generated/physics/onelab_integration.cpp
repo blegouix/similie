@@ -95,35 +95,38 @@ TEST(OnelabIntegration, NonlinearMagneticJacobianOnNonuniformGrid)
         x(i) = 0.15 * i + (i == 4 ? .1 : 0.);
         y(i) = 0.25 * i + (i == 4 ? .05 : 0.);
     }
-    for (int degree : {1, 2, 3}) {
-        SCOPED_TRACE(degree);
-        MagnetostaticsOperator2D<Kokkos::HostSpace, Equations, PotentialCoboundary2D> const
-                op(equations,
-                   x,
-                   y,
-                   similie::solvers::Criterion::PotentialTemporalDerivative,
-                   degree);
-        Kokkos::View<double**, Kokkos::HostSpace> state("state", 25, 1),
-                direction("direction", 25, 1), upper("upper", 25, 1), lower("lower", 25, 1),
-                upper_response("upper_response", 25, 1), lower_response("lower_response", 25, 1),
-                tangent("tangent", 25, 1);
-        double const step = 1e-6;
-        for (int row = 0; row < 25; ++row) {
-            state(row, 0) = 0.35 * std::sin(0.4 * row) + 0.02 * row;
-            direction(row, 0) = 0.1 * std::cos(0.7 * row);
-            upper(row, 0) = state(row, 0) + step * direction(row, 0);
-            lower(row, 0) = state(row, 0) - step * direction(row, 0);
+    for (auto formulation :
+         {sil::exterior::Formulation::StrongFormulation, sil::exterior::Formulation::FEEC})
+        for (int degree : {1, 2, 3}) {
+            SCOPED_TRACE(degree);
+            MagnetostaticsOperator2D<Kokkos::HostSpace, Equations, PotentialCoboundary2D> const
+                    op(equations,
+                       x,
+                       y,
+                       similie::solvers::Criterion::PotentialTemporalDerivative,
+                       degree,
+                       formulation);
+            Kokkos::View<double**, Kokkos::HostSpace> state("state", 25, 1),
+                    direction("direction", 25, 1), upper("upper", 25, 1), lower("lower", 25, 1),
+                    upper_response("upper_response", 25, 1),
+                    lower_response("lower_response", 25, 1), tangent("tangent", 25, 1);
+            double const step = 1e-6;
+            for (int row = 0; row < 25; ++row) {
+                state(row, 0) = 0.35 * std::sin(0.4 * row) + 0.02 * row;
+                direction(row, 0) = 0.1 * std::cos(0.7 * row);
+                upper(row, 0) = state(row, 0) + step * direction(row, 0);
+                lower(row, 0) = state(row, 0) - step * direction(row, 0);
+            }
+            op.apply(Kokkos::DefaultHostExecutionSpace(), upper, upper_response);
+            op.apply(Kokkos::DefaultHostExecutionSpace(), lower, lower_response);
+            apply_jacobian(Kokkos::DefaultHostExecutionSpace(), op, state, direction, tangent);
+            Kokkos::fence();
+            for (int row = 0; row < 25; ++row)
+                EXPECT_NEAR(
+                        tangent(row, 0),
+                        (upper_response(row, 0) - lower_response(row, 0)) / (2 * step),
+                        2e-7);
         }
-        op.apply(Kokkos::DefaultHostExecutionSpace(), upper, upper_response);
-        op.apply(Kokkos::DefaultHostExecutionSpace(), lower, lower_response);
-        apply_jacobian(Kokkos::DefaultHostExecutionSpace(), op, state, direction, tangent);
-        Kokkos::fence();
-        for (int row = 0; row < 25; ++row)
-            EXPECT_NEAR(
-                    tangent(row, 0),
-                    (upper_response(row, 0) - lower_response(row, 0)) / (2 * step),
-                    2e-7);
-    }
 }
 
 TEST(OnelabIntegration, MaxwellStressDivergenceUsesPhysicalUnits)
@@ -236,70 +239,80 @@ TEST(OnelabIntegration, NonlinearMagneticSolveOnNonuniformGrid)
     }
     Kokkos::deep_copy(x, host_x);
     Kokkos::deep_copy(y, host_y);
-    for (int degree : {1, 2, 3}) {
-        SCOPED_TRACE(degree);
-        MagnetostaticsOperator2D<
-                Kokkos::DefaultExecutionSpace::memory_space,
-                Equations,
-                PotentialCoboundary2D> const
-                op(equations, x, y, similie::solvers::Criterion::MomentsTemporalDerivative, degree);
-        Kokkos::View<double**> exact("exact", 25, 1), rhs("rhs", 25, 1),
-                solution("solution", 25, 1), response("response", 25, 1);
-        auto host_exact = Kokkos::create_mirror_view(exact);
-        for (int j = 0; j < 5; ++j)
-            for (int i = 0; i < 5; ++i)
-                host_exact(i + 5 * j, 0) = i == 0 || j == 0 || i == 4 || j == 4
-                                                   ? 0.0
-                                                   : 0.1 * std::sin(0.7 * i) * std::sin(0.6 * j);
-        Kokkos::deep_copy(exact, host_exact);
-        op.apply(Kokkos::DefaultExecutionSpace(), exact, rhs);
-        auto const matrix = assemble_matrix_data(op, exact);
-        std::array<double, 625> entries {};
-        for (auto const& entry : matrix.nonzeros)
-            entries[25 * entry.row + entry.column] += entry.value;
-        double asymmetry = 0.0;
-        for (int i = 0; i < 25; ++i)
-            for (int j = 0; j < 25; ++j)
-                asymmetry
-                        = std::max(asymmetry, std::abs(entries[25 * i + j] - entries[25 * j + i]));
-        EXPECT_LT(asymmetry, 1e-10);
-        Kokkos::View<double**> direction("direction", 25, 1), tangent("tangent", 25, 1);
-        auto host_direction = Kokkos::create_mirror_view(direction);
-        for (int row = 0; row < 25; ++row)
-            host_direction(row, 0) = std::cos(0.37 * row);
-        Kokkos::deep_copy(direction, host_direction);
-        apply_jacobian(Kokkos::DefaultExecutionSpace(), op, exact, direction, tangent);
-        auto const host_tangent = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), tangent);
-        double quadratic_form = 0.0;
-        for (int row = 0; row < 25; ++row) {
-            double assembled_action = 0.0;
-            for (int column = 0; column < 25; ++column)
-                assembled_action += entries[25 * row + column] * host_direction(column, 0);
-            EXPECT_NEAR(host_tangent(row, 0), assembled_action, 1e-10);
-            quadratic_form += host_direction(row, 0) * assembled_action;
-        }
-        EXPECT_GT(quadratic_form, 0.0);
-        for (bool matrix_free : {false, true}) {
-            similie::solvers::StrongFormulationSolverSettings settings;
-            settings.preconditioner = similie::solvers::PreconditionerType::Identity;
-            settings.use_matrix_free = matrix_free;
-            settings.max_iterations = 200;
-            settings.relative_tolerance = 1e-9;
-            auto const diagnostics = similie::solvers::minimize_strong_formulation_residual(
-                    Kokkos::DefaultExecutionSpace(),
-                    op,
-                    rhs,
-                    solution,
-                    settings);
-            EXPECT_TRUE(diagnostics.converged);
-            op.apply(Kokkos::DefaultExecutionSpace(), solution, response);
-            auto const host_rhs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), rhs);
-            auto const host_response
-                    = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
+    for (auto formulation :
+         {sil::exterior::Formulation::StrongFormulation, sil::exterior::Formulation::FEEC})
+        for (int degree : {1, 2, 3}) {
+            SCOPED_TRACE(degree);
+            MagnetostaticsOperator2D<
+                    Kokkos::DefaultExecutionSpace::memory_space,
+                    Equations,
+                    PotentialCoboundary2D> const
+                    op(equations,
+                       x,
+                       y,
+                       similie::solvers::Criterion::MomentsTemporalDerivative,
+                       degree,
+                       formulation);
+            Kokkos::View<double**> exact("exact", 25, 1), rhs("rhs", 25, 1),
+                    solution("solution", 25, 1), response("response", 25, 1);
+            auto host_exact = Kokkos::create_mirror_view(exact);
+            for (int j = 0; j < 5; ++j)
+                for (int i = 0; i < 5; ++i)
+                    host_exact(i + 5 * j, 0)
+                            = i == 0 || j == 0 || i == 4 || j == 4
+                                      ? 0.0
+                                      : 0.1 * std::sin(0.7 * i) * std::sin(0.6 * j);
+            Kokkos::deep_copy(exact, host_exact);
+            op.apply(Kokkos::DefaultExecutionSpace(), exact, rhs);
+            auto const matrix = assemble_matrix_data(op, exact);
+            std::array<double, 625> entries {};
+            for (auto const& entry : matrix.nonzeros)
+                entries[25 * entry.row + entry.column] += entry.value;
+            double asymmetry = 0.0;
             for (int i = 0; i < 25; ++i)
-                EXPECT_NEAR(host_response(i, 0), host_rhs(i, 0), 1e-8);
+                for (int j = 0; j < 25; ++j)
+                    asymmetry = std::
+                            max(asymmetry, std::abs(entries[25 * i + j] - entries[25 * j + i]));
+            if (formulation == sil::exterior::Formulation::FEEC)
+                EXPECT_LT(asymmetry, 1e-10);
+            Kokkos::View<double**> direction("direction", 25, 1), tangent("tangent", 25, 1);
+            auto host_direction = Kokkos::create_mirror_view(direction);
+            for (int row = 0; row < 25; ++row)
+                host_direction(row, 0) = std::cos(0.37 * row);
+            Kokkos::deep_copy(direction, host_direction);
+            apply_jacobian(Kokkos::DefaultExecutionSpace(), op, exact, direction, tangent);
+            auto const host_tangent
+                    = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), tangent);
+            double quadratic_form = 0.0;
+            for (int row = 0; row < 25; ++row) {
+                double assembled_action = 0.0;
+                for (int column = 0; column < 25; ++column)
+                    assembled_action += entries[25 * row + column] * host_direction(column, 0);
+                EXPECT_NEAR(host_tangent(row, 0), assembled_action, 1e-10);
+                quadratic_form += host_direction(row, 0) * assembled_action;
+            }
+            EXPECT_GT(quadratic_form, 0.0);
+            for (bool matrix_free : {false, true}) {
+                similie::solvers::StrongFormulationSolverSettings settings;
+                settings.preconditioner = similie::solvers::PreconditionerType::Identity;
+                settings.use_matrix_free = matrix_free;
+                settings.max_iterations = 200;
+                settings.relative_tolerance = 1e-9;
+                auto const diagnostics = similie::solvers::minimize_strong_formulation_residual(
+                        Kokkos::DefaultExecutionSpace(),
+                        op,
+                        rhs,
+                        solution,
+                        settings);
+                EXPECT_TRUE(diagnostics.converged);
+                op.apply(Kokkos::DefaultExecutionSpace(), solution, response);
+                auto const host_rhs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), rhs);
+                auto const host_response
+                        = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
+                for (int i = 0; i < 25; ++i)
+                    EXPECT_NEAR(host_response(i, 0), host_rhs(i, 0), 1e-8);
+            }
         }
-    }
 }
 
 TEST(OnelabIntegration, MultigridPreconditionerControlRoundTrip)
@@ -405,7 +418,6 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
             similie::physics::magnetostatics::NonlinearMagnetostaticsHamiltonian<Curve>(curve)};
     using Exec = Kokkos::DefaultExecutionSpace;
     using Operator = MagnetostaticsOperator3D<Exec::memory_space, Equations, PotentialCoboundary3D>;
-    static_assert(Operator::IS_SYMMETRIC);
     constexpr int n = 6, size = 3 * n * n * n;
     Kokkos::View<double*> x("x", n), y("y", n), z("z", n);
     auto hx = Kokkos::create_mirror_view(x), hy = Kokkos::create_mirror_view(y),
@@ -430,90 +442,177 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
     }
     Kokkos::deep_copy(state, a);
     Kokkos::deep_copy(direction, v);
-    for (int order : {1, 2, 3}) {
-        SCOPED_TRACE(order);
-        Operator const op(equations, x, y, z, 0., false, order);
-        Operator const cached(equations, x, y, z, 0., true, order);
-        op.apply(Exec(), state, residual);
-        cached.apply(Exec(), state, response);
-        apply_jacobian(Exec(), op, state, direction, tangent);
-        auto const r = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), residual);
-        auto const staged = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
-        auto const jv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), tangent);
-        auto const matrix = assemble_matrix_data(cached, state);
-        std::vector<double> entries(size * size), product(size);
-        for (auto const& e : matrix.nonzeros) {
-            entries[e.row * size + e.column] += e.value;
-            product[e.row] += e.value * v(e.column, 0);
-        }
-        auto const jacobi = op.assemble_diagonal(state);
-        ASSERT_EQ(jacobi.nonzeros.size(), size);
-        for (auto const& e : jacobi.nonzeros) {
-            EXPECT_EQ(e.row, e.column);
-            EXPECT_NEAR(e.value, entries[e.row * size + e.column], 1.e-10);
-        }
-        double bh = 0.;
-        double work = 0., curvature = 0., asymmetry = 0.;
-        for (int i = 0; i < size; ++i) {
-            for (int j = 0; j < size; ++j)
-                asymmetry = std::
-                        max(asymmetry, std::abs(entries[i * size + j] - entries[j * size + i]));
-            EXPECT_NEAR(staged(i, 0), r(i, 0), 1e-10);
-            EXPECT_NEAR(product[i], jv(i, 0), 1e-10);
-            bh += r(i, 0) * a(i, 0);
-            work += r(i, 0) * v(i, 0);
-            curvature += jv(i, 0) * v(i, 0);
-        }
-        EXPECT_NEAR(bh, op.induction_field_integral(state), 1.e-10);
-        EXPECT_LT(asymmetry, 1.e-11);
-        EXPECT_GT(curvature, 0.);
-        sil::exterior::FormQuadrature3D<Kokkos::HostSpace> const quadrature(order, hx, hy, hz);
-        auto const d = potential_coboundary<Kokkos::HostSpace>(quadrature.grid());
-        double energy_difference = 0.;
-        constexpr double eps = 1.e-6;
-        std::vector<double> difference(size);
-        for (double sign : {-1., 1.}) {
-            auto u = Kokkos::create_mirror(trial);
-            for (int i = 0; i < size; ++i)
-                u(i, 0) = a(i, 0) + sign * eps * v(i, 0);
-            double energy = 0.;
-            auto const faces = d(Kokkos::DefaultHostExecutionSpace(), u);
-            for (int q = 0; q < quadrature.size(); ++q) {
-                auto const b = sil::exterior::StructuredFormReconstruction<
-                        2> {}(quadrature.point(q), faces);
-                energy += quadrature.point(q).weight()
-                          * curve.magnetic_energy_from_q(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+    for (auto formulation :
+         {sil::exterior::Formulation::StrongFormulation, sil::exterior::Formulation::FEEC})
+        for (int order : {1, 2, 3}) {
+            SCOPED_TRACE(order);
+            bool const galerkin = formulation == sil::exterior::Formulation::FEEC;
+            SCOPED_TRACE(galerkin);
+            Operator const
+                    op(equations,
+                       x,
+                       y,
+                       z,
+                       0.,
+                       false,
+                       order,
+                       {},
+                       {},
+                       sil::exterior::GridTopology3D::Open,
+                       0,
+                       formulation);
+            Operator const
+                    cached(equations,
+                           x,
+                           y,
+                           z,
+                           0.,
+                           true,
+                           order,
+                           {},
+                           {},
+                           sil::exterior::GridTopology3D::Open,
+                           0,
+                           formulation);
+            op.apply(Exec(), state, residual);
+            cached.apply(Exec(), state, response);
+            apply_jacobian(Exec(), op, state, direction, tangent);
+            auto const r = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), residual);
+            auto const staged = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
+            auto const jv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), tangent);
+            auto const matrix = assemble_matrix_data(cached, state);
+            std::vector<double> entries(size * size), product(size);
+            for (auto const& e : matrix.nonzeros) {
+                entries[e.row * size + e.column] += e.value;
+                product[e.row] += e.value * v(e.column, 0);
             }
-            energy_difference += sign * energy;
-            Kokkos::deep_copy(trial, u);
-            op.apply(Exec(), trial, response);
-            auto const f = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
+            auto const jacobi = op.assemble_diagonal(state);
+            ASSERT_EQ(jacobi.nonzeros.size(), size);
+            for (auto const& e : jacobi.nonzeros) {
+                EXPECT_EQ(e.row, e.column);
+                EXPECT_NEAR(e.value, entries[e.row * size + e.column], 1.e-10);
+            }
+            double bh = 0.;
+            double work = 0., curvature = 0., asymmetry = 0.;
+            for (int i = 0; i < size; ++i) {
+                for (int j = 0; j < size; ++j)
+                    asymmetry = std::
+                            max(asymmetry, std::abs(entries[i * size + j] - entries[j * size + i]));
+                EXPECT_NEAR(staged(i, 0), r(i, 0), 1e-10);
+                EXPECT_NEAR(product[i], jv(i, 0), 1e-10);
+                bh += r(i, 0) * a(i, 0);
+                work += r(i, 0) * v(i, 0);
+                curvature += jv(i, 0) * v(i, 0);
+            }
+            EXPECT_EQ(op.is_symmetric(), galerkin);
+            if (galerkin) {
+                EXPECT_NEAR(bh, op.induction_field_integral(state), 1.e-10);
+                EXPECT_LT(asymmetry, 1.e-11);
+            } else
+                EXPECT_GT(asymmetry, 1.e-8);
+            EXPECT_GT(curvature, 0.);
+            sil::exterior::FormQuadrature3D<Kokkos::HostSpace> const quadrature(order, hx, hy, hz);
+            auto const d = potential_coboundary<Kokkos::HostSpace>(quadrature.grid());
+            double energy_difference = 0.;
+            constexpr double eps = 1.e-6;
+            std::vector<double> difference(size);
+            for (double sign : {-1., 1.}) {
+                auto u = Kokkos::create_mirror(trial);
+                for (int i = 0; i < size; ++i)
+                    u(i, 0) = a(i, 0) + sign * eps * v(i, 0);
+                double energy = 0.;
+                auto const faces = d(Kokkos::DefaultHostExecutionSpace(), u);
+                for (int q = 0; q < quadrature.size(); ++q) {
+                    auto const b = sil::exterior::StructuredFormReconstruction<
+                            2> {}(quadrature.point(q), faces);
+                    energy += quadrature.point(q).weight()
+                              * curve.magnetic_energy_from_q(
+                                      b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+                }
+                energy_difference += sign * energy;
+                Kokkos::deep_copy(trial, u);
+                op.apply(Exec(), trial, response);
+                auto const f = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
+                for (int i = 0; i < size; ++i)
+                    difference[i] += sign * f(i, 0);
+            }
+            if (galerkin)
+                EXPECT_NEAR(work, energy_difference / (2 * eps), 1.e-7);
             for (int i = 0; i < size; ++i)
-                difference[i] += sign * f(i, 0);
-        }
-        EXPECT_NEAR(work, energy_difference / (2 * eps), 1.e-7);
-        for (int i = 0; i < size; ++i)
-            EXPECT_NEAR(jv(i, 0), difference[i] / (2 * eps), 1.e-7);
+                EXPECT_NEAR(jv(i, 0), difference[i] / (2 * eps), 1.e-7);
 
-        // The gradient of an interior vertex touches three boundary-normal
-        // edges. Its curl vanishes, and the Coulomb term lifts this null mode.
-        auto gradient = Kokkos::create_mirror(trial);
-        Kokkos::deep_copy(gradient, 0.);
-        int const vertex = 1 + n + n * n;
-        for (int d = 0; d < 3; ++d) {
-            int const stride = d == 0 ? 1 : d == 1 ? n : n * n;
-            gradient(3 * (vertex - stride) + d, 0) = 1.;
-            gradient(3 * vertex + d, 0) = -1.;
+            // The gradient of an interior vertex touches three boundary-normal
+            // edges. Its curl vanishes, and the Coulomb term lifts this null mode.
+            auto gradient = Kokkos::create_mirror(trial);
+            Kokkos::deep_copy(gradient, 0.);
+            int const vertex = 1 + n + n * n;
+            for (int d = 0; d < 3; ++d) {
+                int const stride = d == 0 ? 1 : d == 1 ? n : n * n;
+                gradient(3 * (vertex - stride) + d, 0) = 1.;
+                gradient(3 * vertex + d, 0) = -1.;
+            }
+            Kokkos::deep_copy(trial, gradient);
+            EXPECT_NEAR(op.induction_field_integral(trial), 0., 1.e-20);
+            Operator const
+                    gauged(equations,
+                           x,
+                           y,
+                           z,
+                           1.,
+                           false,
+                           order,
+                           {},
+                           {},
+                           sil::exterior::GridTopology3D::Open,
+                           0,
+                           formulation);
+            gauged.apply(Exec(), trial, response);
+            auto const g = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
+            double penalty = 0.;
+            for (int i = 0; i < size; ++i)
+                penalty += g(i, 0) * gradient(i, 0);
+            EXPECT_GT(penalty, 0.);
         }
-        Kokkos::deep_copy(trial, gradient);
-        EXPECT_NEAR(op.induction_field_integral(trial), 0., 1.e-20);
-        Operator const gauged(equations, x, y, z, 1., false, order);
-        gauged.apply(Exec(), trial, response);
-        auto const g = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
-        double penalty = 0.;
-        for (int i = 0; i < size; ++i)
-            penalty += g(i, 0) * gradient(i, 0);
-        EXPECT_GT(penalty, 0.);
+}
+
+TEST(OnelabIntegration, GeometricDualEdgeIntegrals)
+{
+    using namespace sil::exterior;
+    Kokkos::View<double*, Kokkos::HostSpace> x("x", 4);
+    for (int i = 0; i < 4; ++i)
+        x(i) = i * i;
+    FormQuadrature3D<Kokkos::HostSpace> const edges(3, x, x, x);
+    Kokkos::View<double**, Kokkos::HostSpace> h("dual", edges.grid().size(), 1);
+    for (int q = 0; q < edges.size(); ++q)
+        reduce_dual_edges(h, edges.point(q), MapSample3D::Field {1., 2., 3.});
+    for (int axis = 0; axis < 3; ++axis) {
+        EXPECT_NEAR(h(edges.grid().row<2>(axis, 1, 1, 1), 0), 2. * (axis + 1), 1.e-13);
+        EXPECT_NEAR(h(edges.grid().row<2>(axis, 0, 0, 0), 0), .5 * (axis + 1), 1.e-13);
+    }
+}
+
+TEST(OnelabIntegration, MappedDualEdgesIncludeTransverseVariation)
+{
+    using namespace sil::exterior;
+    Kokkos::View<double*, Kokkos::HostSpace> x("x", 2);
+    x(1) = 1.;
+    MappedCell3D cell {};
+    for (int n = 0; n < 8; ++n) {
+        double const u = n & 1, v = (n >> 1) & 1, w = n >> 2;
+        cell.vertices[n] = {2. * u, u + 3. * v, 4. * w};
+    }
+    FormQuadrature3D<Kokkos::HostSpace> const rule(3, x, x, x, {}, {cell});
+    Kokkos::View<double**, Kokkos::HostSpace> h("dual", rule.grid().size(), 1);
+    // H = v² dx + 2 dy. An x-directed logical segment has tangent
+    // (2,1,0). The average over transverse offsets of v² equals 1/3.
+    for (int q = 0; q < rule.size(); ++q) {
+        double const v = rule.reference_point(q)[1];
+        reduce_dual_edges(h, rule.point(q), MapSample3D::Field {v * v, 2., 0.});
+    }
+    for (int side = 0; side < 2; ++side) {
+        EXPECT_NEAR(h(rule.grid().row<2>(0, side, 0, 0), 0), 4. / 3., 1.e-13);
+        EXPECT_NEAR(h(rule.grid().row<2>(1, 0, side, 0), 0), 3., 1.e-13);
+        EXPECT_NEAR(h(rule.grid().row<2>(2, 0, 0, side), 0), 0., 1.e-13);
     }
 }
 
@@ -610,8 +709,8 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
             MapSample3D::Field const f {.1, -.2, 1.3};
             auto const a = map.pushforward<1>(map.pullback<1>(f));
             auto const b = map.pushforward<2>(map.pullback<2>(f));
-            integrate_test_form(Faces {}, dual_faces, point, f);
-            integrate_test_form(Edges {}, dual_edges, point, f);
+            sil::feec::integrate_test_form(Faces {}, dual_faces, point, f);
+            sil::feec::integrate_test_form(Edges {}, dual_edges, point, f);
             auto const reconstructed = Edges {}(point, gradient);
             for (int a = 0; a < 3; ++a)
                 pairing += point.weight() * f[a] * reconstructed[a];

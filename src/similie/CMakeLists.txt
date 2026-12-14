@@ -3,6 +3,7 @@
 
 add_subdirectory(csr)
 add_subdirectory(exterior)
+add_subdirectory(feec)
 add_subdirectory(mesher)
 add_subdirectory(misc)
 add_subdirectory(domain_decomposition)

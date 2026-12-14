@@ -894,6 +894,13 @@ public:
         return true;
     }();
 
+    bool is_symmetric() const
+    {
+        if constexpr (requires { m_operator_model->is_symmetric(); })
+            return m_operator_model->is_symmetric();
+        return IS_SYMMETRIC;
+    }
+
     explicit StateDependentMatrixFreeLinOp(std::shared_ptr<gko::Executor const> exec)
         : base_type(std::move(exec))
         , m_exec_space()
@@ -1193,7 +1200,9 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
     auto iterations_criterion
             = gko::stop::Iteration::build().with_max_iters(settings.max_iterations).on(gko_exec);
     std::unique_ptr<gko::LinOpFactory> solver_factory;
-    bool const nonsymmetric_operator = [] {
+    bool const nonsymmetric_operator = [&] {
+        if constexpr (requires { operator_model.is_symmetric(); })
+            return !operator_model.is_symmetric();
         if constexpr (requires { OperatorModel::IS_SYMMETRIC; }) {
             return !OperatorModel::IS_SYMMETRIC;
         }

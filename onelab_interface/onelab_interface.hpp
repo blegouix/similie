@@ -163,6 +163,7 @@ struct SilproProblem
     SupportedPhysics physics;
     SupportedSolver solver;
     sil::basis_function::Reconstruction reconstruction;
+    sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation;
     int quadrature_points = 0;
     ScalarFieldWithPowerCouplingProblem scalar_field;
     PotentialFlowProblem potential_flow;
@@ -477,6 +478,15 @@ inline solvers::Criterion parse_solver_criterion(std::string const& value)
     throw std::runtime_error("unsupported solver criterion '" + value + "' in .silpro file");
 }
 
+inline sil::exterior::Formulation parse_formulation(std::string_view value)
+{
+    if (value == "StrongFormulation" || value == "0")
+        return sil::exterior::Formulation::StrongFormulation;
+    if (value == "FEEC" || value == "1")
+        return sil::exterior::Formulation::FEEC;
+    throw std::invalid_argument("Expected StrongFormulation or FEEC");
+}
+
 inline int quadrature_points(double value)
 {
     if (value != 0. && value != 2. && value != 3. && value != 4.)
@@ -498,6 +508,7 @@ inline SilproProblem parse_silpro_problem(std::filesystem::path const& file)
                     get_value_or(problem_section, "Solver", "MinimizeStrongFormulationResidual")),
             .reconstruction = sil::basis_function::reconstruction_method(parse_number<double>(
                     get_value_or(solver_section, "Reconstruction", "1"))),
+            .formulation = parse_formulation(get_value_or(solver_section, "Formulation", "StrongFormulation")),
             .quadrature_points = quadrature_points(parse_number<double>(
                     get_value_or(solver_section, "QuadraturePoints", "0"))),
             .scalar_field = {},
@@ -1231,6 +1242,16 @@ private:
 
         if (problem.physics != SupportedPhysics::ScalarFieldWithPowerCoupling) {
             publish_or_sync_number(
+                    problem_parameter_name("0Problem", "5Formulation"),
+                    "Formulation",
+                    "Choose geometric balances on dual cells or a Galerkin weak formulation.",
+                    static_cast<int>(problem.formulation),
+                    0.,
+                    1.,
+                    1.,
+                    std::vector<double> {0., 1.},
+                    std::map<double, std::string> {{0, "StrongFormulation"}, {1, "FEEC"}});
+            publish_or_sync_number(
                     problem_parameter_name("0Problem", "3Reconstruction"),
                     "Reconstruction",
                     "Reconstruction used by the discrete Hodge and material operators.",
@@ -1312,6 +1333,15 @@ private:
                         });
 
         if (problem.physics != SupportedPhysics::ScalarFieldWithPowerCoupling) {
+            double const formulation = get_first_number_value(
+                    problem_parameter_name("0Problem", "5Formulation"),
+                    static_cast<int>(problem.formulation));
+            if (formulation != 0. && formulation != 1.)
+                throw std::invalid_argument("Invalid ONELAB formulation");
+            problem.formulation
+                    = static_cast<sil::exterior::Formulation>(static_cast<int>(formulation));
+            if (char const* value = std::getenv("SIMILIE_FORMULATION"))
+                problem.formulation = detail::parse_formulation(value);
             problem.reconstruction
                     = sil::basis_function::reconstruction_method(get_first_number_value(
                             problem_parameter_name("0Problem", "3Reconstruction"),
@@ -1379,6 +1409,11 @@ private:
                 "Solver",
                 "Solver selected by the .silpro file.");
 
+        if (problem.physics != SupportedPhysics::ScalarFieldWithPowerCoupling)
+            client().sendInfo(
+                    problem.formulation == sil::exterior::Formulation::FEEC
+                            ? "SimiLie formulation=FEEC"
+                            : "SimiLie formulation=StrongFormulation");
         client().sendInfo(
                 "SimiLie reconstruction degree="
                 + std::to_string(sil::basis_function::degree(problem.reconstruction)));
@@ -1451,6 +1486,7 @@ private:
                     return read_required_integer_parameter(parameter_name);
                 });
         auto mutable_inputs = inputs;
+        mutable_inputs.formulation = problem.formulation;
         mutable_inputs.reconstruction = problem.reconstruction;
         mutable_inputs.quadrature_points = problem.quadrature_points;
         if (mutable_inputs.use_nonlinear_magnetic_material) {
@@ -1529,6 +1565,7 @@ private:
     {
         std::filesystem::path const mesh_file = export_input_mesh_from_gmsh();
         potential_flow_onelab::Inputs inputs;
+        inputs.formulation = problem.formulation;
         inputs.reconstruction = problem.reconstruction;
         inputs.velocity = read_number_parameter(
                                   problem.potential_flow.velocity_parameter,
@@ -1624,6 +1661,7 @@ private:
                 [&](std::string const& parameter_name) {
                     return read_required_integer_parameter(parameter_name);
                 });
+        inputs.formulation = problem.formulation;
         inputs.reconstruction = problem.reconstruction;
         std::filesystem::path const output_view_file
                 = mesh_file.parent_path() / "similie_elasticity_inputs.pos";
