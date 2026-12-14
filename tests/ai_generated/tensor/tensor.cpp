@@ -8,6 +8,7 @@
 #include <ddc/ddc.hpp>
 
 #include <gtest/gtest.h>
+#include <similie/misc/binomial_coefficient.hpp>
 #include <similie/tensor/external_domain_extrapolation_rule.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 #include <similie/tensor/tensor_with_extrapolation_rules.hpp>
@@ -65,6 +66,12 @@ using LorentzianSignIndex
 using LeviCivitaIndex = sil::tensor::TensorLeviCivitaIndex<Alpha, Beta, Gamma>;
 
 namespace {
+static_assert(sil::misc::binomial_coefficient(0, 0) == 1);
+static_assert(sil::misc::binomial_coefficient(3, 4) == 0);
+static_assert(sil::misc::binomial_coefficient(8, 8) == 1);
+static_assert(sil::misc::binomial_coefficient(8, 3) == 56);
+static_assert(sil::misc::binomial_coefficient(8, 5) == 56);
+
 struct SignedGridX
 {
     using continuous_dimension_type = X;
