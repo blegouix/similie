@@ -11,5 +11,6 @@ These pages explain the mathematical operators and how the library represents fi
 
 - \subpage tensor_module
 - \subpage exterior_module
+- \subpage basis_function_module
 - \subpage domain_decomposition
 - \subpage physics_module
