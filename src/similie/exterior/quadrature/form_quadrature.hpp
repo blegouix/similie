@@ -19,9 +19,12 @@ class FormQuadrature3D
     using Line = basis_function::FormBasisLine;
     Kokkos::View<Line*, MemorySpace> m_lines[3];
     Kokkos::View<MapSample3D*, MemorySpace> m_maps;
+    Kokkos::View<basis_function::FourierWeight*, MemorySpace> m_kernels[3];
     GridTopology3D m_topology;
+    std::array<bool, 3> m_periodic;
     int m_nx, m_ny, m_nz;
     int m_points;
+    int m_column_capacity = 3;
     std::array<double, 4> m_nodes {}, m_weights {}, m_lower {};
 
     template <int N>
@@ -60,22 +63,26 @@ public:
     };
     template <class Coordinates>
     FormQuadrature3D(
-            int order,
+            basis_function::TensorProductBasis<3> const& basis,
             Coordinates const& x,
             Coordinates const& y,
             Coordinates const& z,
             std::array<std::vector<bool>, 3> const& cuts = {},
             std::vector<MappedCell3D> const& geometry = {},
             GridTopology3D topology = GridTopology3D::Open,
-            int points_per_axis = 0)
+            int points_per_axis = 0,
+            std::array<bool, 3> periodic_axes = {})
         : m_topology(topology)
+        , m_periodic(periodic_axes)
         , m_nx(x.extent(0))
         , m_ny(y.extent(0))
         , m_nz(z.extent(0))
-        , m_points(points_per_axis == 0 ? order + 1 : points_per_axis)
+        , m_points(points_per_axis == 0 ? basis.quadrature_points() : points_per_axis)
     {
-        if (order < 1 || order > 3 || m_nx < 2 || m_ny < 2 || m_nz < 2)
+        if (m_nx < 2 || m_ny < 2 || m_nz < 2)
             throw std::invalid_argument("Invalid form reconstruction degree or grid dimensions");
+        if (grid().cylindrical() && m_periodic[0])
+            throw std::invalid_argument("The collapsed radial axis cannot be periodic");
         if (topology != GridTopology3D::Open && (geometry.empty() || m_nz < 5))
             throw std::invalid_argument(
                     "Cylindrical reconstruction requires mapped cells and at least four sectors");
@@ -106,20 +113,52 @@ public:
                 breaks.resize(cells);
                 breaks[1] = true;
             }
-            bool const periodic = axis == 2 && topology != GridTopology3D::Open;
-            auto const spans = periodic ? basis_function::periodic_spans(cells, order, breaks)
-                                        : basis_function::uniform_spans(cells, order, h, breaks);
+            bool const periodic = grid().periodic(axis);
+            bool const fourier = basis.axes[axis] == basis_function::Reconstruction::Fourier;
+            if (fourier && !periodic)
+                throw std::invalid_argument("Fourier factors require a periodic logical axis");
+            auto& kernel = m_kernels[axis];
+            int const order = basis_function::degree(basis.axes[axis]);
+            if (fourier) {
+                double const step = (h(cells) - h(0)) / cells;
+                for (int i = 0; i < cells; ++i)
+                    if (!(step > 0.) || std::abs(h(i + 1) - h(i) - step) > 1.e-10 * step)
+                        throw std::invalid_argument(
+                                "Fourier factors require uniform logical spacing");
+                // Material jumps change the constitutive law, never the period.
+                auto const weights = basis_function::fourier_weights(
+                        cells,
+                        step,
+                        {m_nodes.data(), static_cast<std::size_t>(m_points)});
+                kernel = Kokkos::View<
+                        basis_function::FourierWeight*,
+                        MemorySpace>("Fourier cardinal weights", weights.size());
+                auto mirror = Kokkos::create_mirror_view(kernel);
+                std::copy(weights.begin(), weights.end(), mirror.data());
+                Kokkos::deep_copy(kernel, mirror);
+            }
+            auto const spans = fourier    ? std::vector<basis_function::IndexedSpan> {}
+                               : periodic ? basis_function::periodic_spans(cells, order, breaks)
+                                          : basis_function::uniform_spans(cells, order, h, breaks);
+            m_column_capacity *= fourier ? cells : order + 1;
             auto& lines = m_lines[axis++];
             lines = Kokkos::View<Line*, MemorySpace>("form basis", m_points * cells);
             auto host = Kokkos::create_mirror_view(lines);
             for (int i = 0; i < cells; ++i) {
-                auto const& s = spans[i];
                 double const dx = h(i + 1) - h(i);
                 if (!(dx > 0.))
                     throw std::invalid_argument("Expected increasing logical coordinates");
                 widths[axis - 1].push_back(dx);
-                for (int q = 0; q < m_points; ++q)
-                    host(m_points * i + q) = Line::evaluate(s, i, dx, m_nodes[q]);
+                for (int q = 0; q < m_points; ++q) {
+                    Line& line = host(m_points * i + q);
+                    if (fourier) {
+                        line.first = i;
+                        line.width = dx;
+                        line.period = cells;
+                        line.kernel = kernel.data() + q * cells;
+                    } else
+                        line = Line::evaluate(spans[i], i, dx, m_nodes[q]);
+                }
             }
             Kokkos::deep_copy(lines, host);
         }
@@ -140,9 +179,17 @@ public:
             Kokkos::deep_copy(m_maps, host);
         }
     }
+    int global_capacity() const
+    {
+        return global(0) || global(1) || global(2) ? m_column_capacity : 0;
+    }
+    bool global(int axis) const
+    {
+        return m_kernels[axis].extent(0) != 0;
+    }
     KOKKOS_FUNCTION StructuredComplex3D grid() const
     {
-        return {m_nx, m_ny, m_nz, m_topology};
+        return {m_nx, m_ny, m_nz, m_topology, m_periodic};
     }
     KOKKOS_FUNCTION int points_per_cell() const
     {

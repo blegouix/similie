@@ -15,13 +15,38 @@ struct StructuredFormWeights
     using Field = MapSample3D::Field;
     static constexpr int dimension = 3;
 
+    // Index the edges in the boundary of the supported faces. A global
+    // line uses the canonical periodic index, including collapsed edges.
+    template <class Point>
+    KOKKOS_FUNCTION static int column_slot(Point const& point, int col)
+    {
+        int const node = col / 3;
+        int const coords[]
+                = {node % point.grid.nx,
+                   node / point.grid.nx % point.grid.ny,
+                   node / (point.grid.nx * point.grid.ny)};
+        int slot = 0;
+        for (int d = 2; d >= 0; --d) {
+            auto const& line = *point.line[d];
+            int offset = coords[d] - (line.period ? 0 : line.first);
+            if (!line.period && point.grid.periodic(d)) {
+                int const period = (d == 0   ? point.grid.nx
+                                    : d == 1 ? point.grid.ny
+                                             : point.grid.nz)
+                                   - 1;
+                offset = (offset + period) % period;
+            }
+            slot = slot * line.count(false) + offset;
+        }
+        return 3 * slot + col % 3;
+    }
     template <class Point, class Action>
     KOKKOS_FUNCTION static void for_each_weight(Point const& point, Action const& action)
     {
         for (int axis = 0; axis < 3; ++axis) {
             int count[3];
             for (int d = 0; d < 3; ++d)
-                count[d] = point.line[d]->degree + int(Degree == 1 ? axis != d : axis == d);
+                count[d] = point.line[d]->count(Degree == 1 ? axis == d : axis != d);
             for (int k = 0; k < count[2]; ++k)
                 for (int j = 0; j < count[1]; ++j)
                     for (int i = 0; i < count[0]; ++i) {

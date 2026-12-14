@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <array>
+
 #include <Kokkos_Core.hpp>
 
 namespace sil::exterior {
@@ -15,6 +17,12 @@ struct StructuredComplex3D
 {
     int nx, ny, nz;
     GridTopology3D topology;
+    std::array<bool, 3> periodic_axes {};
+
+    KOKKOS_FUNCTION bool periodic(int axis) const
+    {
+        return periodic_axes[axis] || (axis == 2 && cylindrical());
+    }
 
     KOKKOS_FUNCTION int size() const
     {
@@ -29,8 +37,13 @@ struct StructuredComplex3D
     KOKKOS_FUNCTION int row(int axis, int i, int j, int k) const
     {
         static_assert(Degree == 1 || Degree == 2);
-        if (cylindrical()) {
+        if (periodic(0))
+            i = (i + nx - 1) % (nx - 1);
+        if (periodic(1))
+            j = (j + ny - 1) % (ny - 1);
+        if (periodic(2))
             k = (k + nz - 1) % (nz - 1);
+        if (cylindrical()) {
             if (i == 0) {
                 if constexpr (Degree == 1) {
                     if (axis == 2)

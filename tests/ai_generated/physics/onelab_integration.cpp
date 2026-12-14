@@ -442,10 +442,17 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
     }
     Kokkos::deep_copy(state, a);
     Kokkos::deep_copy(direction, v);
+    using Method = sil::basis_function::Reconstruction;
+    using Basis = sil::basis_function::TensorProductBasis<3>;
     for (auto formulation :
          {sil::exterior::Formulation::StrongFormulation, sil::exterior::Formulation::FEEC})
-        for (int order : {1, 2, 3}) {
-            SCOPED_TRACE(order);
+        for (Basis const& order :
+             {Basis(1),
+              Basis(2),
+              Basis(3),
+              Basis({Method::Spline3, Method::Lagrange2, Method::Constant})}) {
+            SCOPED_TRACE(int(order.axes[0]));
+            SCOPED_TRACE(int(order.axes[1]));
             bool const galerkin = formulation == sil::exterior::Formulation::FEEC;
             SCOPED_TRACE(galerkin);
             Operator const
@@ -645,6 +652,43 @@ TEST(OnelabIntegration, FormQuadratureUsesDegreeOrExplicitPointCount)
                 std::invalid_argument);
 }
 
+TEST(OnelabIntegration, TensorProductDualFourierProjection)
+{
+    using namespace sil::exterior;
+    using Method = sil::basis_function::Reconstruction;
+    constexpr int n = 5;
+    constexpr double h = .3, omega = 2. * std::numbers::pi / n;
+    Kokkos::View<double*, Kokkos::HostSpace> x("line", n + 1);
+    for (int i = 0; i <= n; ++i)
+        x(i) = h * i;
+    sil::basis_function::TensorProductBasis<3> const mixed(
+            {Method::Fourier, Method::Fourier, Method::Lagrange2});
+    FormQuadrature3D<Kokkos::HostSpace> const
+            rule(mixed, x, x, x, {}, {}, GridTopology3D::Open, 0, {true, true, false});
+    Kokkos::View<double**, Kokkos::HostSpace> dual("dual", rule.grid().size(), 1);
+    for (int q = 0; q < rule.size(); ++q) {
+        auto const point = rule.point(q);
+        auto const xi = rule.reference_point(q);
+        double const value
+                = std::cos(omega * (point.i + xi[0])) * std::cos(omega * (point.j + xi[1]));
+        reduce_dual_edges(dual, point, MapSample3D::Field {value, value, value});
+    }
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+            double const average = 2. * std::sin(.5 * omega) / omega;
+            double const u = std::cos(omega * (i + .5)), v = std::cos(omega * (j + .5));
+            EXPECT_NEAR(
+                    dual(rule.grid().row<2>(0, i, j, 1), 0),
+                    h * average * std::cos(omega * i) * v,
+                    1.e-12);
+            EXPECT_NEAR(
+                    dual(rule.grid().row<2>(1, i, j, 1), 0),
+                    h * average * std::cos(omega * j) * u,
+                    1.e-12);
+            EXPECT_NEAR(dual(rule.grid().row<2>(2, i, j, 1), 0), h * u * v, 1.e-12);
+        }
+}
+
 TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
 {
     using namespace sil::exterior;
@@ -691,9 +735,23 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
                     gradient(3 * (i + nr * (j + ny * k)) + d, 0)
                             = potential(i + (d == 0), j + (d == 1), k + (d == 2))
                               - potential(i, j, k);
-    for (int order : {1, 2, 3}) {
-        SCOPED_TRACE(order);
-        Quadrature const basis(order, r, y, theta, {}, geometry, GridTopology3D::Cylindrical);
+    using Method = sil::basis_function::Reconstruction;
+    using Basis = sil::basis_function::TensorProductBasis<3>;
+    Basis const mixed({Method::Lagrange2, Method::Spline3, Method::Fourier});
+    EXPECT_THROW(Quadrature(mixed, r, y, theta), std::invalid_argument);
+    theta(2) += .1;
+    EXPECT_THROW(
+            Quadrature(mixed, r, y, theta, {}, geometry, GridTopology3D::Cylindrical),
+            std::invalid_argument);
+    theta(2) = 2;
+    for (Basis const& methods :
+         {Basis(1),
+          Basis(2),
+          Basis(3),
+          mixed,
+          Basis({Method::Spline3, Method::Spline3, Method::Fourier})}) {
+        SCOPED_TRACE(int(methods.axes[2]));
+        Quadrature const basis(methods, r, y, theta, {}, geometry, GridTopology3D::Cylindrical);
         auto const d = magnetostatics::detail::magnetostatics_local::potential_coboundary<
                 Kokkos::HostSpace>(basis.grid(), false);
         Kokkos::DefaultHostExecutionSpace const exec;
@@ -718,7 +776,22 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
             // hexahedra the lowest-order flux is exact in integral form.
             if (point.i == 0)
                 EXPECT_NEAR(Faces {}(point, axial)[1], 1., 1.e-12);
-            if (order == 1) {
+            if (basis.global(2)) {
+                auto const& line = *point.line[2];
+                double value = 0., gradient_value = 0., edge_value = 0.;
+                double const omega = 4. * std::numbers::pi / nt;
+                for (int l = 0; l < nt; ++l) {
+                    double const phase = omega * (point.k + l);
+                    value += line.value(l, false) * std::cos(phase);
+                    gradient_value += line.gradient(l) * std::cos(phase);
+                    edge_value += line.value(l, true) * (std::cos(phase + omega) - std::cos(phase));
+                }
+                double const phase = omega * (point.k + basis.reference_point(q)[2]);
+                EXPECT_NEAR(value, std::cos(phase), 1.e-12);
+                EXPECT_NEAR(gradient_value, -omega * std::sin(phase), 1.e-12);
+                EXPECT_NEAR(edge_value, gradient_value, 1.e-12);
+            }
+            if (methods.radius() == 1) {
                 flux += point.weight() * Faces {}(point, axial)[1];
                 cell_volume += point.weight();
                 if ((q + 1) % basis.points_per_cell() == 0) {
@@ -749,6 +822,51 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
         EXPECT_NEAR(weak, 0., 1.e-11);
         EXPECT_NEAR(direct, pairing, 1.e-11);
         EXPECT_NEAR(volume, nt * 9. * std::sin(2 * std::numbers::pi / nt), 1.e-11);
+    }
+    // Compare both reductions with their assembled tangents, including
+    // contributions across the seam and the diagonal used by Jacobi.
+    using namespace magnetostatics::detail::magnetostatics_local;
+    using Curve = similie::physics::magnetostatics::InterpolatedNonlinearBHCurve<4>;
+    using Hamiltonian = similie::physics::magnetostatics::NonlinearMagnetostaticsHamiltonian<Curve>;
+    using Equations = similie::physics::HamiltonEquations<Hamiltonian>;
+    Curve const
+            curve(std::array<double, 4> {0., .4, 1.3, 3.}, std::array<double, 4> {0., .5, 3., 10.});
+    Equations const equations {Hamiltonian(curve)};
+    using Exec = Kokkos::DefaultExecutionSpace;
+    using Operator = MagnetostaticsOperator3D<Exec::memory_space, Equations, PotentialCoboundary3D>;
+    auto const device = [](auto const& h) {
+        return Kokkos::create_mirror_view_and_copy(Exec::memory_space(), h);
+    };
+    auto const state = device(azimuth), direction = device(gradient);
+    for (auto formulation : {Formulation::StrongFormulation, Formulation::FEEC}) {
+        Operator const
+                op(equations,
+                   device(r),
+                   device(y),
+                   device(theta),
+                   0.,
+                   false,
+                   mixed,
+                   {},
+                   geometry,
+                   GridTopology3D::Cylindrical,
+                   2,
+                   formulation);
+        Kokkos::View<double**> tangent("mixed tangent", op.size(), 1);
+        apply_jacobian(Exec(), op, state, direction, tangent);
+        auto const jv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), tangent);
+        std::vector<double> product(op.size()), diagonal(op.size());
+        auto const matrix = op.assemble(state);
+        for (auto const& e : matrix.nonzeros) {
+            product[e.row] += e.value * gradient(e.column, 0);
+            if (e.row == e.column)
+                diagonal[e.row] += e.value;
+        }
+        auto const jacobi = op.assemble_diagonal(state);
+        for (auto const& e : jacobi.nonzeros) {
+            EXPECT_NEAR(e.value, diagonal[e.row], 1.e-10);
+            EXPECT_NEAR(product[e.row], jv(e.row, 0), 1.e-10);
+        }
     }
     geometry[0] = {};
     EXPECT_THROW(

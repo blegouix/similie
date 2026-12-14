@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <Kokkos_Core.hpp>
 
 namespace sil::exterior {
@@ -25,6 +27,7 @@ public:
 private:
     Kokkos::View<Entry**, Kokkos::LayoutLeft, MemorySpace> m_entries;
     Kokkos::View<int*, MemorySpace> m_counts;
+    int m_begin = 0;
 
     template <class Point, class Incidence, class Action>
     KOKKOS_FUNCTION static void compose(
@@ -32,7 +35,7 @@ private:
             Incidence const& incidence,
             Action const& action)
     {
-        Entry local[MaxColumns];
+        Entry local[MaxColumns] {};
         int count = 0;
         Weights::for_each_weight(point, [&](int row, Field const& weight) {
             incidence.for_each(row, [&](int col, double sign) {
@@ -56,7 +59,7 @@ public:
     template <class Quadrature, class Incidence>
     void build(Quadrature const& quadrature, Incidence const& incidence, int capacity)
     {
-        if (cached())
+        if (cached() || quadrature.global_capacity())
             return;
         m_counts = decltype(m_counts)("stencil counts", quadrature.size());
         m_entries = decltype(m_entries)(
@@ -76,6 +79,72 @@ public:
                     self.m_counts(q) = count;
                 });
     }
+    template <class Quadrature, class Incidence, class Action>
+    void for_each_batch(
+            Quadrature const& quadrature,
+            Incidence const& incidence,
+            Action const& action) const
+    {
+        int const capacity = quadrature.global_capacity();
+        if (!capacity) {
+            action(*this, 0, quadrature.size());
+            return;
+        }
+        // Keep the temporary column map and weights within 128 MiB.
+        int const batch
+                = std::max(1, int((128u << 20) / (capacity * (sizeof(Entry) + sizeof(int)))));
+        for (int begin = 0; begin < quadrature.size(); begin += batch) {
+            int const length = std::min(batch, quadrature.size() - begin);
+            QuadratureStencil stencil;
+            stencil.build_batch(quadrature, incidence, begin, length, capacity);
+            action(stencil, begin, length);
+        }
+    }
+
+    // A nonlocal factor can couple every plane of the grid. Compose in
+    // bounded batches and use a direct column index instead of a fixed
+    // thread-local list. Each thread owns one quadrature point.
+    template <class Quadrature, class Incidence>
+    void build_batch(
+            Quadrature const& quadrature,
+            Incidence const& incidence,
+            int begin,
+            int length,
+            int capacity)
+    {
+        m_begin = begin;
+        m_counts = decltype(m_counts)("batch counts", length);
+        m_entries = decltype(m_entries)(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "batch stencils"),
+                length,
+                capacity);
+        Kokkos::View<int**, Kokkos::LayoutLeft, MemorySpace>
+                indices("column positions", length, capacity);
+        auto const self = *this;
+        Kokkos::parallel_for(
+                "stage global basis",
+                Kokkos::RangePolicy<typename MemorySpace::execution_space>(0, length),
+                KOKKOS_LAMBDA(int q) {
+                    auto const point = quadrature.point(begin + q);
+                    int count = 0;
+                    Weights::for_each_weight(point, [&](int row, Field const& weight) {
+                        incidence.for_each(row, [&](int col, double sign) {
+                            int const slot = Weights::column_slot(point, col);
+                            KOKKOS_ASSERT(slot >= 0 && slot < capacity);
+                            int& index = indices(q, slot);
+                            if (!index) {
+                                self.m_entries(q, count) = {col, {}};
+                                index = ++count;
+                            }
+                            Entry& e = self.m_entries(q, index - 1);
+                            KOKKOS_ASSERT(e.row == col);
+                            for (int d = 0; d < Weights::dimension; ++d)
+                                e.weight[d] += sign * weight[d];
+                        });
+                    });
+                    self.m_counts(q) = count;
+                });
+    }
     KOKKOS_FUNCTION bool cached() const
     {
         return m_counts.extent(0) != 0;
@@ -86,11 +155,11 @@ public:
     }
     KOKKOS_FUNCTION int count(int q) const
     {
-        return m_counts(q);
+        return m_counts(q - m_begin);
     }
     KOKKOS_FUNCTION Entry const& entry(int q, int n) const
     {
-        return m_entries(q, n);
+        return m_entries(q - m_begin, n);
     }
 
     template <class Quadrature, class Incidence, class Action>

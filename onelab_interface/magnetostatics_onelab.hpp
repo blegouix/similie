@@ -62,6 +62,7 @@ struct Inputs
     sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation;
     sil::basis_function::Reconstruction reconstruction
             = sil::basis_function::Reconstruction::Lagrange1;
+    std::array<std::optional<sil::basis_function::Reconstruction>, 3> reconstruction_axes {};
     int quadrature_points = 0;
     double current_density_magnitude_x = 0.0;
     double current_density_magnitude_z = 0.0;
@@ -1336,7 +1337,7 @@ public:
             coord_view_type z_coords,
             double gauge_penalty,
             bool precompute_stencils = true,
-            int order = 1,
+            sil::basis_function::TensorProductBasis<3> const& basis = 1,
             std::array<std::vector<bool>, 3> const& cuts = {},
             std::vector<sil::exterior::MappedCell3D> const& geometry = {},
             sil::exterior::GridTopology3D topology = sil::exterior::GridTopology3D::Open,
@@ -1347,12 +1348,12 @@ public:
         , m_y_coords(y_coords)
         , m_z_coords(z_coords)
         , m_gauge_penalty(gauge_penalty)
-        , m_hodge(order, x_coords, y_coords, z_coords, cuts)
+        , m_hodge(basis, x_coords, y_coords, z_coords, cuts)
         , m_nx(x_coords.extent(0))
         , m_ny(y_coords.extent(0))
         , m_nz(z_coords.extent(0))
         , m_quadrature(
-                  order,
+                  basis,
                   x_coords,
                   y_coords,
                   z_coords,
@@ -1590,30 +1591,38 @@ public:
                                 factor * v * v);
                     }
                 });
-        Kokkos::parallel_for(
-                "magnetic diagonal",
-                m_quadrature.size(),
-                KOKKOS_LAMBDA(int q) {
-                    auto const jac = op.tangent(q, base);
-                    double const w = op.m_galerkin ? op.m_quadrature.point(q).weight() : 1.;
-                    op.m_stencil.for_each(
-                            q,
-                            op.m_quadrature,
-                            op.m_d,
-                            [&](typename Stencil::Entry const& e) {
-                                auto const accumulate = [&](int row, Field const& test) {
-                                    if (row != e.row)
-                                        return;
-                                    double v = 0.;
-                                    for (int i = 0; i < 3; ++i)
-                                        for (int j = 0; j < 3; ++j)
-                                            v += test[i] * jac[3 * i + j] * e.weight[j];
-                                    Kokkos::atomic_add(&values(row), w * v);
-                                };
-                                if (op.m_galerkin)
-                                    accumulate(e.row, e.weight);
-                                else
-                                    op.dual_rows(q, accumulate);
+        m_stencil.for_each_batch(
+                m_quadrature,
+                m_d,
+                [&](Stencil const& stencil, int begin, int length) {
+                    Kokkos::parallel_for(
+                            "magnetic diagonal",
+                            Kokkos::RangePolicy<
+                                    typename MemorySpace::execution_space>(begin, begin + length),
+                            KOKKOS_LAMBDA(int q) {
+                                auto const jac = op.tangent(q, base);
+                                double const w
+                                        = op.m_galerkin ? op.m_quadrature.point(q).weight() : 1.;
+                                stencil.for_each(
+                                        q,
+                                        op.m_quadrature,
+                                        op.m_d,
+                                        [&](typename Stencil::Entry const& e) {
+                                            auto const accumulate = [&](int row,
+                                                                        Field const& test) {
+                                                if (row != e.row)
+                                                    return;
+                                                double v = 0.;
+                                                for (int i = 0; i < 3; ++i)
+                                                    for (int j = 0; j < 3; ++j)
+                                                        v += test[i] * jac[3 * i + j] * e.weight[j];
+                                                Kokkos::atomic_add(&values(row), w * v);
+                                            };
+                                            if (op.m_galerkin)
+                                                accumulate(e.row, e.weight);
+                                            else
+                                                op.dual_rows(q, accumulate);
+                                        });
                             });
                 });
         auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), values);
@@ -1632,7 +1641,8 @@ public:
         auto const base = linearization(typename MemorySpace::execution_space(), state);
         int const radius = m_hodge.order;
         int const width = 2 * radius + 1;
-        int const slots = 3 * width * width * width;
+        int const depth = m_quadrature.global(2) ? m_nz - 1 : width;
+        int const slots = 3 * width * width * depth;
         int const nx = m_nx, ny = m_ny;
         Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace>
                 entries("magnetic tangent", size(), slots);
@@ -1644,11 +1654,11 @@ public:
             int const u = row / 3, v = col / 3;
             int const dx = v % nx - u % nx + radius, dy = v / nx % ny - u / nx % ny + radius;
             int dz = v / (nx * ny) - u / (nx * ny) + radius;
-            if (period && dz >= width)
+            if (period && dz >= depth)
                 dz -= period;
             if (period && dz < 0)
                 dz += period;
-            KOKKOS_ASSERT(dx >= 0 && dx < width && dy >= 0 && dy < width && dz >= 0 && dz < width);
+            KOKKOS_ASSERT(dx >= 0 && dx < width && dy >= 0 && dy < width && dz >= 0 && dz < depth);
             Kokkos::atomic_add(
                     &entries(row, 3 * (dx + width * (dy + width * dz)) + col % 3),
                     value);
@@ -1679,38 +1689,40 @@ public:
                     for (int i = 0; i < 9; ++i)
                         jac(q, i) = w * t[i];
                 });
-        int const nq = m_quadrature.size();
-        Kokkos::parallel_for(
-                "magnetic tangent assembly",
-                nq * op.m_stencil.capacity(),
-                KOKKOS_LAMBDA(int index) {
-                    int const q = index % nq, a = index / nq;
-                    if (a >= op.m_stencil.count(q))
-                        return;
-                    auto const& e = op.m_stencil.entry(q, a);
-                    if (!op.m_galerkin) {
-                        op.dual_rows(q, [&](int row, Field const& test) {
-                            double value = 0.;
-                            for (int i = 0; i < 3; ++i)
-                                for (int j = 0; j < 3; ++j)
-                                    value += test[i] * jac(q, 3 * i + j) * e.weight[j];
-                            add(row, e.row, value);
-                        });
-                        return;
-                    }
-                    std::array<double, 3> h {};
-                    for (int i = 0; i < 3; ++i)
-                        for (int j = 0; j < 3; ++j)
-                            h[j] += e.weight[i] * jac(q, 3 * i + j);
-                    for (int b = 0; b < op.m_stencil.count(q); ++b) {
-                        auto const& f = op.m_stencil.entry(q, b);
-                        if (f.row < e.row)
-                            continue;
-                        double v = 0.;
-                        for (int j = 0; j < 3; ++j)
-                            v += h[j] * f.weight[j];
-                        add(e.row, f.row, v);
-                    }
+        op.m_stencil
+                .for_each_batch(m_quadrature, m_d, [&](Stencil const& stencil, int begin, int nq) {
+                    Kokkos::parallel_for(
+                            "magnetic tangent assembly",
+                            nq * stencil.capacity(),
+                            KOKKOS_LAMBDA(int index) {
+                                int const q = begin + index % nq, a = index / nq;
+                                if (a >= stencil.count(q))
+                                    return;
+                                auto const& e = stencil.entry(q, a);
+                                if (!op.m_galerkin) {
+                                    op.dual_rows(q, [&](int row, Field const& test) {
+                                        double value = 0.;
+                                        for (int i = 0; i < 3; ++i)
+                                            for (int j = 0; j < 3; ++j)
+                                                value += test[i] * jac(q, 3 * i + j) * e.weight[j];
+                                        add(row, e.row, value);
+                                    });
+                                    return;
+                                }
+                                std::array<double, 3> h {};
+                                for (int i = 0; i < 3; ++i)
+                                    for (int j = 0; j < 3; ++j)
+                                        h[j] += e.weight[i] * jac(q, 3 * i + j);
+                                for (int b = 0; b < stencil.count(q); ++b) {
+                                    auto const& f = stencil.entry(q, b);
+                                    if (f.row < e.row)
+                                        continue;
+                                    double v = 0.;
+                                    for (int j = 0; j < 3; ++j)
+                                        v += h[j] * f.weight[j];
+                                    add(e.row, f.row, v);
+                                }
+                            });
                 });
         auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), entries);
         gko::matrix_data<double, gko::int32> matrix(gko::dim<2>(size(), size()));
@@ -3194,7 +3206,21 @@ Result run_on_hexahedral_grid(
     std::size_t const num_nodes = grid.nx() * grid.ny() * grid.nz();
     Kokkos::View<double**> rhs("similie_rhs", 3 * num_nodes, 1);
     Kokkos::View<double**> magnetic_vector_potential_view("similie_A", 3 * num_nodes, 1);
-    int const order = sil::basis_function::degree(inputs.reconstruction);
+    sil::basis_function::TensorProductBasis<3> basis_methods(1);
+    for (int axis = 0; axis < 3; ++axis)
+        basis_methods.axes[axis] = inputs.reconstruction_axes[axis].value_or(inputs.reconstruction);
+    std::string methods = "SimiLie 3D reconstruction (r, y, theta):";
+    for (auto method : basis_methods.axes)
+        methods += " "
+                   + std::string(
+                           std::
+                                   array {"cell-local-constant-form",
+                                          "lagrange-1",
+                                          "lagrange-2",
+                                          "splines-1",
+                                          "splines-3",
+                                          "fourier"}[static_cast<int>(method)]);
+    log_info(logger, methods);
     // Break the tensor basis at permeability jumps. Normal flux stays
     // continuous while the tangential induction may jump across a material.
     std::array<std::vector<bool>, 3> cuts;
@@ -3259,7 +3285,7 @@ Result run_on_hexahedral_grid(
     using Faces = sil::exterior::StructuredFormReconstruction<2>;
     using Edges = sil::exterior::StructuredFormReconstruction<1>;
     Quadrature const
-            basis(order,
+            basis(basis_methods,
                   x_coords_host,
                   y_coords_host,
                   z_coords_host,
@@ -3404,7 +3430,7 @@ Result run_on_hexahedral_grid(
                 z_coords,
                 solver_settings.vector_potential_gauge_penalty,
                 !solver_settings.use_matrix_free,
-                order,
+                basis_methods,
                 cuts,
                 geometry,
                 topology,
@@ -3451,14 +3477,15 @@ Result run_on_hexahedral_grid(
 
     auto magnetic_vector_potential_host = Kokkos::
             create_mirror_view_and_copy(Kokkos::HostSpace(), magnetic_vector_potential_view);
-    if (!grid.cylindrical && order == 3)
+    if (!grid.cylindrical && basis_methods.radius() == 3)
         sil::exterior::transform_edges(
                 magnetic_vector_potential_host,
                 x_coords_host,
                 y_coords_host,
                 z_coords_host,
                 false,
-                cuts);
+                cuts,
+                basis_methods);
     std::vector<double> magnetic_vector_potential(3 * grid.ordered_nodes.size(), 0.0);
     if (!grid.cylindrical)
         for (std::size_t k = 0; k < grid.nz(); ++k) {

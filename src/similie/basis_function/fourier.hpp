@@ -47,11 +47,24 @@ struct FourierBasis
     std::array<int, dimension> size;
 
     explicit FourierBasis(Mesh const& domain, std::array<bool, dimension> axes = {})
+        : FourierBasis(
+                  domain,
+                  axes,
+                  {double(ddc::coordinate(ddc::DiscreteElement<Grid>(domain.front())))...},
+                  {ddc::step<Grid>()...})
+    {
+    }
+    // Auxiliary logical meshes need no process-wide DDC coordinate registration.
+    FourierBasis(
+            Mesh const& domain,
+            std::array<bool, dimension> axes,
+            Vector const& start,
+            Vector const& step)
         : mesh(domain)
         , spectrum(ddc::fourier_mesh<FourierGrid<Grid>...>(domain, true))
         , integrated(axes)
-        , origin {double(ddc::coordinate(ddc::DiscreteElement<Grid>(domain.front())))...}
-        , spacing {ddc::step<Grid>()...}
+        , origin(start)
+        , spacing(step)
         , size {int(domain.template extent<Grid>())...}
     {
         static_assert(dimension > 0 && dimension <= 3);

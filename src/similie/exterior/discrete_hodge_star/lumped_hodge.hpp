@@ -18,12 +18,12 @@ struct LumpedHodge3D
 
     template <class Coordinates>
     LumpedHodge3D(
-            int degree,
+            basis_function::TensorProductBasis<3> const& basis,
             Coordinates const& x,
             Coordinates const& y,
             Coordinates const& z,
             std::array<std::vector<bool>, 3> const& cuts = {})
-        : order(degree)
+        : order(basis.radius())
     {
         if (order == 1)
             return;
@@ -31,7 +31,8 @@ struct LumpedHodge3D
         for (auto const& coords : {x, y, z}) {
             auto const h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), coords);
             int const cells = h.extent(0) - 1;
-            auto const spans = basis_function::uniform_spans(cells, degree, h, cuts[axis]);
+            auto const spans = basis_function::
+                    uniform_spans(cells, basis_function::degree(basis.axes[axis]), h, cuts[axis]);
             auto& mass = ratios[axis++];
             mass = Kokkos::View<double*, Kokkos::SharedSpace>("lumped_hodge", cells + 1);
             for (int i = 0; i < cells; ++i) {
@@ -72,13 +73,19 @@ void transform_edges(
         Coordinates const& y,
         Coordinates const& z,
         bool transpose,
-        std::array<std::vector<bool>, 3> const& cuts = {})
+        std::array<std::vector<bool>, 3> const& cuts = {},
+        basis_function::TensorProductBasis<3> const& basis = 3)
 {
     int const sizes[] = {int(x.extent(0)), int(y.extent(0)), int(z.extent(0))};
     int const total = sizes[0] * sizes[1] * sizes[2];
     int axis = 0, stride = 1;
     for (auto const& coords : {x, y, z}) {
         int const n = sizes[axis];
+        if (basis.axes[axis] != basis_function::Reconstruction::Spline3) {
+            stride *= n;
+            ++axis;
+            continue;
+        }
         auto const spans = basis_function::uniform_spans(n - 1, 3, coords, cuts[axis]);
         std::vector<std::array<double, 4>> vertex(n), edge(n);
         for (int i = 0; i < n; ++i) {

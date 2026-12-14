@@ -15,7 +15,7 @@
 #include "spline_line.hpp"
 
 namespace sil::basis_function {
-enum class Reconstruction { Constant, Lagrange1, Lagrange2, Spline1, Spline3 };
+enum class Reconstruction { Constant, Lagrange1, Lagrange2, Spline1, Spline3, Fourier };
 
 inline Reconstruction reconstruction_method(double value)
 {
@@ -43,6 +43,38 @@ KOKKOS_FUNCTION constexpr int degree(Reconstruction method)
 {
     return method == Reconstruction::Spline3 ? 3 : method == Reconstruction::Lagrange2 ? 2 : 1;
 }
+
+// A Fourier factor has global support. Only polynomial factors contribute
+// to the local stencil radius.
+template <std::size_t N>
+struct TensorProductBasis
+{
+    std::array<Reconstruction, N> axes;
+    TensorProductBasis(std::array<Reconstruction, N> const& methods) : axes(methods) {}
+    TensorProductBasis(int order)
+    {
+        if (order < 1 || order > 3)
+            throw std::invalid_argument("Invalid form reconstruction degree");
+        axes.fill(
+                order == 3   ? Reconstruction::Spline3
+                : order == 2 ? Reconstruction::Lagrange2
+                             : Reconstruction::Lagrange1);
+    }
+    int radius() const
+    {
+        int p = 1;
+        for (auto method : axes)
+            if (method != Reconstruction::Fourier)
+                p = std::max(p, degree(method));
+        return p;
+    }
+    int quadrature_points() const
+    {
+        return std::find(axes.begin(), axes.end(), Reconstruction::Fourier) != axes.end()
+                       ? 4
+                       : radius() + 1;
+    }
+};
 
 // A span indexes the active coefficients. Cubic splines advance by one
 // control point per knot interval. The first and last intervals each

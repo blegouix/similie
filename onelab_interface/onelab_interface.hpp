@@ -163,6 +163,7 @@ struct SilproProblem
     SupportedPhysics physics;
     SupportedSolver solver;
     sil::basis_function::Reconstruction reconstruction;
+    std::array<std::optional<sil::basis_function::Reconstruction>, 3> reconstruction_axes {};
     sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation;
     int quadrature_points = 0;
     ScalarFieldWithPowerCouplingProblem scalar_field;
@@ -494,6 +495,20 @@ inline int quadrature_points(double value)
     return static_cast<int>(value);
 }
 
+inline constexpr std::array<char const*, 3> axis_names
+        = {"ReconstructionR", "ReconstructionY", "ReconstructionTheta"};
+inline constexpr std::array<char const*, 3> axis_environment
+        = {"SIMILIE_RECONSTRUCTION_R", "SIMILIE_RECONSTRUCTION_Y", "SIMILIE_RECONSTRUCTION_THETA"};
+
+inline std::optional<sil::basis_function::Reconstruction> axis_method(double value)
+{
+    if (value == -1.)
+        return std::nullopt;
+    if (value == 5.)
+        return sil::basis_function::Reconstruction::Fourier;
+    return sil::basis_function::reconstruction_method(value);
+}
+
 inline SilproProblem parse_silpro_problem(std::filesystem::path const& file)
 {
     SilproSection const root = parse_silpro_tree(file);
@@ -757,6 +772,9 @@ inline SilproProblem parse_silpro_problem(std::filesystem::path const& file)
         }
     }
 
+    for (int d = 0; d < 3; ++d)
+        problem.reconstruction_axes[d] = axis_method(
+                parse_number<double>(get_value_or(solver_section, axis_names[d], "-1")));
     return problem;
 }
 
@@ -1279,10 +1297,39 @@ private:
 
         if (problem.physics == SupportedPhysics::LinearMagnetostatics
             || problem.physics == SupportedPhysics::NonLinearMagnetostatics) {
+            for (int d = 0; d < 3; ++d) {
+                std::vector<double> choices = {-1., 0., 1., 2., 3., 4.};
+                std::map<double, std::string> labels
+                        = {{-1, "Use global reconstruction"},
+                           {0, "Cell-local constant form"},
+                           {1, "Lagrange (degree 1)"},
+                           {2, "Lagrange (degree 2)"},
+                           {3, "Spline (degree 1)"},
+                           {4, "Spline (degree 3)"}};
+                if (d == 2) {
+                    choices.push_back(5.);
+                    labels.emplace(5, "Compatible Fourier (periodic)");
+                }
+                publish_or_sync_number(
+                        problem_parameter_name("0Problem", detail::axis_names[d]),
+                        d == 0   ? "3D reconstruction (r / x)"
+                        : d == 1 ? "3D reconstruction (axial y)"
+                                 : "3D reconstruction (theta / z)",
+                        "Basis on this logical axis of the 3D mesh.",
+                        problem.reconstruction_axes[d]
+                                ? static_cast<int>(*problem.reconstruction_axes[d])
+                                : -1,
+                        -1.,
+                        choices.back(),
+                        1.,
+                        choices,
+                        labels);
+            }
             publish_or_sync_number(
                     problem_parameter_name("0Problem", "4QuadraturePoints"),
                     "3D Gauss points per axis",
-                    "Automatic uses the reconstruction degree plus one. Fewer points reduce "
+                    "Automatic uses the largest degree plus one or four points with Fourier. Fewer "
+                    "points reduce "
                     "integration accuracy and cost.",
                     problem.quadrature_points,
                     0.,
@@ -1361,6 +1408,21 @@ private:
 
         if (problem.physics == SupportedPhysics::LinearMagnetostatics
             || problem.physics == SupportedPhysics::NonLinearMagnetostatics) {
+            for (int d = 0; d < 3; ++d) {
+                auto& method = problem.reconstruction_axes[d];
+                method = detail::axis_method(get_first_number_value(
+                        problem_parameter_name("0Problem", detail::axis_names[d]),
+                        method ? static_cast<int>(*method) : -1));
+                if (char const* value = std::getenv(detail::axis_environment[d])) {
+                    std::string_view const name(value);
+                    if (name == "inherit")
+                        method.reset();
+                    else
+                        method = name == "fourier"
+                                         ? sil::basis_function::Reconstruction::Fourier
+                                         : sil::basis_function::reconstruction_method(name);
+                }
+            }
             char const* points = std::getenv("SIMILIE_QUADRATURE_POINTS");
             problem.quadrature_points = detail::quadrature_points(
                     points ? detail::parse_number<double>(points)
@@ -1488,6 +1550,7 @@ private:
         auto mutable_inputs = inputs;
         mutable_inputs.formulation = problem.formulation;
         mutable_inputs.reconstruction = problem.reconstruction;
+        mutable_inputs.reconstruction_axes = problem.reconstruction_axes;
         mutable_inputs.quadrature_points = problem.quadrature_points;
         if (mutable_inputs.use_nonlinear_magnetic_material) {
             magnetostatics_onelab::detail::validate_nonlinear_bh_curve(
@@ -1553,10 +1616,10 @@ private:
                            << " Pa, Phi=" << result.diagnostic_flux_integral
                            << " Wb, I=" << result.diagnostic_current_integral
                            << " A, N=" << mutable_inputs.num_turns
-                           << ", Lz=" << mutable_inputs.length_z << " m, L="
-                           << result.inductance(mutable_inputs.num_turns)
-                           << " H, " << "integrated Tn=(" << result.diagnostic_traction_integral[0]
-                           << ", " << result.diagnostic_traction_integral[1] << ", "
+                           << ", Lz=" << mutable_inputs.length_z
+                           << " m, L=" << result.inductance(mutable_inputs.num_turns) << " H, "
+                           << "integrated Tn=(" << result.diagnostic_traction_integral[0] << ", "
+                           << result.diagnostic_traction_integral[1] << ", "
                            << result.diagnostic_traction_integral[2] << ")" << std::defaultfloat;
         client().sendInfo(diagnostics_stream.str());
     }

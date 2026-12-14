@@ -13,29 +13,41 @@ namespace sil::exterior {
 // Average line integrals over parallel, shifted dual grids. Each logical
 // segment uses the physical tangent of the map and the Gauss subinterval
 // assigned to that side. The same offsets in adjacent cells give continuous
-// paths across shared faces. No trial basis enters this reduction.
+// paths across shared faces. On a Fourier line, project onto the resolved
+// spectrum and integrate on the staggered dual grid instead.
 template <class Point, class Action>
 KOKKOS_FUNCTION void for_each_dual_edge(Point const& point, Action const& action)
 {
     for (int axis = 0; axis < 3; ++axis) {
-        for (int side = 0; side < 2; ++side) {
-            int const face = point.grid.template row<2>(
-                    axis,
-                    point.i + (axis == 0) * side,
-                    point.j + (axis == 1) * side,
-                    point.k + (axis == 2) * side);
-            if (face < 0)
-                continue;
-            double const fraction = side ? 1. - point.lower[axis] : point.lower[axis];
-            double const scale = fraction * point.line[axis]->width * point.reference_weight;
-            MapSample3D::Field weight {};
-            if (point.map) {
-                for (int d = 0; d < 3; ++d)
-                    weight[d] = scale * point.map->tangent[axis][d];
-            } else
-                weight[axis] = scale;
-            action(face, weight);
-        }
+        int count[3];
+        for (int d = 0; d < 3; ++d)
+            count[d] = point.line[d]->period ? point.line[d]->period : 1 + int(axis == d);
+        for (int k = 0; k < count[2]; ++k)
+            for (int j = 0; j < count[1]; ++j)
+                for (int i = 0; i < count[0]; ++i) {
+                    int const face
+                            = point.grid
+                                      .template row<2>(axis, point.i + i, point.j + j, point.k + k);
+                    if (face < 0)
+                        continue;
+                    int const local[] = {i, j, k};
+                    double scale = point.line[axis]->width * point.reference_weight;
+                    for (int d = 0; d < 3; ++d) {
+                        auto const& line = *point.line[d];
+                        if (line.period) {
+                            auto const& w = line.kernel[local[d] ? line.period - local[d] : 0];
+                            scale *= axis == d ? w.dual_edge : w.dual_node;
+                        } else if (axis == d)
+                            scale *= local[d] ? 1. - point.lower[d] : point.lower[d];
+                    }
+                    MapSample3D::Field weight {};
+                    if (point.map) {
+                        for (int d = 0; d < 3; ++d)
+                            weight[d] = scale * point.map->tangent[axis][d];
+                    } else
+                        weight[axis] = scale;
+                    action(face, weight);
+                }
     }
 }
 
