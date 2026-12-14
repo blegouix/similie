@@ -42,6 +42,7 @@
 #include <similie/physics/magnetostatics/magnetic_form_response.hpp>
 #include <similie/physics/magnetostatics/magnetostatics_quantities.hpp>
 #include <similie/physics/magnetostatics/nonlinear_magnetostatics.hpp>
+#include <similie/physics/magnetostatics/rounded_winding.hpp>
 #include <similie/solvers/minimize_strong_formulation_residual.hpp>
 
 #include <Kokkos_Core.hpp>
@@ -1240,7 +1241,9 @@ public:
             double gauge_penalty,
             bool precompute_stencils = true,
             int order = 1,
-            std::array<std::vector<bool>, 3> const& cuts = {})
+            std::array<std::vector<bool>, 3> const& cuts = {},
+            std::vector<sil::exterior::MappedCell3D> const& geometry = {},
+            sil::exterior::GridTopology3D topology = sil::exterior::GridTopology3D::Open)
         : m_equations(std::move(equations))
         , m_x_coords(x_coords)
         , m_y_coords(y_coords)
@@ -1250,8 +1253,11 @@ public:
         , m_nx(x_coords.extent(0))
         , m_ny(y_coords.extent(0))
         , m_nz(z_coords.extent(0))
-        , m_curl(order, x_coords, y_coords, z_coords, precompute_stencils, cuts)
+        , m_curl(order, x_coords, y_coords, z_coords, precompute_stencils, cuts, geometry, topology)
     {
+        if (topology == sil::exterior::GridTopology3D::Cylindrical)
+            throw std::invalid_argument(
+                    "Cylindrical magnetostatics requires the spanning-tree gauge");
         initialize_divergence();
     }
     void initialize_divergence()
@@ -1265,6 +1271,8 @@ public:
                 = decltype(m_codifferential_counts)("divergence counts", size() / 3);
         m_codifferential_weights
                 = decltype(m_codifferential_weights)("divergence weights", size() / 3);
+        if (m_curl.topology() == sil::exterior::GridTopology3D::CylindricalTreeGauge)
+            return;
         // Coulomb gauge: G^T M1 A at all vertices, squared in the
         // inverse lumped vertex mass. G is the oriented vertex-edge incidence.
         auto const op = *this;
@@ -1323,7 +1331,7 @@ public:
     KOKKOS_FUNCTION double diagonal(int row) const
     {
         int const node = row / 3, i = node % m_nx, j = node / m_nx % m_ny, k = node / (m_nx * m_ny);
-        return Curl::constrained(row % 3, i, j, k, m_nx, m_ny, m_nz) ? 1. : 0.;
+        return Curl::inactive(m_curl.topology(), row % 3, i, j, k, m_nx, m_ny, m_nz) ? 1. : 0.;
     }
 
     template <class View>
@@ -1477,13 +1485,16 @@ public:
         int const nx = m_nx, ny = m_ny;
         Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace>
                 entries("magnetic tangent", size(), slots);
+        int const period = m_curl.topology() == sil::exterior::GridTopology3D::Open ? 0 : m_nz - 1;
         auto const add = KOKKOS_LAMBDA(int row, int col, double value)
         {
             if (col < row || value == 0.)
                 return;
             int const u = row / 3, v = col / 3;
-            int const dx = v % nx - u % nx + radius, dy = v / nx % ny - u / nx % ny + radius,
-                      dz = v / (nx * ny) - u / (nx * ny) + radius;
+            int const dx = v % nx - u % nx + radius, dy = v / nx % ny - u / nx % ny + radius;
+            int dz = v / (nx * ny) - u / (nx * ny) + radius;
+            if (period && dz >= width)
+                dz -= period;
             KOKKOS_ASSERT(dx >= 0 && dx < width && dy >= 0 && dy < width && dz >= 0 && dz < width);
             Kokkos::atomic_add(
                     &entries(row, 3 * (dx + width * (dy + width * dz)) + col % 3),
@@ -1546,12 +1557,14 @@ public:
                 if (v == 0.)
                     continue;
                 int const offset = slot / 3;
-                int const col = 3
-                                        * (row / 3 + offset % width - radius
-                                           + nx
-                                                     * (offset / width % width - radius
-                                                        + ny * (offset / (width * width) - radius)))
-                                + slot % 3;
+                int col = 3
+                                  * (row / 3 + offset % width - radius
+                                     + nx
+                                               * (offset / width % width - radius
+                                                  + ny * (offset / (width * width) - radius)))
+                          + slot % 3;
+                if (period && offset / (width * width) < radius)
+                    col += 3 * period * nx * ny;
                 matrix.nonzeros.emplace_back(row, col, v);
                 if (row != col)
                     matrix.nonzeros.emplace_back(col, row, v);
@@ -2204,7 +2217,8 @@ void integrate_diagnostics(
         Inputs const& inputs,
         std::vector<CellInputFields> const& cell_inputs,
         std::vector<CellPostProcessFields> const& cell_outputs,
-        Result& result)
+        Result& result,
+        std::vector<sil::exterior::MappedCell3D> const& geometry = {})
 {
     using DDimX = magnetostatics_local::DDimX;
     using DDimY = magnetostatics_local::DDimY;
@@ -2278,13 +2292,29 @@ void integrate_diagnostics(
                         return grid.cell_index(i, j, k);
                 }();
                 int const tag = grid.ordered_cells[cell].physical_tag;
+                // Pull the diagnostic two-forms back to the logical faces.
+                double cross_section = 1., surface_scale = 1.;
+                double sample_x = grid.cell_center_x(i),
+                       sample_z = planar ? z_coords.front() : .5 * (z_coords[k] + z_coords[k + 1]);
+                if (!geometry.empty()) {
+                    auto const face_map = geometry
+                            [cell]({.5, 1., .5}, {1., grid.y_coords[j + 1] - grid.y_coords[j], 1.});
+                    sample_x = face_map.position[0];
+                    sample_z = face_map.position[2];
+                    surface_scale = face_map.cofactor[1][1];
+                    cross_section
+                            = -geometry
+                                       [cell]({.5, .5, 0.},
+                                              {1., grid.y_coords[j + 1] - grid.y_coords[j], 1.})
+                                               .cofactor[2][2];
+                }
                 ddc::DiscreteElement<DDimX, DDimY, DDimZ> const origin(i, j, k);
                 if (k == current_k && has_tag(inputs.positive_electrical_conductor_tags, tag)) {
                     current += Face(origin, ddc::DiscreteVector<DDimX, DDimY, DDimZ>(1, 1, 0));
                     forms(origin,
                           ddc::DiscreteElement<DiagnosticQuantity>(0),
                           forms.accessor().template access_element<X, Y>())
-                            = cell_inputs[cell].current_density[2];
+                            = cross_section * cell_inputs[cell].current_density[2];
                 }
                 if (!has_tag(inputs.diagnostic_region_tags, tag))
                     continue;
@@ -2311,7 +2341,7 @@ void integrate_diagnostics(
                     forms(upper,
                           ddc::DiscreteElement<DiagnosticQuantity>(quantity),
                           forms.accessor().template access_element<X, Z>())
-                            = -value;
+                            = -surface_scale * value;
                 };
                 set_density(1, cell_outputs[cell].magnetic_induction[1]);
                 set_density(2, 1.0);
@@ -2325,9 +2355,8 @@ void integrate_diagnostics(
                                 + traction[2] * traction[2]));
                 face_samples.push_back(
                         DiagnosticFaceSample {
-                                .x = grid.cell_center_x(i),
-                                .z
-                                = planar ? z_coords.front() : 0.5 * (z_coords[k] + z_coords[k + 1]),
+                                .x = sample_x,
+                                .z = sample_z,
                                 .measure = sil::exterior::integrate<ddc::TypeSeq<First, Second>>(
                                         sil::exterior::Form(
                                                 forms[ddc::DiscreteElement<DiagnosticQuantity>(2)]),
@@ -2538,7 +2567,7 @@ Result run_on_quadrilateral_grid(
             }
     }
     Kokkos::deep_copy(rhs, rhs_host);
-    log_info(logger, "SimiLie right-hand side assembled on rectilinear nodes");
+    log_info(logger, "SimiLie right-hand side assembled");
 
     using memory_space = typename Kokkos::DefaultExecutionSpace::memory_space;
     magnetostatics_local::scalar_tensor_alloc_type<memory_space> mu_alloc(
@@ -2795,13 +2824,17 @@ inline void write_results_view(
         throw std::runtime_error("failed to open output view file: " + output_view_file.string());
     }
 
+    if (grid.cylindrical)
+        stream << std::setprecision(16) << "// Cylindrical grid " << grid.nx() << " " << grid.ny()
+               << " " << grid.nz() << "\n";
     stream << "View \"SimiLie linear magnetostatics permeability\" {\n";
     for (std::size_t k = 0; k < grid.ncell_z(); ++k) {
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_input = cell_inputs[grid.cell_index(i, j, k)];
-                stream << "SP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_input.mu << "};\n";
+                auto const p = grid.center(i, j, k);
+                stream << "SP(" << p.x << "," << p.y << "," << p.z << "){" << cell_input.mu
+                       << "};\n";
             }
         }
     }
@@ -2812,10 +2845,10 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_input = cell_inputs[grid.cell_index(i, j, k)];
-                stream << "VP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_input.current_density[0] << ","
-                       << cell_input.current_density[1] << "," << cell_input.current_density[2]
-                       << "};\n";
+                auto const p = grid.center(i, j, k);
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << cell_input.current_density[0] << "," << cell_input.current_density[1]
+                       << "," << cell_input.current_density[2] << "};\n";
             }
         }
     }
@@ -2826,8 +2859,9 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_output = cell_outputs[grid.cell_index(i, j, k)];
-                stream << "VP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_output.magnetic_induction[0] << ","
+                auto const p = grid.center(i, j, k);
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << cell_output.magnetic_induction[0] << ","
                        << cell_output.magnetic_induction[1] << ","
                        << cell_output.magnetic_induction[2] << "};\n";
             }
@@ -2840,10 +2874,10 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_output = cell_outputs[grid.cell_index(i, j, k)];
-                stream << "VP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_output.magnetic_field[0] << ","
-                       << cell_output.magnetic_field[1] << "," << cell_output.magnetic_field[2]
-                       << "};\n";
+                auto const p = grid.center(i, j, k);
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << cell_output.magnetic_field[0] << "," << cell_output.magnetic_field[1]
+                       << "," << cell_output.magnetic_field[2] << "};\n";
             }
         }
     }
@@ -2855,9 +2889,9 @@ inline void write_results_view(
             for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
                 for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                     auto const& cell_output = cell_outputs[grid.cell_index(i, j, k)];
-                    stream << "SP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                           << grid.cell_center_z(k) << "){" << cell_output.maxwell_stress[component]
-                           << "};\n";
+                    auto const p = grid.center(i, j, k);
+                    stream << "SP(" << p.x << "," << p.y << "," << p.z << "){"
+                           << cell_output.maxwell_stress[component] << "};\n";
                 }
             }
         }
@@ -2875,10 +2909,10 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_output = cell_outputs[grid.cell_index(i, j, k)];
-                stream << "VP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_output.force_density[0] << ","
-                       << cell_output.force_density[1] << "," << cell_output.force_density[2]
-                       << "};\n";
+                auto const p = grid.center(i, j, k);
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << cell_output.force_density[0] << "," << cell_output.force_density[1] << ","
+                       << cell_output.force_density[2] << "};\n";
             }
         }
     }
@@ -2889,9 +2923,10 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ny(); ++j) {
             for (std::size_t i = 0; i < grid.nx(); ++i) {
                 std::size_t const node_index = grid.node_index(i, j, k);
-                stream << "VP(" << grid.x_coords[i] << "," << grid.y_coords[j] << ","
-                       << grid.z_coords[k] << "){" << magnetic_vector_potential[3 * node_index]
-                       << "," << magnetic_vector_potential[3 * node_index + 1] << ","
+                auto const& p = grid.ordered_nodes[node_index];
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << magnetic_vector_potential[3 * node_index] << ","
+                       << magnetic_vector_potential[3 * node_index + 1] << ","
                        << magnetic_vector_potential[3 * node_index + 2] << "};\n";
             }
         }
@@ -2912,14 +2947,16 @@ Result run_on_hexahedral_grid(
             = sil::onelab_interface::gmsh::build_structured_grid(mesh);
     log_info(
             logger,
-            "SimiLie structured rectilinear hexahedral mesh validated ("
-                    + std::to_string(grid.ordered_nodes.size())
+            std::string(
+                    grid.cylindrical ? "SimiLie cylindrical mesh validated ("
+                                     : "SimiLie structured rectilinear hexahedral mesh validated (")
+                    + std::to_string(mesh.nodes.size())
                     + " nodes, dimensions=" + std::to_string(grid.nx()) + "x"
                     + std::to_string(grid.ny()) + "x" + std::to_string(grid.nz()) + ")");
 
     Result result;
-    result.topology = "hexahedral";
-    result.node_count = grid.ordered_nodes.size();
+    result.topology = grid.cylindrical ? "cylindrical" : "hexahedral";
+    result.node_count = mesh.nodes.size();
     result.mesh_dimensions = {grid.nx(), grid.ny(), grid.nz()};
     result.num_cells = grid.ncell_x() * grid.ncell_y() * grid.ncell_z();
 
@@ -2988,29 +3025,81 @@ Result run_on_hexahedral_grid(
                 auto const& cell = cell_inputs_3d[grid.cell_index(i, j, k)];
                 for (int d = 0; d < 3; ++d) {
                     std::size_t const n = d == 0 ? i : d == 1 ? j : k;
-                    if (!n)
+                    if (!n && !(grid.cylindrical && d == 2))
                         continue;
-                    auto const& prev = cell_inputs_3d
-                            [grid.cell_index(i - (d == 0), j - (d == 1), k - (d == 2))];
+                    auto const& prev = cell_inputs_3d[grid.cell_index(
+                            i - (d == 0),
+                            j - (d == 1),
+                            d == 2 ? (k + cells[2] - 1) % cells[2] : k)];
                     if (cell.mu != prev.mu || cell.nonlinear_material != prev.nonlinear_material)
                         cuts[d][n] = true;
                 }
             }
+    std::vector<sil::exterior::MappedCell3D> geometry;
+    auto const topology = grid.cylindrical ? sil::exterior::GridTopology3D::CylindricalTreeGauge
+                                           : sil::exterior::GridTopology3D::Open;
+    physics::magnetostatics::RoundedWinding winding {};
+    if (grid.cylindrical) {
+        geometry.resize(result.num_cells);
+        double inner = std::numeric_limits<double>::max(), outer = 0., back = 0.,
+               bottom = grid.y_coords.back(), top = grid.y_coords.front();
+        for (std::size_t k = 0; k < cells[2]; ++k)
+            for (std::size_t j = 0; j < cells[1]; ++j)
+                for (std::size_t i = 0; i < cells[0]; ++i) {
+                    auto const index = grid.cell_index(i, j, k);
+                    for (int n = 0; n < 8; ++n) {
+                        auto const& p = grid.ordered_nodes[grid.node_index(
+                                i + (n & 1),
+                                j + ((n >> 1) & 1),
+                                k + (n >> 2))];
+                        geometry[index].vertices[n] = {p.x, p.y, p.z};
+                        if (has_tag(inputs.positive_electrical_conductor_tags,
+                                    grid.ordered_cells[index].physical_tag)) {
+                            inner = std::min(inner, std::abs(p.x));
+                            outer = std::max(outer, std::abs(p.x));
+                            back = std::max(back, std::abs(p.z));
+                            bottom = std::min(bottom, p.y);
+                            top = std::max(top, p.y);
+                        }
+                    }
+                }
+        if (!(outer > inner && top > bottom && back > 0.)
+            || inputs.current_density_magnitude_x != inputs.current_density_magnitude_z)
+            throw std::invalid_argument(
+                    "Rounded winding requires a tagged straight leg and equal x and z current "
+                    "magnitudes");
+        winding = {inner, back, outer - inner, bottom, top, inputs.current_density_magnitude_z};
+        for (std::size_t c = 0; c < geometry.size(); ++c)
+            cell_inputs_3d[c].current_density
+                    = winding.current(geometry[c]({.5, .5, .5}, {1., 1., 1.}).position);
+    }
+    using HostCurl = sil::exterior::CompatibleCurl3D<Kokkos::HostSpace>;
+    HostCurl const
+            basis(order,
+                  x_coords_host,
+                  y_coords_host,
+                  z_coords_host,
+                  false,
+                  cuts,
+                  geometry,
+                  topology);
     if (solver_settings.criterion != solvers::Criterion::PotentialTemporalDerivative) {
-        sil::exterior::CompatibleCurl3D<Kokkos::HostSpace> const
-                basis(order, x_coords_host, y_coords_host, z_coords_host, false, cuts);
         auto rhs_host = Kokkos::create_mirror_view(rhs);
         for (int q = 0; q < basis.size(); ++q) {
             auto const point = basis.point(q);
-            auto const& current
-                    = cell_inputs_3d[grid.cell_index(point.i, point.j, point.k)].current_density;
-            point.for_each_edge([&](auto const& edge) {
-                rhs_host(edge.row, 0) += point.weight() * edge.value * current[edge.row % 3];
-            });
+            auto add = [&](int row, double value) { rhs_host(row, 0) += value; };
+            if (point.map)
+                point.reduce_curl_source(winding.stream(point.map->position), add);
+            else
+                point.reduce_current(
+                        HostCurl::Field(
+                                cell_inputs_3d[grid.cell_index(point.i, point.j, point.k)]
+                                        .current_density),
+                        add);
         }
         Kokkos::deep_copy(rhs, rhs_host);
     }
-    log_info(logger, "SimiLie right-hand side assembled on rectilinear nodes");
+    log_info(logger, "SimiLie right-hand side assembled");
 
     auto const material_preparation_start = std::chrono::steady_clock::now();
     log_info(logger, "SimiLie starting 3D material field preparation");
@@ -3098,7 +3187,9 @@ Result run_on_hexahedral_grid(
                 solver_settings.vector_potential_gauge_penalty,
                 !solver_settings.use_matrix_free,
                 order,
-                cuts);
+                cuts,
+                geometry,
+                topology);
         auto const operator_setup_duration = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - operator_setup_start);
         log_info(
@@ -3140,7 +3231,7 @@ Result run_on_hexahedral_grid(
 
     auto magnetic_vector_potential_host = Kokkos::
             create_mirror_view_and_copy(Kokkos::HostSpace(), magnetic_vector_potential_view);
-    if (order == 3)
+    if (!grid.cylindrical && order == 3)
         sil::exterior::transform_edges(
                 magnetic_vector_potential_host,
                 x_coords_host,
@@ -3149,25 +3240,23 @@ Result run_on_hexahedral_grid(
                 false,
                 cuts);
     std::vector<double> magnetic_vector_potential(3 * grid.ordered_nodes.size(), 0.0);
-    for (std::size_t k = 0; k < grid.nz(); ++k) {
-        for (std::size_t j = 0; j < grid.ny(); ++j) {
-            for (std::size_t i = 0; i < grid.nx(); ++i) {
-                std::size_t const solver_node_index = i + grid.nx() * (j + grid.ny() * k);
-                std::size_t const grid_node_index = grid.node_index(i, j, k);
-                for (int component = 0; component < 3; ++component) {
-                    magnetic_vector_potential
-                            [3 * grid_node_index + static_cast<std::size_t>(component)]
-                            = magnetic_vector_potential_host(
-                                    3 * solver_node_index + static_cast<std::size_t>(component),
-                                    0);
+    if (!grid.cylindrical)
+        for (std::size_t k = 0; k < grid.nz(); ++k) {
+            for (std::size_t j = 0; j < grid.ny(); ++j) {
+                for (std::size_t i = 0; i < grid.nx(); ++i) {
+                    std::size_t const solver_node_index = i + grid.nx() * (j + grid.ny() * k);
+                    std::size_t const grid_node_index = grid.node_index(i, j, k);
+                    for (int component = 0; component < 3; ++component) {
+                        magnetic_vector_potential
+                                [3 * grid_node_index + static_cast<std::size_t>(component)]
+                                = magnetic_vector_potential_host(
+                                        3 * solver_node_index + static_cast<std::size_t>(component),
+                                        0);
+                    }
                 }
             }
         }
-    }
 
-    for (double value : magnetic_vector_potential) {
-        result.max_abs_potential = std::max(result.max_abs_potential, std::abs(value));
-    }
     log_info(logger, "SimiLie starting magnetostatics post-processing");
 
     auto const cell_domain = ddc::DiscreteDomain<
@@ -3184,6 +3273,65 @@ Result run_on_hexahedral_grid(
                     magnetostatics_local::DDimZ>(grid.ncell_x(), grid.ncell_y(), grid.ncell_z()));
     std::vector<CellPostProcessFields> cell_outputs(result.num_cells);
     auto fill_cell_outputs = [&](auto const& nonlinear_constitutive_law) {
+        if (grid.cylindrical) {
+            using namespace magnetostatics_local;
+            auto const response
+                    = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean();
+            std::vector<double> volume(result.num_cells);
+            std::map<std::size_t, std::array<double, 4>> potentials;
+            for (int q = 0; q < basis.size(); ++q) {
+                auto const point = basis.point(q);
+                auto const c = grid.cell_index(point.i, point.j, point.k);
+                auto const b = basis(q, magnetic_vector_potential_host);
+                auto const h
+                        = cell_inputs_3d[c].nonlinear_material
+                                  ? response.constitutive_field(
+                                            nonlinear_constitutive_law,
+                                            physics::magnetostatics::NonlinearMagneticState {b},
+                                            ddc::DiscreteElement<
+                                                    DDimX,
+                                                    DDimY,
+                                                    DDimZ>(point.i, point.j, point.k))
+                                  : response.field(b, 1. / cell_inputs_3d[c].mu);
+                auto const physical = point.reconstruct_potential(magnetic_vector_potential_host);
+                auto const u = HostCurl::Rule::point(q % HostCurl::Rule::size);
+                for (int n = 0; n < 8; ++n) {
+                    auto const tag = grid.ordered_nodes[grid.node_index(
+                                                                point.i + (n & 1),
+                                                                point.j + ((n >> 1) & 1),
+                                                                point.k + (n >> 2))]
+                                             .tag;
+                    double w = point.weight();
+                    for (int d = 0; d < 3; ++d)
+                        w *= n & (1 << d) ? u[d] : 1. - u[d];
+                    auto& sample = potentials[tag];
+                    for (int d = 0; d < 3; ++d)
+                        sample[d] += w * physical[d];
+                    sample[3] += w;
+                }
+                volume[c] += point.weight();
+                for (int d = 0; d < 3; ++d) {
+                    cell_outputs[c].magnetic_induction[d] += point.weight() * b[d];
+                    cell_outputs[c].magnetic_field[d] += point.weight() * h[d];
+                }
+            }
+            for (std::size_t c = 0; c < result.num_cells; ++c) {
+                auto& fields = cell_outputs[c];
+                for (int d = 0; d < 3; ++d) {
+                    fields.magnetic_induction[d] /= volume[c];
+                    fields.magnetic_field[d] /= volume[c];
+                }
+                fields = make_cell_post_process_fields(
+                        fields.magnetic_induction,
+                        fields.magnetic_field);
+            }
+            for (std::size_t i = 0; i < grid.ordered_nodes.size(); ++i) {
+                auto const& a = potentials.at(grid.ordered_nodes[i].tag);
+                for (int d = 0; d < 3; ++d)
+                    magnetic_vector_potential[3 * i + d] = a[d] / a[3];
+            }
+            return;
+        }
         auto node_value
                 = [&](std::size_t node_i, std::size_t node_j, std::size_t node_k, int component) {
                       return magnetic_vector_potential
@@ -3257,6 +3405,9 @@ Result run_on_hexahedral_grid(
                                 std::array<double, 2> {0.0, 1.0}));
         fill_cell_outputs(dummy_nonlinear_constitutive_law);
     }
+    for (double value : magnetic_vector_potential) {
+        result.max_abs_potential = std::max(result.max_abs_potential, std::abs(value));
+    }
     for (CellPostProcessFields const& cell_output : cell_outputs) {
         for (double value : cell_output.magnetic_induction) {
             result.max_abs_induction = std::max(result.max_abs_induction, std::abs(value));
@@ -3265,8 +3416,23 @@ Result run_on_hexahedral_grid(
             result.max_abs_field = std::max(result.max_abs_field, std::abs(value));
         }
     }
-    fill_force_density_on_hexahedral_grid(grid, cell_outputs);
-    integrate_diagnostics(grid, inputs, cell_inputs_3d, cell_outputs, result);
+    if (grid.cylindrical) {
+        for (std::size_t k = 0; k < cells[2]; ++k)
+            for (std::size_t j = 0; j < cells[1]; ++j)
+                for (std::size_t i = 0; i < cells[0]; ++i) {
+                    auto const c = grid.cell_index(i, j, k);
+                    cell_outputs[c].force_density = sil::exterior::cylindrical_divergence(
+                            geometry[c],
+                            {i, j, k},
+                            {cells[0], cells[1], cells[2]},
+                            [&](auto const& index) -> auto const& {
+                                return cell_outputs[grid.cell_index(index[0], index[1], index[2])]
+                                        .maxwell_stress;
+                            });
+                }
+    } else
+        fill_force_density_on_hexahedral_grid(grid, cell_outputs);
+    integrate_diagnostics(grid, inputs, cell_inputs_3d, cell_outputs, result, geometry);
 
     write_results_view(
             output_view_file,

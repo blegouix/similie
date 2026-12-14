@@ -254,8 +254,8 @@ Formulation {
         In DomainC ; Jacobian Vol ; Integration II ; }
       GlobalTerm { [ Dof{I}*SymmetryFactor, {U} ] ; In Surf_elec ; }
 
-      Galerkin { [ -js0[], {a} ] ;
-        In DomainS ; Jacobian Vol ; Integration II ; }
+      Galerkin { [ -II*IA[]*NbWires[]/SurfCoil[]*stream[], {d a} ] ;
+        In Domain ; Jacobian Vol ; Integration II ; }
 
       If(Flag_GaugeType==COULOMB_GAUGE)
         Galerkin { [ Dof{a}, {d xi} ] ;
@@ -348,8 +348,8 @@ PostProcessing {
       }
 
       { Name Flux ; Value {
-          Integral { [ SymmetryFactor*vDir[]*NbWires[]/SurfCoil[]*{a} ] ;
-            In Inds  ; Jacobian Vol ; Integration II ; }
+          Integral { [ SymmetryFactor*stream[]*NbWires[]/SurfCoil[]*{d a} ] ;
+            In Domain ; Jacobian Vol ; Integration II ; }
         }
       }
 
@@ -376,21 +376,21 @@ PostProcessing {
 
 //-----------------------------------------------------------------------------------------------
  PostOperation Get_LocalFields UsingPost MagStaDyn_av_js0_3D {
-   Print[ js, OnElementsOf DomainS, File StrCat[Dir, "js", ExtGmsh], LastTimeStepOnly ] ;
-   Print[ a, OnElementsOf Domain, File StrCat[Dir, "a", ExtGmsh], LastTimeStepOnly ] ;
+   Print[ js, OnElementsOf DomainS, Depth 0, File StrCat[Dir, "js", ExtGmsh], LastTimeStepOnly ] ;
+   Print[ a, OnElementsOf Domain, Depth 0, File StrCat[Dir, "a", ExtGmsh], LastTimeStepOnly ] ;
 
    If(Flag_GaugeType==COULOMB_GAUGE)
-     Print[ xi, OnElementsOf Domain, File StrCat[Dir, "xi",ExtGmsh ], LastTimeStepOnly ] ;
+     Print[ xi, OnElementsOf Domain, Depth 0, File StrCat[Dir, "xi",ExtGmsh ], LastTimeStepOnly ] ;
    EndIf
-   Print[ b, OnElementsOf Domain, File StrCat[Dir,"b",ExtGmsh], LastTimeStepOnly ] ;
+   Print[ b, OnElementsOf Domain, Depth 0, File StrCat[Dir,"b",ExtGmsh], LastTimeStepOnly ] ;
 
    If(Flag_ConductingCore)
-     Print[ j, OnElementsOf DomainC, File StrCat[Dir,"j",ExtGmsh], LastTimeStepOnly ] ;
+     Print[ j, OnElementsOf DomainC, Depth 0, File StrCat[Dir,"j",ExtGmsh], LastTimeStepOnly ] ;
    EndIf
  }
 
  PostOperation Get_GlobalQuantities UsingPost MagStaDyn_av_js0_3D {
-   Print[ Flux[DomainS], OnGlobal, Format TimeTable,
+   Print[ Flux[Domain], OnGlobal, Format TimeTable,
      File > StrCat[Dir,"Flux",ExtGnuplot], LastTimeStepOnly, Store 11,
      SendToServer StrCat[po,"40Flux [Wb]"],  Color "LightYellow" ];
 

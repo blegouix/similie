@@ -514,3 +514,114 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
         EXPECT_GT(penalty, 0.);
     }
 }
+
+TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
+{
+    using namespace sil::exterior;
+    using Curl = CompatibleCurl3D<Kokkos::HostSpace>;
+    constexpr int nr = 4, ny = 3, nt = 8;
+    Kokkos::View<double*, Kokkos::HostSpace> r("r", nr), y("y", ny), theta("theta", nt + 1);
+    for (int i = 0; i < nr; ++i)
+        r(i) = i;
+    for (int i = 0; i < ny; ++i)
+        y(i) = i;
+    for (int i = 0; i <= nt; ++i)
+        theta(i) = i;
+    std::vector<MappedCell3D> geometry;
+    for (int k = 0; k < nt; ++k)
+        for (int j = 0; j < ny - 1; ++j)
+            for (int i = 0; i < nr - 1; ++i) {
+                MappedCell3D cell {};
+                for (int n = 0; n < 8; ++n) {
+                    double const a = 2 * std::numbers::pi * (k + (n >> 2)) / nt;
+                    double const radius = i + (n & 1);
+                    cell.vertices[n]
+                            = {radius * std::cos(a),
+                               double(j + ((n >> 1) & 1)),
+                               radius * std::sin(a)};
+                }
+                geometry.push_back(cell);
+            }
+    Kokkos::View<double**, Kokkos::HostSpace> gradient("gradient", 3 * nr * ny * (nt + 1), 1);
+    // A = (z,0,-x)/2 has curl (0,1,0). Its only nonzero edge
+    // integrals lie on chords of the angular rings.
+    Kokkos::View<double**, Kokkos::HostSpace> azimuth("azimuth", gradient.extent(0), 1);
+    for (int k = 0; k < nt; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nr; ++i)
+                azimuth(3 * (i + nr * (j + ny * k)) + 2, 0)
+                        = -.5 * i * i * std::sin(2 * std::numbers::pi / nt);
+    auto potential = [](int i, int j, int k) { return std::sin(i + j + .3 * i * (k % nt)); };
+    for (int k = 0; k < nt; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nr; ++i)
+                for (int d = 0; d < 3; ++d)
+                    gradient(3 * (i + nr * (j + ny * k)) + d, 0)
+                            = potential(i + (d == 0), j + (d == 1), k + (d == 2))
+                              - potential(i, j, k);
+    for (int order : {1, 2, 3}) {
+        SCOPED_TRACE(order);
+        Curl const basis(order, r, y, theta, false, {}, geometry, GridTopology3D::Cylindrical);
+        double volume = 0., flux = 0., cell_volume = 0.;
+        for (int q = 0; q < basis.size(); ++q) {
+            auto const point = basis.point(q);
+            auto const& map = *point.map;
+            volume += point.weight();
+            Curl::Field const f {.1, -.2, 1.3};
+            auto const a = map.pushforward<1>(map.pullback<1>(f));
+            auto const b = map.pushforward<2>(map.pullback<2>(f));
+            double weak = 0., direct = 0.;
+            point.reduce_curl_source(f, [&](int row, double w) { weak += w * gradient(row, 0); });
+            point.reduce_current(f, [&](int row, double w) { direct += w * gradient(row, 0); });
+            EXPECT_NEAR(weak, 0., 1.e-12);
+            auto const reconstructed = point.reconstruct_potential(gradient);
+            double pairing = 0.;
+            for (int d = 0; d < 3; ++d)
+                pairing += f[d] * reconstructed[d];
+            EXPECT_NEAR(direct, point.weight() * pairing, 1.e-12);
+            // The fan has a constant physical curl. On non-affine
+            // hexahedra the lowest-order flux is exact in integral form.
+            if (point.i == 0)
+                EXPECT_NEAR(basis(q, azimuth)[1], 1., 1.e-12);
+            if (order == 1) {
+                flux += point.weight() * basis(q, azimuth)[1];
+                cell_volume += point.weight();
+                if ((q + 1) % Curl::Rule::size == 0) {
+                    EXPECT_NEAR(flux, cell_volume, 1.e-12);
+                    flux = 0.;
+                    cell_volume = 0.;
+                }
+            }
+            EXPECT_NEAR(map.metric(1, 1), 1., 1.e-12);
+            auto const curl = basis(q, gradient);
+            for (int d = 0; d < 3; ++d) {
+                EXPECT_NEAR(a[d], f[d], 1.e-12);
+                EXPECT_NEAR(b[d], f[d], 1.e-12);
+                EXPECT_NEAR(curl[d], 0., 1.e-11);
+            }
+            EXPECT_NEAR(map.pushforward<3>(map.pullback<3>(1.)), 1., 1.e-12);
+        }
+        EXPECT_NEAR(volume, nt * 9. * std::sin(2 * std::numbers::pi / nt), 1.e-11);
+    }
+    geometry[0] = {};
+    EXPECT_THROW(
+            Curl(1, r, y, theta, false, {}, geometry, GridTopology3D::Cylindrical),
+            std::invalid_argument);
+}
+
+TEST(OnelabIntegration, RoundedWindingCurrentIsCurlOfStream)
+{
+    similie::physics::magnetostatics::RoundedWinding const coil {2., 3., 1., -1., 1., 5.};
+    for (double x : {-2.4, 0., 2.4})
+        for (double z : {-3.4, 0., 3.4}) {
+            auto const j = coil.current({x, 0., z});
+            double const h = 1.e-6;
+            auto stream = [&](double u, double v) { return coil.stream({u, 0., v})[1]; };
+            EXPECT_NEAR(j[0], (stream(x, z - h) - stream(x, z + h)) / (2 * h), 1.e-8);
+            EXPECT_NEAR(j[2], (stream(x + h, z) - stream(x - h, z)) / (2 * h), 1.e-8);
+        }
+    EXPECT_DOUBLE_EQ(coil.current({-2.5, 0., 0.})[2], 5.);
+    EXPECT_DOUBLE_EQ(coil.current({2.8, 0., 3.8})[0], 0.);
+    EXPECT_DOUBLE_EQ(coil.stream({0., 0., 0.})[1], 5.);
+    EXPECT_DOUBLE_EQ(coil.stream({0., 1.1, 0.})[1], 0.);
+}

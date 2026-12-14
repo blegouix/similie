@@ -79,6 +79,8 @@ struct Span
 
     double parameter(int cell, double fraction) const
     {
+        if (intervals < 0)
+            return fraction;
         if (!intervals)
             return (cell - first + fraction) / degree;
         auto const point = [&](int i) {
@@ -107,6 +109,8 @@ struct Span
             return w;
         }
         w = cardinal_weights(t);
+        if (intervals < 0)
+            return w;
         // Dual of the end control conversion in greville_line_builder.
         // Clamping makes the first and last coefficients the traces.
         auto clamp = [&](std::array<double, 4>& a) {
@@ -197,6 +201,35 @@ std::vector<IndexedSpan> uniform_spans(
         } else
             std::fill_n(result.begin() + first, p, IndexedSpan {{first, p}, index});
         first += p;
+    }
+    return result;
+}
+
+// A smooth periodic cubic uses the four cardinal weights. At material
+// interfaces rotate the line to a cut and retain the shared end trace.
+// Consumers wrap the resulting support indices modulo the cell count.
+inline std::vector<IndexedSpan> periodic_spans(
+        int cells,
+        int order,
+        std::vector<bool> const& cuts = {})
+{
+    if (cells < order + 1 || (!cuts.empty() && cuts.size() != static_cast<std::size_t>(cells)))
+        throw std::invalid_argument("Invalid periodic span domain");
+    auto const cut = std::find(cuts.begin(), cuts.end(), true);
+    std::vector<IndexedSpan> result(cells);
+    if (order == 3 && cut == cuts.end()) {
+        for (int i = 0; i < cells; ++i)
+            result[i] = {{i - 1, 3, 0, -1}, i};
+        return result;
+    }
+    int const offset = cut == cuts.end() ? 0 : cut - cuts.begin();
+    std::vector<bool> rotated = cuts;
+    std::rotate(rotated.begin(), rotated.begin() + offset, rotated.end());
+    auto const spans = uniform_spans(cells, order, [](int i) { return double(i); }, rotated);
+    for (int i = 0; i < cells; ++i) {
+        int const cell = (i + offset) % cells;
+        result[cell] = spans[i];
+        result[cell].first += cell - i;
     }
     return result;
 }

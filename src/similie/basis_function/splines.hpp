@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -56,6 +57,7 @@ class SplineBuilder : public ddc::SplineBuilder<Exec, Space, Basis, Grid, Lower,
     struct Cache
     {
         std::once_flag initialized;
+        int offset = 0;
         std::unique_ptr<ddc::detail::SplinesLinearProblem<Exec>> matrix;
     };
     std::unique_ptr<Cache> m_cache = std::make_unique<Cache>();
@@ -63,16 +65,32 @@ class SplineBuilder : public ddc::SplineBuilder<Exec, Space, Basis, Grid, Lower,
     void initialize_adjoint() const
     {
         auto const grid = this->interpolation_domain();
-        auto matrix = ddc::detail::SplinesLinearProblemMaker::make_new_band<
-                Exec>(grid.size(), Basis::degree(), Basis::degree(), false);
+        using Maker = ddc::detail::SplinesLinearProblemMaker;
+        auto matrix = Basis::is_periodic()
+                              ? Maker::make_new_periodic_band_matrix<
+                                        Exec>(grid.size(), Basis::degree(), Basis::degree(), false)
+                              : Maker::make_new_band<
+                                        Exec>(grid.size(), Basis::degree(), Basis::degree(), false);
         for (std::size_t i = 0; i < grid.size(); ++i) {
             std::array<ddc::Real, Basis::degree() + 1> weights;
             auto const first = ddc::discrete_space<Basis>().eval_basis(
                     Kokkos::mdspan<ddc::Real, Kokkos::extents<std::size_t, Basis::degree() + 1>>(
                             weights.data()),
                     ddc::coordinate(grid[i]));
+            // Rotate the periodic unknowns so the peak basis function
+            // of the first sample lies on the diagonal of the cyclic band.
+            if constexpr (Basis::is_periodic()) {
+                if (i == 0)
+                    m_cache->offset = (first.uid()
+                                       + (std::max_element(weights.begin(), weights.end())
+                                          - weights.begin()))
+                                      % grid.size();
+            }
             for (std::size_t j = 0; j < weights.size(); ++j)
-                matrix->set_element(i, first.uid() + j, weights[j]);
+                matrix->set_element(
+                        i,
+                        (first.uid() + j + grid.size() - m_cache->offset) % grid.size(),
+                        weights[j]);
         }
         matrix->setup_solver();
         m_cache->matrix = std::move(matrix);
@@ -91,7 +109,10 @@ public:
                     typename Base::template batched_spline_domain_type<Domain>,
                     CoeffLayout,
                     Space> coefficients) const
-        requires(Lower == SplineBuilderClosure::GREVILLE && Upper == SplineBuilderClosure::GREVILLE)
+        requires(
+                Basis::is_periodic()
+                || (Lower == SplineBuilderClosure::GREVILLE
+                    && Upper == SplineBuilderClosure::GREVILLE))
     {
         if (ddc::DiscreteDomain<Grid>(samples.domain()) != this->interpolation_domain()
             || coefficients.domain() != this->batched_spline_domain(samples.domain()))
@@ -105,16 +126,28 @@ public:
                                            ddc::DiscreteDomain<Dims...> const& lines,
                                            ddc::DiscreteDomain<Basis> const& basis) {
             return ddc::DiscreteDomain<Basis, Dims...>(basis, lines);
-        }(batch, this->spline_domain());
+        }(batch, this->spline_domain().take_first(ddc::DiscreteVector<Basis>(grid.size())));
         ddc::Chunk
                 storage(packed_domain,
                         ddc::KokkosAllocator<ddc::Real, typename Exec::memory_space>());
         auto const rhs = storage.span_view();
+        int const offset = m_cache->offset;
         ddc::parallel_for_each(
                 Exec(),
                 packed_domain,
                 KOKKOS_LAMBDA(typename decltype(packed_domain)::discrete_element_type i) {
-                    rhs(i) = coefficients(i);
+                    if (Basis::is_periodic()) {
+                        // DDC duplicates the first degree coefficients at the
+                        // far end. Their cotangents add before the transpose solve.
+                        int const row = ddc::DiscreteElement<Basis>(i).uid();
+                        int const j = (row + offset) % grid.size();
+                        auto const sample = i + ddc::DiscreteVector<Basis>(j - row);
+                        rhs(i) = coefficients(sample);
+                        if (j < int(Basis::degree()))
+                            rhs(i) += coefficients(
+                                    sample + ddc::DiscreteVector<Basis>(grid.size()));
+                    } else
+                        rhs(i) = coefficients(i);
                 });
         typename ddc::detail::SplinesLinearProblem<Exec>::MultiRHS const
                 columns(rhs.data_handle(), grid.size(), batch.size());
@@ -167,8 +200,18 @@ class SplineBuilderND<
 {
     static_assert(sizeof...(Basis) == sizeof...(Grid) && sizeof...(Basis) > 0);
     static_assert(
-            Lower == SplineBuilderClosure::GREVILLE && Upper == SplineBuilderClosure::GREVILLE);
-    std::tuple<SplineBuilder<Exec, Space, Basis, Grid, Lower, Upper, Solver>...> m_lines;
+            (Lower == SplineBuilderClosure::GREVILLE && Upper == SplineBuilderClosure::GREVILLE)
+            || (Lower == SplineBuilderClosure::PERIODIC && Upper == SplineBuilderClosure::PERIODIC
+                && (Basis::is_periodic() && ...)));
+    std::tuple<SplineBuilder<
+            Exec,
+            Space,
+            Basis,
+            Grid,
+            Basis::is_periodic() ? SplineBuilderClosure::PERIODIC : Lower,
+            Basis::is_periodic() ? SplineBuilderClosure::PERIODIC : Upper,
+            Solver>...>
+            m_lines;
 
     template <std::size_t I, class Domain>
     auto domain_after(Domain const& domain) const

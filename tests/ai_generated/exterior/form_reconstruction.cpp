@@ -414,6 +414,29 @@ void check_reference_adjoint(ddc::DiscreteDomain<Grids...> const& grid)
     EXPECT_NEAR(forward, reverse, 1.e-11);
 }
 
+TEST(ReferenceCellReconstruction, PeriodicSeam)
+{
+    Domain const grid(Element(2, 5), ddc::DiscreteVector<GridX, GridY>(4, 3));
+    ddc::DiscreteDomain<GridX, GridY, Scalar> const
+            domain(grid, sil::tensor::TensorAccessor<Scalar>::domain());
+    ddc::Chunk x(domain, ddc::HostAllocator<double>()), y(domain, ddc::HostAllocator<double>());
+    sil::tensor::Tensor input(x), output(y);
+    ddc::DiscreteElement<Scalar> const scalar(0);
+    ddc::host_for_each(grid, [&](Element i) {
+        input.mem(i, scalar) = i.uid<GridX>();
+        output.mem(i, scalar) = 0.;
+    });
+    basis::ReferenceCellPoint<GridX, GridY> const point {Element(5, 5), {1., 0.}};
+    basis::LagrangeEvaluatorND<2, decltype(input), Scalar, GridX, GridY> const
+            lagrange(grid, {true, false});
+    basis::ConstantEvaluatorND<decltype(input), Scalar, GridX, GridY> const
+            constant(grid, {true, false});
+    EXPECT_DOUBLE_EQ(lagrange(point, input)[0], 2.);
+    EXPECT_DOUBLE_EQ(constant(point, input)[0], 5.);
+    lagrange.adjoint(output, point, {3.});
+    EXPECT_DOUBLE_EQ(output.mem(grid.front(), scalar), 3.);
+}
+
 TEST(ReferenceCellReconstruction, Adjoints)
 {
     Domain const grid(Element(2, 5), ddc::DiscreteVector<GridX, GridY>(6, 5));

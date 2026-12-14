@@ -79,6 +79,7 @@ class ReferenceCellEvaluator
     using Point = ReferenceCellPoint<Grid...>;
     using Value = std::array<double, Index::mem_size()>;
     ddc::DiscreteDomain<Grid...> m_domain;
+    std::array<bool, sizeof...(Grid)> m_periodic;
 
     template <class Components, class Action>
     KOKKOS_FUNCTION void for_each_weight(
@@ -98,7 +99,8 @@ class ReferenceCellEvaluator
                 axes[axis] = Basis::
                         weights(base,
                                 point.coordinates[axis],
-                                ddc::detail::array(m_domain.extents())[axis] - 1,
+                                ddc::detail::array(m_domain.extents())[axis]
+                                        - (m_periodic[axis] ? 0 : 1),
                                 edge);
                 samples *= axes[axis].count;
             }
@@ -109,7 +111,9 @@ class ReferenceCellEvaluator
                 for (std::size_t axis = 0; axis < axes.size(); ++axis) {
                     int const i = remainder % axes[axis].count;
                     remainder /= axes[axis].count;
-                    ddc::detail::array(node)[axis] += axes[axis].first + i;
+                    int const index = axes[axis].first + i;
+                    int const extent = ddc::detail::array(m_domain.extents())[axis];
+                    ddc::detail::array(node)[axis] += m_periodic[axis] ? index % extent : index;
                     weight *= axes[axis].weights[i];
                 }
                 action(node, component, weight);
@@ -119,8 +123,11 @@ class ReferenceCellEvaluator
 
 public:
     static constexpr std::size_t dimension = sizeof...(Grid);
-    KOKKOS_FUNCTION ReferenceCellEvaluator(ddc::DiscreteDomain<Grid...> const& domain)
+    KOKKOS_FUNCTION ReferenceCellEvaluator(
+            ddc::DiscreteDomain<Grid...> const& domain,
+            std::array<bool, sizeof...(Grid)> periodic = {})
         : m_domain(domain)
+        , m_periodic(periodic)
     {
     }
 

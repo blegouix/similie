@@ -19,12 +19,15 @@ struct Batch
 {
 };
 constexpr auto closure = splines::SplineBuilderClosure::GREVILLE;
-template <int Degree, int Cells>
-struct Basis : ddc::UniformBSplines<X, Degree, false>
+template <int Degree, int Cells, bool Periodic = false>
+struct Basis : ddc::UniformBSplines<X, Degree, Periodic>
 {
 };
 template <class B>
-using Greville = ddc::GrevilleInterpolationPoints<B, closure, closure>;
+using Greville = ddc::GrevilleInterpolationPoints<
+        B,
+        B::is_periodic() ? ddc::SplineBuilderClosure::PERIODIC : closure,
+        B::is_periodic() ? ddc::SplineBuilderClosure::PERIODIC : closure>;
 template <class B>
 struct Grid : Greville<B>::interpolation_discrete_dimension_type
 {
@@ -39,16 +42,17 @@ double dot(A const& a, B const& b)
     return result;
 }
 
-template <int Degree, int Cells>
+template <int Degree, int Cells, bool Periodic = false>
 void check_adjoint()
 {
     using Exec = Kokkos::DefaultExecutionSpace;
     using Space = Exec::memory_space;
-    using B = Basis<Degree, Cells>;
+    using B = Basis<Degree, Cells, Periodic>;
+    constexpr auto end = Periodic ? ddc::SplineBuilderClosure::PERIODIC : closure;
     using G = Grid<B>;
-    using Rule = ddc::NullExtrapolationRule;
-    using Builder = splines::
-            SplineBuilder<Exec, Space, B, G, closure, closure, ddc::SplineSolver::LAPACK>;
+    using Rule = std::
+            conditional_t<Periodic, ddc::PeriodicExtrapolationRule<X>, ddc::NullExtrapolationRule>;
+    using Builder = splines::SplineBuilder<Exec, Space, B, G, end, end, ddc::SplineSolver::LAPACK>;
     using Evaluator = splines::SplineEvaluator<Exec, Space, B, G, Rule, Rule>;
     using Domain = ddc::DiscreteDomain<Batch, G>;
     using Alloc = ddc::KokkosAllocator<ddc::Real, Space>;
@@ -122,6 +126,10 @@ void check_adjoint()
     auto const batched = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), dual.span_cview());
     for (auto i : grid)
         EXPECT_NEAR(result(i), batched(line, i), 1.e-11);
+}
+TEST(SplineAdjoint, Periodic)
+{
+    check_adjoint<3, 24, true>();
 }
 TEST(SplineAdjoint, Linear)
 {
@@ -271,8 +279,8 @@ TEST(SplineAdjoint, TensorProduct)
 struct Z
 {
 };
-template <class Axis, int Degree>
-struct TensorBasis : ddc::UniformBSplines<Axis, Degree, false>
+template <class Axis, int Degree, bool Periodic = false>
+struct TensorBasis : ddc::UniformBSplines<Axis, Degree, Periodic>
 {
 };
 
@@ -285,18 +293,21 @@ auto initialize_grid(int cells)
     return Greville<B>::template get_domain<Grid<B>>();
 }
 
+template <bool Periodic>
 void check_volume()
 {
     using Exec = Kokkos::DefaultExecutionSpace;
     using Space = Exec::memory_space;
     using Alloc = ddc::KokkosAllocator<double, Space>;
-    using A = TensorBasis<X, 1>;
-    using B = TensorBasis<Y, 3>;
-    using C = TensorBasis<Z, 1>;
+    using A = TensorBasis<X, 1, Periodic>;
+    using B = TensorBasis<Y, 3, Periodic>;
+    using C = TensorBasis<Z, Periodic ? 3 : 1>;
     using Bases = ddc::TypeSeq<A, B, C>;
     using Grids = ddc::TypeSeq<Grid<A>, Grid<B>, Grid<C>>;
     using Rule = ddc::NullExtrapolationRule;
-    using Rules = ddc::TypeSeq<Rule, Rule, Rule, Rule, Rule, Rule>;
+    using XRule = std::conditional_t<Periodic, ddc::PeriodicExtrapolationRule<X>, Rule>;
+    using YRule = std::conditional_t<Periodic, ddc::PeriodicExtrapolationRule<Y>, Rule>;
+    using Rules = ddc::TypeSeq<XRule, XRule, YRule, YRule, Rule, Rule>;
     using Domain = ddc::DiscreteDomain<Batch, Grid<A>, Grid<B>, Grid<C>>;
     Domain const
             domain(ddc::DiscreteDomain<
@@ -306,7 +317,7 @@ void check_volume()
                    initialize_grid<C>(4));
     splines::SplineBuilderND<Exec, Space, Bases, Grids> const builder(domain);
     splines::SplineEvaluatorND<Exec, Space, Bases, Grids, Rules> const
-            evaluator(Rule {}, Rule {}, Rule {}, Rule {}, Rule {}, Rule {});
+            evaluator(XRule {}, XRule {}, YRule {}, YRule {}, Rule {}, Rule {});
     auto const basis = builder.batched_spline_domain(domain);
     ddc::Chunk x(domain, Alloc {}), y(domain, Alloc {}), dual(domain, Alloc {});
     ddc::Chunk c(basis, Alloc {}), out(basis, Alloc {});
@@ -314,10 +325,12 @@ void check_volume()
     ddc::parallel_for_each(
             Exec(),
             domain,
-            KOKKOS_LAMBDA(Domain::discrete_element_type i) {
+            KOKKOS_LAMBDA(typename Domain::discrete_element_type i) {
                 samples(i) = Kokkos::sin(
-                        .4 * i.uid<Grid<A>>() + .7 * i.uid<Grid<B>>() + i.uid<Batch>());
-                weights(i) = Kokkos::cos(.6 * i.uid<Grid<C>>() + .5 * i.uid<Grid<B>>());
+                        .4 * i.template uid<Grid<A>>() + .7 * i.template uid<Grid<B>>()
+                        + i.template uid<Batch>());
+                weights(i) = Kokkos::cos(
+                        .6 * i.template uid<Grid<C>>() + .5 * i.template uid<Grid<B>>());
             });
     builder(c.span_view(), x.span_cview());
     evaluator(dual.span_view(), c.span_cview());
@@ -329,6 +342,10 @@ void check_volume()
 }
 TEST(SplineAdjoint, BatchedVolume)
 {
-    check_volume();
+    check_volume<false>();
+}
+TEST(SplineAdjoint, MixedPeriodicVolume)
+{
+    check_volume<true>();
 }
 } // namespace
