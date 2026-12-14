@@ -78,8 +78,52 @@ def initial_negative_laplacian(positions, dt):
     return moving + np.sqrt(1.264) * np.exp(-2 * r2) * (8 - 16 * r2)
 
 
-def check(path, method, order):
+def feec_matrices(n, method, order):
+    """Assemble independent 1D stiffness and mass matrices on the unit grid."""
+    mass = np.zeros((n, n))
+    stiffness = np.zeros_like(mass)
+    points, weights = np.polynomial.legendre.leggauss(4)
+    if method == "splines" and order == "3":
+        # Express cardinal splines in the original sample degrees of freedom.
+        coefficients = greville_coefficients(np.eye(n))
+        for t, w in zip((points + 1) / 2, weights / 2):
+            x = np.arange(n - 1)[:, None] + t - np.arange(-1, n + 1)
+            a = np.maximum(2 - np.abs(x), 0)
+            b = np.maximum(1 - np.abs(x), 0)
+            values = ((a**3 - 4 * b**3) / 6) @ coefficients
+            gradients = (np.sign(x) * (4 * b**2 - a**2) / 2) @ coefficients
+            mass += w * (values.T @ values)
+            stiffness += w * (gradients.T @ gradients)
+        lumped = np.ones(n)
+        lumped[[0, -1]] = 0.5
+    else:
+        degree = int(order)
+        for start in range(0, n - 1, degree):
+            p = min(degree, n - 1 - start)
+            span = slice(start, start + p + 1)
+            if p == 2:
+                mass[span, span] += np.array([[4, 2, -1], [2, 16, 2], [-1, 2, 4]]) / 15
+                stiffness[span, span] += (
+                    np.array([[7, -8, 1], [-8, 16, -8], [1, -8, 7]]) / 6
+                )
+            else:
+                mass[span, span] += np.array([[2, 1], [1, 2]]) / 6
+                stiffness[span, span] += np.array([[1, -1], [-1, 1]])
+        lumped = mass.sum(axis=1)
+    return mass / lumped[:, None], stiffness / lumped[:, None]
+
+
+def check(path, method, order, formulation="StrongFormulation", iterations=None):
     with h5py.File(path) as output:
+        if iterations is not None:
+            assert output["potential"].shape == (
+                (int(iterations) + 99) // 100,
+                512,
+                512,
+            )
+        matrices = None
+        if formulation == "FEEC" and method in ("lagrange", "splines"):
+            matrices = feec_matrices(output["potential"].shape[1], method, order)
         for name, dataset in output.items():
             if not np.isfinite(dataset[:]).all():
                 raise ValueError(f"Nonfinite {name}")
@@ -97,7 +141,7 @@ def check(path, method, order):
             limit = 0.001
         if error > limit:
             raise ValueError(f"Initial Laplacian error exceeds {limit}")
-        for frame in range(2):
+        for frame in (0, len(output["time"]) - 1):
             field = (
                 output["potential"][frame] - dt / 2 * output["temporal_moment"][frame]
             )
@@ -128,6 +172,19 @@ def check(path, method, order):
                         rtol=1e-9,
                         atol=1e-10,
                     )
+                continue
+            if matrices is not None:
+                mass, stiffness = matrices
+                expected = (
+                    stiffness @ field @ mass.T / spacing[0] ** 2
+                    + mass @ field @ stiffness.T / spacing[1] ** 2
+                )
+                np.testing.assert_allclose(
+                    output["minus_spatial_moments_div"][frame],
+                    expected,
+                    rtol=1e-8,
+                    atol=1e-7,
+                )
                 continue
             if method == "splines" and order == "3":
                 expected = cubic_divergence(field, spacing)

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -375,11 +376,20 @@ int main(int argc, char** argv)
     std::string_view formulation = "StrongFormulation";
     bool explicit_order = false;
     bool small_run = false;
+    int iterations = 0;
     for (int i = 1; i < argc; ++i) {
         std::string_view option(argv[i]);
         if (option == "--small")
             small_run = true;
-        else if (option.starts_with("--reconstruction="))
+        else if (option.starts_with("--iterations=")) {
+            option.remove_prefix(sizeof("--iterations=") - 1);
+            auto const [end, error]
+                    = std::from_chars(option.data(), option.data() + option.size(), iterations);
+            if (error != std::errc {} || end != option.data() + option.size() || iterations <= 0) {
+                std::cerr << "Expected a positive --iterations count.\n";
+                return EXIT_FAILURE;
+            }
+        } else if (option.starts_with("--reconstruction="))
             method = option.substr(sizeof("--reconstruction=") - 1);
         else if (option.starts_with("--formulation="))
             formulation = option.substr(sizeof("--formulation=") - 1);
@@ -394,9 +404,8 @@ int main(int argc, char** argv)
     }
     bool const local = method == "cell-local-constant-form";
     bool const fourier = method == "fourier";
-    if (formulation != "StrongFormulation" && !(fourier && formulation == "FEEC")) {
-        std::cerr << "Choose --formulation=StrongFormulation or use --formulation=FEEC with "
-                     "Fourier.\n";
+    if (formulation != "StrongFormulation" && formulation != "FEEC") {
+        std::cerr << "Choose --formulation=StrongFormulation or --formulation=FEEC.\n";
         return EXIT_FAILURE;
     }
     bool const cubic = method == "splines" && order == "3";
@@ -594,6 +603,9 @@ int main(int argc, char** argv)
     auto h_hamiltonian
             = ddc::create_mirror_view_and_copy(Kokkos::DefaultHostExecutionSpace(), hamiltonian);
 
+    sil::exterior::Formulation const selected_formulation
+            = formulation == "FEEC" ? sil::exterior::Formulation::FEEC
+                                    : sil::exterior::Formulation::StrongFormulation;
     auto const bind = [&]<bool Local>(
                               auto builder,
                               auto evaluator,
@@ -626,7 +638,9 @@ int main(int argc, char** argv)
                         potential_grad,
                         spatial_moments,
                         reconstructed_spatial_moments},
-                codifferential);
+                codifferential,
+                selected_formulation,
+                order == "2");
     };
     std::move_only_function<void(bool)> laplacian;
     if (fourier) {
@@ -644,8 +658,7 @@ int main(int argc, char** argv)
                         Kokkos::layout_right,
                         Exec::memory_space>(minus_spatial_moments_div_alloc.data_handle(), mesh_xy),
                 reconstructed_spatial_moments,
-                formulation == "FEEC" ? sil::exterior::Formulation::FEEC
-                                      : sil::exterior::Formulation::StrongFormulation);
+                selected_formulation);
     } else if (method == "splines") {
         ddc::ChunkSpan<double const, Mesh, Kokkos::layout_right, Exec::memory_space> const
                 samples(half_step_potential_alloc.data_handle(), mesh_xy);
@@ -673,7 +686,9 @@ int main(int argc, char** argv)
     // ------------------
 
     int const nb_iter_between_exports = 100;
-    int const nb_iter = small_run ? nb_iter_between_exports + 1 : 20000;
+    int const nb_iter = iterations ? iterations : small_run ? nb_iter_between_exports + 1 : 20000;
+    std::cout << "Scalar field: " << method << ", " << formulation << ", " << grid_size << "x"
+              << grid_size << ", " << nb_iter << " iterations" << std::endl;
     ddc::expose_to_pdi("Nt", (nb_iter - 1) / nb_iter_between_exports + 1);
     std::remove("2d_scalar_field.h5");
 
@@ -834,7 +849,7 @@ int main(int argc, char** argv)
     }
 
 #if defined(SIMILIE_ASSERT_EXAMPLE_RESULTS_CORRECTNESS)
-    if (small_run || !local)
+    if (small_run || !local || nb_iter != 20000 || formulation == "FEEC")
         return EXIT_SUCCESS;
     std::array<double, 200> const expected_central_potential_values
             = {0.67492215011843792,    -0.40246684614292494,   -0.1336233694933959,

@@ -46,22 +46,20 @@ jobs:
         test -f "${BUILD_ROOT}/COMMIT_SHA" || { echo "Missing persistent build at ${BUILD_ROOT}" >&2; exit 1; }
         test "$(cat "${BUILD_ROOT}/COMMIT_SHA")" = "${TARGET_SHA}" || { echo "Build commit tag does not match ${TARGET_SHA}" >&2; exit 1; }
         test -d "${BUILD_ROOT}/build"
-    - name: Run small 2d_scalar_field with constant reconstruction
+    - name: Run 512² cell-local-constant-form StrongFormulation
       id: small-constant
       shell: bash
       env:
         BASIS: cell-local-constant-form
         ORDER: ''
+        FORMULATION: StrongFormulation
       run: &run-small-scalar-field |
         set -euo pipefail
-        result_dir="${RUNNER_TEMP}/2d-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${BASIS}${FORMULATION:+-${FORMULATION}}"
+        result_dir="${RUNNER_TEMP}/2d-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${BASIS}-${FORMULATION}"
         mkdir -p "${result_dir}"
-        args=(--small "--reconstruction=${BASIS}")
+        args=(--small --iterations=1000 "--formulation=${FORMULATION}" "--reconstruction=${BASIS}")
         if [[ -n "${ORDER}" ]]; then
           args+=("--reconstruction-order=${ORDER}")
-        fi
-        if [[ -n "${FORMULATION:-}" ]]; then
-          args+=("--formulation=${FORMULATION}")
         fi
         docker run --rm --gpus all \
           --user "$(id -u):$(id -g)" \
@@ -71,40 +69,97 @@ jobs:
           -v "${result_dir}:/results" \
           -w /results \
           "${IMAGE_TAG}" \
-          "${BUILD_ROOT}/build/examples/2d_scalar_field" "${args[@]}" \
+          python3 -c '
+        import subprocess, sys, time
+        from pathlib import Path
+        start = time.monotonic()
+        subprocess.run(sys.argv[1:], check=True)
+        Path("duration.txt").write_text(f"{time.monotonic() - start:.6f}\n")
+        ' "${BUILD_ROOT}/build/examples/2d_scalar_field" "${args[@]}" \
           2>&1 | tee "${result_dir}/run.log"
+        grep -Fxq "Scalar field: ${BASIS}, ${FORMULATION}, 512x512, 1000 iterations" "${result_dir}/run.log"
         test -s "${result_dir}/2d_scalar_field.h5"
         test -s "${result_dir}/2d_scalar_field.xmf"
         docker run --rm --user "$(id -u):$(id -g)" \
           -v "${BUILD_ROOT}/build/tests/ai_generated:/checks:ro" \
           -v "${result_dir}:/results:ro" "${IMAGE_TAG}" \
           python3 /checks/check_scalar_reconstruction.py \
-          /results/2d_scalar_field.h5 "${BASIS}" "${ORDER:-1}"
-    - name: Run small 2d_scalar_field with quadratic Lagrange reconstruction
+          /results/2d_scalar_field.h5 "${BASIS}" "${ORDER:-1}" "${FORMULATION}" 1000
+    - name: Run 512² lagrange 2 StrongFormulation
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
       shell: bash
       env:
         BASIS: lagrange
         ORDER: '2'
+        FORMULATION: StrongFormulation
       run: *run-small-scalar-field
-    - name: Run small 2d_scalar_field with cubic spline reconstruction
+    - name: Run 512² splines 3 StrongFormulation
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
       shell: bash
       env:
         BASIS: splines
         ORDER: '3'
+        FORMULATION: StrongFormulation
       run: *run-small-scalar-field
-    - name: Run small periodic scalar field with Fourier reconstruction
+    - name: Run 512² fourier StrongFormulation
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
       shell: bash
       env:
         BASIS: fourier
         ORDER: ''
+        FORMULATION: StrongFormulation
       run: *run-small-scalar-field
-    - name: Run small periodic scalar field with Fourier FEEC
+    - name: Run 512² cell-local-constant-form FEEC
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: cell-local-constant-form
+        ORDER: ''
+        FORMULATION: FEEC
+      run: *run-small-scalar-field
+    - name: Run 512² lagrange 2 FEEC
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: lagrange
+        ORDER: '2'
+        FORMULATION: FEEC
+      run: *run-small-scalar-field
+    - name: Run 512² splines 3 FEEC
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: splines
+        ORDER: '3'
+        FORMULATION: FEEC
+      run: *run-small-scalar-field
+    - name: Run 512² fourier FEEC
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
       shell: bash
       env:
         BASIS: fourier
         ORDER: ''
         FORMULATION: FEEC
       run: *run-small-scalar-field
+    - name: Report scalar field run durations
+      if: always() && steps.small-constant.outcome != 'skipped'
+      shell: bash
+      run: |
+        set -euo pipefail
+        results="${RUNNER_TEMP}/2d-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        shopt -s nullglob
+        timings=("${results}"/*/duration.txt)
+        {
+          echo '### Scalar field · 512² · 1,000 iterations'
+          echo 'Wall time includes startup and output, excluding Docker startup and validation.'
+          echo
+          echo '| Configuration | Seconds |'
+          echo '| --- | ---: |'
+          if (( ${#timings[@]} )); then
+            awk '{ n=split(FILENAME, path, "/"); printf "| %s | %.3f |\n", path[n-1], $0; total+=$0 }
+              END { printf "| **Total (%d/8 completed)** | **%.3f** |\n", NR, total }' "${timings[@]}"
+          fi
+        } >> "${GITHUB_STEP_SUMMARY}"
     - name: Upload small example outputs
       if: always() && (steps.small-constant.outcome == 'success' || steps.small-constant.outcome == 'failure')
       uses: actions/upload-artifact@v7

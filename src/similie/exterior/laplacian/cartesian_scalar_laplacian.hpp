@@ -9,6 +9,8 @@
 #include <similie/basis_function/splines.hpp>
 #include <similie/exterior/codifferential/cartesian_codifferential.hpp>
 #include <similie/exterior/codifferential/codifferential.hpp>
+#include <similie/exterior/formulation.hpp>
+#include <similie/feec/cartesian_scalar.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 
 namespace sil::exterior {
@@ -108,7 +110,9 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
         EvaluationCoefficients const& evaluation_coefficients,
         Input const& samples,
         CartesianScalarFields<Field, Vector> const& fields,
-        Codifferential const& codifferential)
+        Codifferential const& codifferential,
+        Formulation formulation = Formulation::StrongFormulation,
+        bool quadratic = false)
 {
     using Node = ddc::DiscreteElement<GridX, GridY>;
     using Point = basis_function::ReferenceCellPoint<GridX, GridY>;
@@ -129,7 +133,58 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
                 tensor::ClampExtrapolationRule {});
         if (!Local || export_gradient)
             builder(coefficients, samples);
-        if constexpr (Local)
+        if (formulation == Formulation::FEEC) {
+            if constexpr (std::is_same_v<Allocation, std::nullptr_t>) {
+                if constexpr (!Local) {
+                    ddc::parallel_fill(exec, fields.weighted_edges, 0.);
+                    feec::gradient_gram<3>(
+                            exec,
+                            mesh,
+                            spacing,
+                            evaluator,
+                            evaluation_coefficients,
+                            fields.weighted_edges);
+                }
+                feec::transpose_incidence<
+                        Edge,
+                        Scalar,
+                        Local>(exec, mesh, spacing, fields, quadratic);
+            } else {
+                // SplineReferenceGradient already differentiates scalar coefficients.
+                // Pull the weak residual back through the interpolation solve.
+                ddc::Chunk
+                        dual(coefficients.domain(),
+                             ddc::KokkosAllocator<double, typename Exec::memory_space>());
+                ddc::parallel_fill(exec, dual.span_view(), 0.);
+                feec::gradient_gram<4>(
+                        exec,
+                        mesh,
+                        spacing,
+                        evaluator,
+                        evaluation_coefficients,
+                        dual.span_view());
+                ddc::ChunkSpan<
+                        double,
+                        typename Input::discrete_domain_type,
+                        Kokkos::layout_right,
+                        typename Exec::memory_space> const
+                        output(fields.output.data_handle(), samples.domain());
+                builder.adjoint(output, dual.span_cview());
+                ddc::parallel_for_each(
+                        exec,
+                        mesh,
+                        KOKKOS_LAMBDA(Node node) {
+                            double mass = 1.;
+                            for (int d = 0; d < 2; ++d)
+                                mass *= feec::nodal_weight(
+                                        ddc::detail::array(node)[d]
+                                                - ddc::detail::array(mesh.front())[d],
+                                        ddc::detail::array(mesh.extents())[d] - 1,
+                                        false);
+                            fields.output.mem(node, ddc::DiscreteElement<Scalar>(0)) /= mass;
+                        });
+            }
+        } else if constexpr (Local)
             codifferential(Cochain(fields.output), Cochain(fields.edges));
         else
             cartesian_codifferential<Edge>(
