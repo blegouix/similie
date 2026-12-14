@@ -93,6 +93,7 @@ if(NOT "${SIMILIE_BUILD_ONLY_DOCUMENTATION}")
   target_link_libraries(similie INTERFACE
       DDC::core
       DDC::splines
+      DDC::fft
   )
   if("${SIMILIE_DEBUG_LOG}")
     target_compile_definitions(similie INTERFACE SIMILIE_DEBUG_LOG_)

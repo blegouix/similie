@@ -54,11 +54,14 @@ jobs:
         ORDER: ''
       run: &run-small-scalar-field |
         set -euo pipefail
-        result_dir="${RUNNER_TEMP}/2d-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${BASIS}"
+        result_dir="${RUNNER_TEMP}/2d-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${BASIS}${FORMULATION:+-${FORMULATION}}"
         mkdir -p "${result_dir}"
         args=(--small "--reconstruction=${BASIS}")
         if [[ -n "${ORDER}" ]]; then
           args+=("--reconstruction-order=${ORDER}")
+        fi
+        if [[ -n "${FORMULATION:-}" ]]; then
+          args+=("--formulation=${FORMULATION}")
         fi
         docker run --rm --gpus all \
           --user "$(id -u):$(id -g)" \
@@ -88,6 +91,19 @@ jobs:
       env:
         BASIS: splines
         ORDER: '3'
+      run: *run-small-scalar-field
+    - name: Run small periodic scalar field with Fourier reconstruction
+      shell: bash
+      env:
+        BASIS: fourier
+        ORDER: ''
+      run: *run-small-scalar-field
+    - name: Run small periodic scalar field with Fourier FEEC
+      shell: bash
+      env:
+        BASIS: fourier
+        ORDER: ''
+        FORMULATION: FEEC
       run: *run-small-scalar-field
     - name: Upload small example outputs
       if: always() && (steps.small-constant.outcome == 'success' || steps.small-constant.outcome == 'failure')

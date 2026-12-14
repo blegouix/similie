@@ -19,6 +19,7 @@
 
 #include <similie/basis_function/greville.hpp>
 #include <similie/exterior/laplacian/cartesian_scalar_laplacian.hpp>
+#include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
 #include <similie/physics/scalar_field/scalar_field_with_power_coupling.hpp>
 #include <similie/similie.hpp>
 
@@ -371,6 +372,7 @@ int main(int argc, char** argv)
 {
     std::string_view method = "cell-local-constant-form";
     std::string_view order = "1";
+    std::string_view formulation = "StrongFormulation";
     bool explicit_order = false;
     bool small_run = false;
     for (int i = 1; i < argc; ++i) {
@@ -379,6 +381,10 @@ int main(int argc, char** argv)
             small_run = true;
         else if (option.starts_with("--reconstruction="))
             method = option.substr(sizeof("--reconstruction=") - 1);
+        else if (option.starts_with("--formulation="))
+            formulation = option.substr(sizeof("--formulation=") - 1);
+        else if (option == "--fourier")
+            method = "fourier";
         else if (option == "--splines")
             method = "splines";
         else if (option.starts_with("--reconstruction-order=")) {
@@ -387,11 +393,19 @@ int main(int argc, char** argv)
         }
     }
     bool const local = method == "cell-local-constant-form";
+    bool const fourier = method == "fourier";
+    if (formulation != "StrongFormulation" && !(fourier && formulation == "FEEC")) {
+        std::cerr << "Choose --formulation=StrongFormulation or use --formulation=FEEC with "
+                     "Fourier.\n";
+        return EXIT_FAILURE;
+    }
     bool const cubic = method == "splines" && order == "3";
-    if (!((local && !explicit_order) || (method == "lagrange" && (order == "1" || order == "2"))
+    if (!(((local || fourier) && !explicit_order)
+          || (method == "lagrange" && (order == "1" || order == "2"))
           || (method == "splines" && (order == "1" || cubic)))) {
         std::cerr << "Choose --reconstruction=cell-local-constant-form, lagrange (order 1 or 2), "
-                     "or splines (order 1 or 3). Default order is 1.\n";
+                     "splines (order 1 or 3), or fourier (periodic, no order). Default order is "
+                     "1.\n";
         return EXIT_FAILURE;
     }
     // Initialize PDI, Kokkos and DDC
@@ -410,6 +424,14 @@ int main(int argc, char** argv)
     ddc::Coordinate<X, Y> lower_bounds(-5., -5.);
     ddc::Coordinate<X, Y> upper_bounds(5., 5.);
     int const grid_size = small_run ? 512 : 2000;
+    // A Fourier period contains N independent vertices on [lower,upper).
+    if (fourier) {
+        ddc::get<X>(upper_bounds)
+                -= (ddc::get<X>(upper_bounds) - ddc::get<X>(lower_bounds)) / grid_size;
+        ddc::get<Y>(upper_bounds)
+                -= (ddc::get<Y>(upper_bounds) - ddc::get<Y>(lower_bounds)) / grid_size;
+        std::cout << "Periodic Fourier reconstruction, " << formulation << '\n';
+    }
     ddc::DiscreteVector<DDimX, DDimY> const nb_cells(grid_size, grid_size);
     auto const x_dom = ddc::init_discrete_space<DDimX>(DDimX::init<DDimX>(
             ddc::select<X>(lower_bounds),
@@ -472,14 +494,20 @@ int main(int argc, char** argv)
     double const k = mass * v / std::sqrt(1. - v * v);
     double const omega = std::sqrt(k * k + mass * mass);
 
-    double const dx
-            = (ddc::get<X>(upper_bounds) - ddc::get<X>(lower_bounds)) / ddc::get<DDimX>(nb_cells);
-    double const dy
-            = (ddc::get<Y>(upper_bounds) - ddc::get<Y>(lower_bounds)) / ddc::get<DDimY>(nb_cells);
+    std::array<double, 2> const spacing {ddc::step<DDimX>(), ddc::step<DDimY>()};
+    double const dx = fourier ? spacing[0]
+                              : (ddc::get<X>(upper_bounds) - ddc::get<X>(lower_bounds))
+                                        / ddc::get<DDimX>(nb_cells);
+    double const dy = fourier ? spacing[1]
+                              : (ddc::get<Y>(upper_bounds) - ddc::get<Y>(lower_bounds))
+                                        / ddc::get<DDimY>(nb_cells);
     std::cout << "Space sampling = " << std::max(dx, dy)
               << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
-    std::array<double, 2> const spacing {ddc::step<DDimX>(), ddc::step<DDimY>()};
-    double const dt_max = 2.0 / std::sqrt(mass * mass + 4.0 / (dx * dx) + 4.0 / (dy * dy));
+    double const max_wave = fourier ? std::numbers::pi : 2.;
+    double const dt_max = 2.
+                          / std::sqrt(
+                                  mass * mass + max_wave * max_wave / (dx * dx)
+                                  + max_wave * max_wave / (dy * dy));
     double const dt = 0.2 * dt_max;
     std::cout << "Time step = " << dt << " (2*pi/omega = " << 2 * std::numbers::pi / omega
               << " while the linearized CFL estimate gives maximal dt = " << dt_max << ")"
@@ -566,15 +594,6 @@ int main(int argc, char** argv)
     auto h_hamiltonian
             = ddc::create_mirror_view_and_copy(Kokkos::DefaultHostExecutionSpace(), hamiltonian);
 
-    // Codifferential
-    auto codifferential
-            = sil::exterior::make_staged_codifferential<MetricIndex, AlphaLow, AlphaLow>(
-                    Kokkos::DefaultExecutionSpace(),
-                    sil::exterior::Cochain(spatial_moments),
-                    metric,
-                    position,
-                    sil::tensor::ConstantScalarExtrapolationRule {});
-
     auto const bind = [&]<bool Local>(
                               auto builder,
                               auto evaluator,
@@ -582,6 +601,15 @@ int main(int argc, char** argv)
                               auto const& coefficients,
                               auto const& evaluation_coefficients,
                               auto const& samples) {
+        // Codifferential
+        auto codifferential
+                = sil::exterior::make_staged_codifferential<MetricIndex, AlphaLow, AlphaLow>(
+                        Kokkos::DefaultExecutionSpace(),
+                        sil::exterior::Cochain(spatial_moments),
+                        metric,
+                        position,
+                        sil::tensor::ConstantScalarExtrapolationRule {});
+
         return sil::exterior::make_cartesian_scalar_laplacian<AlphaLow, DummyIndex, Local>(
                 Exec(),
                 mesh_xy,
@@ -601,7 +629,24 @@ int main(int argc, char** argv)
                 codifferential);
     };
     std::move_only_function<void(bool)> laplacian;
-    if (method == "splines") {
+    if (fourier) {
+        laplacian = sil::exterior::make_fourier_scalar_laplacian<AlphaLow>(
+                Exec(),
+                mesh_xy,
+                ddc::ChunkSpan<
+                        double const,
+                        Mesh,
+                        Kokkos::layout_right,
+                        Exec::memory_space>(half_step_potential_alloc.data_handle(), mesh_xy),
+                ddc::ChunkSpan<
+                        double,
+                        Mesh,
+                        Kokkos::layout_right,
+                        Exec::memory_space>(minus_spatial_moments_div_alloc.data_handle(), mesh_xy),
+                reconstructed_spatial_moments,
+                formulation == "FEEC" ? sil::exterior::Formulation::FEEC
+                                      : sil::exterior::Formulation::StrongFormulation);
+    } else if (method == "splines") {
         ddc::ChunkSpan<double const, Mesh, Kokkos::layout_right, Exec::memory_space> const
                 samples(half_step_potential_alloc.data_handle(), mesh_xy);
         laplacian = cubic ? make_spline_laplacian<3>(samples, bind, mesh_xy)

@@ -90,8 +90,11 @@ def check(path, method, order):
         exact = initial_negative_laplacian(positions, dt)[3:-3, 3:-3]
         numerical = output["minus_spatial_moments_div"][0, 3:-3, 3:-3]
         error = np.linalg.norm(numerical - exact) / np.linalg.norm(exact)
-        print(f"{method} order {order} initial relative Laplacian error = {error:.6g}")
+        name = method if method == "fourier" else f"{method} order {order}"
+        print(f"{name} initial relative Laplacian error = {error:.6g}")
         limit = 0.11 if method == "splines" and order == "3" else 0.23
+        if method == "fourier":
+            limit = 0.001
         if error > limit:
             raise ValueError(f"Initial Laplacian error exceeds {limit}")
         for frame in range(2):
@@ -99,6 +102,33 @@ def check(path, method, order):
                 output["potential"][frame] - dt / 2 * output["temporal_moment"][frame]
             )
             spacing = positions[1, 1] - positions[0, 0]
+            if method == "fourier":
+                # Include the seam. The Nyquist cosine has zero first
+                # derivative at nodes but a nonzero second derivative.
+                np.testing.assert_allclose(spacing * field.shape, 10.0)
+                spectrum = np.fft.fftn(field)
+                kx, ky = (
+                    2 * np.pi * np.fft.fftfreq(n, d=h)
+                    for n, h in zip(field.shape, spacing)
+                )
+                expected = np.fft.ifftn(
+                    (kx[:, None] ** 2 + ky[None, :] ** 2) * spectrum
+                ).real
+                np.testing.assert_allclose(
+                    output["minus_spatial_moments_div"][frame],
+                    expected,
+                    rtol=1e-9,
+                    atol=1e-8,
+                )
+                for axis, wave in enumerate((kx[:, None], ky[None, :])):
+                    derivative_values = np.fft.ifftn(1j * wave * spectrum).real
+                    np.testing.assert_allclose(
+                        output["spatial_moments"][frame, :, :, axis],
+                        derivative_values,
+                        rtol=1e-9,
+                        atol=1e-10,
+                    )
+                continue
             if method == "splines" and order == "3":
                 expected = cubic_divergence(field, spacing)
             else:
