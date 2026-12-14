@@ -423,8 +423,7 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
             response("response", size, 1);
     auto a = Kokkos::create_mirror(state), v = Kokkos::create_mirror(direction);
     for (int row = 0; row < size; ++row) {
-        int const node = row / 3, i = node % n, j = node / n % n, k = node / (n * n);
-        if (!Operator::Curl::constrained(row % 3, i, j, k, n, n, n)) {
+        if (free_potential({n, n, n, sil::exterior::GridTopology3D::Open}, row)) {
             a(row, 0) = .018 * std::sin(.37 * row);
             v(row, 0) = .023 * std::cos(.21 * row);
         }
@@ -468,7 +467,8 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
         EXPECT_NEAR(bh, op.induction_field_integral(state), 1.e-10);
         EXPECT_LT(asymmetry, 1.e-11);
         EXPECT_GT(curvature, 0.);
-        sil::exterior::CompatibleCurl3D<Kokkos::HostSpace> const curl(order, hx, hy, hz, false);
+        sil::exterior::FormQuadrature3D<Kokkos::HostSpace> const quadrature(order, hx, hy, hz);
+        auto const d = potential_coboundary<Kokkos::HostSpace>(quadrature.grid());
         double energy_difference = 0.;
         constexpr double eps = 1.e-6;
         std::vector<double> difference(size);
@@ -477,9 +477,11 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
             for (int i = 0; i < size; ++i)
                 u(i, 0) = a(i, 0) + sign * eps * v(i, 0);
             double energy = 0.;
-            for (int q = 0; q < curl.size(); ++q) {
-                auto const b = curl(q, u);
-                energy += curl.point(q).weight()
+            auto const faces = d(Kokkos::DefaultHostExecutionSpace(), u);
+            for (int q = 0; q < quadrature.size(); ++q) {
+                auto const b = sil::exterior::StructuredFormReconstruction<
+                        2> {}(quadrature.point(q), faces);
+                energy += quadrature.point(q).weight()
                           * curve.magnetic_energy_from_q(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
             }
             energy_difference += sign * energy;
@@ -518,7 +520,9 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
 TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
 {
     using namespace sil::exterior;
-    using Curl = CompatibleCurl3D<Kokkos::HostSpace>;
+    using Quadrature = FormQuadrature3D<Kokkos::HostSpace>;
+    using Faces = StructuredFormReconstruction<2>;
+    using Edges = StructuredFormReconstruction<1>;
     constexpr int nr = 4, ny = 3, nt = 8;
     Kokkos::View<double*, Kokkos::HostSpace> r("r", nr), y("y", ny), theta("theta", nt + 1);
     for (int i = 0; i < nr; ++i)
@@ -561,39 +565,42 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
                               - potential(i, j, k);
     for (int order : {1, 2, 3}) {
         SCOPED_TRACE(order);
-        Curl const basis(order, r, y, theta, false, {}, geometry, GridTopology3D::Cylindrical);
+        Quadrature const basis(order, r, y, theta, {}, geometry, GridTopology3D::Cylindrical);
+        auto const d = magnetostatics::detail::magnetostatics_local::potential_coboundary<
+                Kokkos::HostSpace>(basis.grid(), false);
+        Kokkos::DefaultHostExecutionSpace const exec;
+        auto const exact = d(exec, gradient), axial = d(exec, azimuth);
+        auto dual_faces = Kokkos::create_mirror(exact),
+             dual_edges = Kokkos::create_mirror(gradient), load = Kokkos::create_mirror(gradient);
+        double pairing = 0.;
         double volume = 0., flux = 0., cell_volume = 0.;
         for (int q = 0; q < basis.size(); ++q) {
             auto const point = basis.point(q);
             auto const& map = *point.map;
             volume += point.weight();
-            Curl::Field const f {.1, -.2, 1.3};
+            MapSample3D::Field const f {.1, -.2, 1.3};
             auto const a = map.pushforward<1>(map.pullback<1>(f));
             auto const b = map.pushforward<2>(map.pullback<2>(f));
-            double weak = 0., direct = 0.;
-            point.reduce_curl_source(f, [&](int row, double w) { weak += w * gradient(row, 0); });
-            point.reduce_current(f, [&](int row, double w) { direct += w * gradient(row, 0); });
-            EXPECT_NEAR(weak, 0., 1.e-12);
-            auto const reconstructed = point.reconstruct_potential(gradient);
-            double pairing = 0.;
-            for (int d = 0; d < 3; ++d)
-                pairing += f[d] * reconstructed[d];
-            EXPECT_NEAR(direct, point.weight() * pairing, 1.e-12);
+            integrate_test_form(Faces {}, dual_faces, point, f);
+            integrate_test_form(Edges {}, dual_edges, point, f);
+            auto const reconstructed = Edges {}(point, gradient);
+            for (int a = 0; a < 3; ++a)
+                pairing += point.weight() * f[a] * reconstructed[a];
             // The fan has a constant physical curl. On non-affine
             // hexahedra the lowest-order flux is exact in integral form.
             if (point.i == 0)
-                EXPECT_NEAR(basis(q, azimuth)[1], 1., 1.e-12);
+                EXPECT_NEAR(Faces {}(point, axial)[1], 1., 1.e-12);
             if (order == 1) {
-                flux += point.weight() * basis(q, azimuth)[1];
+                flux += point.weight() * Faces {}(point, axial)[1];
                 cell_volume += point.weight();
-                if ((q + 1) % Curl::Rule::size == 0) {
+                if ((q + 1) % Quadrature::Rule::size == 0) {
                     EXPECT_NEAR(flux, cell_volume, 1.e-12);
                     flux = 0.;
                     cell_volume = 0.;
                 }
             }
             EXPECT_NEAR(map.metric(1, 1), 1., 1.e-12);
-            auto const curl = basis(q, gradient);
+            auto const curl = Faces {}(point, exact);
             for (int d = 0; d < 3; ++d) {
                 EXPECT_NEAR(a[d], f[d], 1.e-12);
                 EXPECT_NEAR(b[d], f[d], 1.e-12);
@@ -601,11 +608,23 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
             }
             EXPECT_NEAR(map.pushforward<3>(map.pullback<3>(1.)), 1., 1.e-12);
         }
+        d.adjoint(exec, load, dual_faces);
+        double weak = 0., direct = 0., edge_work = 0., face_work = 0.;
+        for (int e = 0; e < basis.grid().size(); ++e) {
+            weak += load(e, 0) * gradient(e, 0);
+            edge_work += load(e, 0) * azimuth(e, 0);
+            face_work += dual_faces(e, 0) * axial(e, 0);
+            direct += dual_edges(e, 0) * gradient(e, 0);
+        }
+        EXPECT_GT(std::abs(face_work), 1.e-6);
+        EXPECT_NEAR(edge_work, face_work, 1.e-11);
+        EXPECT_NEAR(weak, 0., 1.e-11);
+        EXPECT_NEAR(direct, pairing, 1.e-11);
         EXPECT_NEAR(volume, nt * 9. * std::sin(2 * std::numbers::pi / nt), 1.e-11);
     }
     geometry[0] = {};
     EXPECT_THROW(
-            Curl(1, r, y, theta, false, {}, geometry, GridTopology3D::Cylindrical),
+            Quadrature(1, r, y, theta, {}, geometry, GridTopology3D::Cylindrical),
             std::invalid_argument);
 }
 

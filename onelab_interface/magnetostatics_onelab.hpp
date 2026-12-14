@@ -28,14 +28,17 @@
 
 #include <ginkgo/core/base/matrix_data.hpp>
 #include <similie/exterior/coboundary/coboundary.hpp>
+#include <similie/exterior/coboundary/structured_coboundary.hpp>
 #include <similie/exterior/codifferential/codifferential.hpp>
 #include <similie/exterior/continuous_hodge_star/continuous_hodge_star.hpp>
 #include <similie/exterior/discrete_hodge_star/lumped_hodge.hpp>
+#include <similie/exterior/discrete_hodge_star/quadrature_hodge.hpp>
 #include <similie/exterior/integration/integration.hpp>
-#include <similie/exterior/reduction_and_reconstruction/compatible_curl.hpp>
 #include <similie/exterior/reduction_and_reconstruction/patch_gradient.hpp>
 #include <similie/exterior/reduction_and_reconstruction/reduction_and_reconstruction.hpp>
+#include <similie/exterior/reduction_and_reconstruction/structured_form.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_reconstructed_derivative.hpp>
+#include <similie/exterior/staged_operator/quadrature_stencil.hpp>
 #include <similie/misc/macros.hpp>
 #include <similie/physics/hamilton_equations.hpp>
 #include <similie/physics/magnetostatics/linear_magnetostatics.hpp>
@@ -1208,12 +1211,41 @@ public:
     }
 };
 
+// A spanning tree on the solid cylinder consists of all radial spokes
+// and the single axial line. Only the solver eliminates these unknowns.
+KOKKOS_FUNCTION inline bool free_potential(sil::exterior::StructuredComplex3D const& grid, int row)
+{
+    if (!grid.active<1>(row))
+        return false;
+    return !grid.cylindrical() || (row % 3 != 0 && !(row % 3 == 1 && row / 3 % grid.nx == 0));
+}
+
+template <class MemorySpace, class PotentialCoboundary = PotentialCoboundary3D>
+auto potential_coboundary(sil::exterior::StructuredComplex3D const& grid, bool gauge = true)
+{
+    return sil::exterior::StructuredCoboundary<MemorySpace>(
+            grid,
+            [](int axis) {
+                ddc::DiscreteElement<DDimX, DDimY, DDimZ> const origin(0, 0, 0);
+                if (axis == 0)
+                    return magnetic_induction_stencil<X, PotentialCoboundary>(origin);
+                if (axis == 1)
+                    return magnetic_induction_stencil<Y, PotentialCoboundary>(origin);
+                return magnetic_induction_stencil<Z, PotentialCoboundary>(origin);
+            },
+            [&](int row) { return !gauge || free_potential(grid, row); });
+}
+
 template <class MemorySpace, class Equations, class PotentialCoboundary>
 class MagnetostaticsOperator3D
 {
 public:
     using coord_view_type = detail::coord_view_type<MemorySpace>;
-    using Curl = sil::exterior::CompatibleCurl3D<MemorySpace>;
+    using Reconstruction = sil::exterior::StructuredFormReconstruction<2>;
+    using Field = sil::exterior::MapSample3D::Field;
+    // At most p(p+1)^2 edges per direction for p <= 3.
+    using Stencil = sil::exterior::
+            QuadratureStencil<MemorySpace, sil::exterior::StructuredFormWeights<2>, 3 * 3 * 4 * 4>;
     using Response = physics::magnetostatics::MagneticFormResponse<X, Y, Z>;
     static constexpr bool IS_LINEAR = Equations::IS_LINEAR;
     static constexpr bool IS_SYMMETRIC = true;
@@ -1225,7 +1257,15 @@ private:
     double m_gauge_penalty;
     sil::exterior::LumpedHodge3D m_hodge;
     int m_nx, m_ny, m_nz;
-    Curl m_curl;
+    sil::exterior::FormQuadrature3D<MemorySpace> m_quadrature;
+    sil::exterior::StructuredCoboundary<MemorySpace> m_d;
+    Stencil m_stencil;
+
+    void stage()
+    {
+        int const p = m_hodge.order;
+        m_stencil.build(m_quadrature, m_d, 3 * p * (p + 1) * (p + 1));
+    }
     Kokkos::View<int* [CODIFFERENTIAL_STENCIL_MAX_SIZE], MemorySpace> m_codifferential_columns;
     Kokkos::View<double* [CODIFFERENTIAL_STENCIL_MAX_SIZE], MemorySpace>
             m_codifferential_coefficients;
@@ -1253,11 +1293,11 @@ public:
         , m_nx(x_coords.extent(0))
         , m_ny(y_coords.extent(0))
         , m_nz(z_coords.extent(0))
-        , m_curl(order, x_coords, y_coords, z_coords, precompute_stencils, cuts, geometry, topology)
+        , m_quadrature(order, x_coords, y_coords, z_coords, cuts, geometry, topology)
+        , m_d(potential_coboundary<MemorySpace, PotentialCoboundary>(m_quadrature.grid()))
     {
-        if (topology == sil::exterior::GridTopology3D::Cylindrical)
-            throw std::invalid_argument(
-                    "Cylindrical magnetostatics requires the spanning-tree gauge");
+        if (precompute_stencils)
+            stage();
         initialize_divergence();
     }
     void initialize_divergence()
@@ -1271,7 +1311,7 @@ public:
                 = decltype(m_codifferential_counts)("divergence counts", size() / 3);
         m_codifferential_weights
                 = decltype(m_codifferential_weights)("divergence weights", size() / 3);
-        if (m_curl.topology() == sil::exterior::GridTopology3D::CylindricalTreeGauge)
+        if (m_quadrature.grid().cylindrical())
             return;
         // Coulomb gauge: G^T M1 A at all vertices, squared in the
         // inverse lumped vertex mass. G is the oriented vertex-edge incidence.
@@ -1321,17 +1361,20 @@ public:
     }
     bool has_precomputed_stencils() const
     {
-        return m_curl.cached();
+        return m_stencil.cached();
     }
-    Curl const& curl() const
-    {
-        return m_curl;
-    }
-
     KOKKOS_FUNCTION double diagonal(int row) const
     {
-        int const node = row / 3, i = node % m_nx, j = node / m_nx % m_ny, k = node / (m_nx * m_ny);
-        return Curl::inactive(m_curl.topology(), row % 3, i, j, k, m_nx, m_ny, m_nz) ? 1. : 0.;
+        return free_potential(m_quadrature.grid(), row) ? 0. : 1.;
+    }
+
+    template <class Exec, class State>
+    auto linearization(Exec const& exec, State const& state) const
+    {
+        if constexpr (IS_LINEAR)
+            return Kokkos::View<double**, MemorySpace>();
+        else
+            return m_d(exec, state);
     }
 
     template <class View>
@@ -1339,17 +1382,17 @@ public:
     {
         typename Equations::State s {};
         if constexpr (!IS_LINEAR)
-            s.moments = m_curl(q, state);
-        auto const point = m_curl.point(q);
+            s.moments = Reconstruction {}(m_quadrature.point(q), state);
+        auto const point = m_quadrature.point(q);
         return Response::euclidean().jacobian(
                 m_equations,
                 s,
                 ddc::DiscreteElement<DDimX, DDimY, DDimZ>(point.i, point.j, point.k));
     }
 
-    KOKKOS_FUNCTION typename Curl::Field field(int q, typename Curl::Field const& b) const
+    KOKKOS_FUNCTION Field field(int q, Field const& b) const
     {
-        auto const point = m_curl.point(q);
+        auto const point = m_quadrature.point(q);
         typename Equations::State s {};
         s.moments = b;
         return Response::euclidean()
@@ -1365,14 +1408,15 @@ public:
     {
         auto const op = *this;
         double integral = 0.;
+        auto const faces = m_d(typename MemorySpace::execution_space(), state);
         Kokkos::parallel_reduce(
                 "B dot H",
-                m_curl.size(),
+                m_quadrature.size(),
                 KOKKOS_LAMBDA(int q, double& sum) {
-                    auto const b = op.m_curl(q, state);
+                    auto const b = Reconstruction {}(op.m_quadrature.point(q), faces);
                     auto const h = op.field(q, b);
                     for (int d = 0; d < 3; ++d)
-                        sum += op.m_curl.point(q).weight() * b[d] * h[d];
+                        sum += op.m_quadrature.point(q).weight() * b[d] * h[d];
                 },
                 integral);
         return integral;
@@ -1408,29 +1452,30 @@ public:
                                 &output(op.m_codifferential_columns(n, a), 0),
                                 div * op.m_codifferential_coefficients(n, a));
                 });
-        Kokkos::parallel_for(
-                "magnetic virtual work",
-                Kokkos::RangePolicy<ExecSpace>(exec, 0, m_curl.size()),
-                KOKKOS_LAMBDA(int q) {
-                    auto const point = op.m_curl.point(q);
-                    auto const b = op.m_curl(q, input);
-                    typename Curl::Field h {};
-                    static_cast<void>(state);
+        // d^T R_2^T W H(R_2 d A), with the same incidence and
+        // reconstruction for trial and test cochains.
+        auto const faces = m_d(exec, input);
+        auto const base
+                = Tangent ? linearization(exec, state) : Kokkos::View<double**, MemorySpace>();
+        auto const dual = sil::exterior::quadrature_hodge(
+                exec,
+                m_quadrature,
+                Reconstruction {},
+                faces,
+                KOKKOS_LAMBDA(int q, Field const& b) {
+                    static_cast<void>(op);
+                    static_cast<void>(base);
                     if constexpr (Tangent) {
-                        auto const jac = op.tangent(q, state);
+                        auto const jac = op.tangent(q, base);
+                        Field h {};
                         for (int i = 0; i < 3; ++i)
                             for (int j = 0; j < 3; ++j)
                                 h[i] += jac[3 * i + j] * b[j];
-                    } else {
-                        h = op.field(q, b);
-                    }
-                    op.m_curl.for_each_edge(q, [&](typename Curl::Edge const& e) {
-                        double work = 0.;
-                        for (int d = 0; d < 3; ++d)
-                            work += e.curl[d] * h[d];
-                        Kokkos::atomic_add(&output(e.row, 0), point.weight() * work);
-                    });
+                        return h;
+                    } else
+                        return op.field(q, b);
                 });
+        m_d.adjoint(exec, output, dual);
     }
 
     // Scalar Jacobi only needs the self-pairing of each basis curl.
@@ -1439,6 +1484,7 @@ public:
     gko::matrix_data<double, gko::int32> assemble_diagonal(State const& state) const
     {
         auto const op = *this;
+        auto const base = linearization(typename MemorySpace::execution_space(), state);
         Kokkos::View<double*, MemorySpace> values("Jacobi diagonal", size());
         Kokkos::parallel_for(
                 "gauge diagonal",
@@ -1454,17 +1500,21 @@ public:
                 });
         Kokkos::parallel_for(
                 "magnetic diagonal",
-                m_curl.size(),
+                m_quadrature.size(),
                 KOKKOS_LAMBDA(int q) {
-                    auto const jac = op.tangent(q, state);
-                    double const w = op.m_curl.point(q).weight();
-                    op.m_curl.for_each_edge(q, [&](typename Curl::Edge const& e) {
-                        double v = 0.;
-                        for (int i = 0; i < 3; ++i)
-                            for (int j = 0; j < 3; ++j)
-                                v += e.curl[i] * jac[3 * i + j] * e.curl[j];
-                        Kokkos::atomic_add(&values(e.row), w * v);
-                    });
+                    auto const jac = op.tangent(q, base);
+                    double const w = op.m_quadrature.point(q).weight();
+                    op.m_stencil.for_each(
+                            q,
+                            op.m_quadrature,
+                            op.m_d,
+                            [&](typename Stencil::Entry const& e) {
+                                double v = 0.;
+                                for (int i = 0; i < 3; ++i)
+                                    for (int j = 0; j < 3; ++j)
+                                        v += e.weight[i] * jac[3 * i + j] * e.weight[j];
+                                Kokkos::atomic_add(&values(e.row), w * v);
+                            });
                 });
         auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), values);
         gko::matrix_data<double, gko::int32> matrix(gko::dim<2>(size(), size()));
@@ -1478,14 +1528,15 @@ public:
     gko::matrix_data<double, gko::int32> assemble(State const& state) const
     {
         auto op = *this;
-        op.m_curl.cache_edges();
+        op.stage();
+        auto const base = linearization(typename MemorySpace::execution_space(), state);
         int const radius = m_hodge.order;
         int const width = 2 * radius + 1;
         int const slots = 3 * width * width * width;
         int const nx = m_nx, ny = m_ny;
         Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace>
                 entries("magnetic tangent", size(), slots);
-        int const period = m_curl.topology() == sil::exterior::GridTopology3D::Open ? 0 : m_nz - 1;
+        int const period = m_quadrature.grid().cylindrical() ? m_nz - 1 : 0;
         auto const add = KOKKOS_LAMBDA(int row, int col, double value)
         {
             if (col < row || value == 0.)
@@ -1516,36 +1567,36 @@ public:
                                             * op.m_codifferential_coefficients(n, b));
                     }
                 });
-        Kokkos::View<double* [9], MemorySpace> jac("material tangent", m_curl.size());
+        Kokkos::View<double* [9], MemorySpace> jac("material tangent", m_quadrature.size());
         Kokkos::parallel_for(
                 "material tangent",
-                m_curl.size(),
+                m_quadrature.size(),
                 KOKKOS_LAMBDA(int q) {
-                    auto const t = op.tangent(q, state);
-                    double const w = op.m_curl.point(q).weight();
+                    auto const t = op.tangent(q, base);
+                    double const w = op.m_quadrature.point(q).weight();
                     for (int i = 0; i < 9; ++i)
                         jac(q, i) = w * t[i];
                 });
-        int const nq = m_curl.size();
+        int const nq = m_quadrature.size();
         Kokkos::parallel_for(
                 "magnetic Hessian",
-                nq * m_curl.capacity(),
+                nq * op.m_stencil.capacity(),
                 KOKKOS_LAMBDA(int index) {
                     int const q = index % nq, a = index / nq;
-                    if (a >= op.m_curl.count(q))
+                    if (a >= op.m_stencil.count(q))
                         return;
-                    auto const& e = op.m_curl.edge(q, a);
+                    auto const& e = op.m_stencil.entry(q, a);
                     std::array<double, 3> h {};
                     for (int i = 0; i < 3; ++i)
                         for (int j = 0; j < 3; ++j)
-                            h[j] += e.curl[i] * jac(q, 3 * i + j);
-                    for (int b = 0; b < op.m_curl.count(q); ++b) {
-                        auto const& f = op.m_curl.edge(q, b);
+                            h[j] += e.weight[i] * jac(q, 3 * i + j);
+                    for (int b = 0; b < op.m_stencil.count(q); ++b) {
+                        auto const& f = op.m_stencil.entry(q, b);
                         if (f.row < e.row)
                             continue;
                         double v = 0.;
                         for (int j = 0; j < 3; ++j)
-                            v += h[j] * f.curl[j];
+                            v += h[j] * f.weight[j];
                         add(e.row, f.row, v);
                     }
                 });
@@ -3036,7 +3087,7 @@ Result run_on_hexahedral_grid(
                 }
             }
     std::vector<sil::exterior::MappedCell3D> geometry;
-    auto const topology = grid.cylindrical ? sil::exterior::GridTopology3D::CylindricalTreeGauge
+    auto const topology = grid.cylindrical ? sil::exterior::GridTopology3D::Cylindrical
                                            : sil::exterior::GridTopology3D::Open;
     physics::magnetostatics::RoundedWinding winding {};
     if (grid.cylindrical) {
@@ -3073,30 +3124,35 @@ Result run_on_hexahedral_grid(
             cell_inputs_3d[c].current_density
                     = winding.current(geometry[c]({.5, .5, .5}, {1., 1., 1.}).position);
     }
-    using HostCurl = sil::exterior::CompatibleCurl3D<Kokkos::HostSpace>;
-    HostCurl const
-            basis(order,
-                  x_coords_host,
-                  y_coords_host,
-                  z_coords_host,
-                  false,
-                  cuts,
-                  geometry,
-                  topology);
+    using Quadrature = sil::exterior::FormQuadrature3D<Kokkos::HostSpace>;
+    using Faces = sil::exterior::StructuredFormReconstruction<2>;
+    using Edges = sil::exterior::StructuredFormReconstruction<1>;
+    Quadrature const
+            basis(order, x_coords_host, y_coords_host, z_coords_host, cuts, geometry, topology);
+    auto const d = magnetostatics_local::potential_coboundary<Kokkos::HostSpace>(basis.grid());
     if (solver_settings.criterion != solvers::Criterion::PotentialTemporalDerivative) {
         auto rhs_host = Kokkos::create_mirror_view(rhs);
+        Kokkos::View<double**, Kokkos::HostSpace>
+                stream("dual face load", grid.cylindrical ? 3 * num_nodes : 0, 1);
         for (int q = 0; q < basis.size(); ++q) {
             auto const point = basis.point(q);
-            auto add = [&](int row, double value) { rhs_host(row, 0) += value; };
-            if (point.map)
-                point.reduce_curl_source(winding.stream(point.map->position), add);
+            if (grid.cylindrical)
+                sil::exterior::integrate_test_form(
+                        Faces {},
+                        stream,
+                        point,
+                        winding.stream(point.map->position));
             else
-                point.reduce_current(
-                        HostCurl::Field(
+                sil::exterior::integrate_test_form(
+                        Edges {},
+                        rhs_host,
+                        point,
+                        sil::exterior::MapSample3D::Field(
                                 cell_inputs_3d[grid.cell_index(point.i, point.j, point.k)]
-                                        .current_density),
-                        add);
+                                        .current_density));
         }
+        if (grid.cylindrical)
+            d.adjoint(Kokkos::DefaultHostExecutionSpace(), rhs_host, stream);
         Kokkos::deep_copy(rhs, rhs_host);
     }
     log_info(logger, "SimiLie right-hand side assembled");
@@ -3277,12 +3333,14 @@ Result run_on_hexahedral_grid(
             using namespace magnetostatics_local;
             auto const response
                     = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean();
+            auto const fluxes
+                    = d(Kokkos::DefaultHostExecutionSpace(), magnetic_vector_potential_host);
             std::vector<double> volume(result.num_cells);
             std::map<std::size_t, std::array<double, 4>> potentials;
             for (int q = 0; q < basis.size(); ++q) {
                 auto const point = basis.point(q);
                 auto const c = grid.cell_index(point.i, point.j, point.k);
-                auto const b = basis(q, magnetic_vector_potential_host);
+                auto const b = Faces {}(point, fluxes);
                 auto const h
                         = cell_inputs_3d[c].nonlinear_material
                                   ? response.constitutive_field(
@@ -3293,8 +3351,8 @@ Result run_on_hexahedral_grid(
                                                     DDimY,
                                                     DDimZ>(point.i, point.j, point.k))
                                   : response.field(b, 1. / cell_inputs_3d[c].mu);
-                auto const physical = point.reconstruct_potential(magnetic_vector_potential_host);
-                auto const u = HostCurl::Rule::point(q % HostCurl::Rule::size);
+                auto const physical = Edges {}(point, magnetic_vector_potential_host);
+                auto const u = Quadrature::Rule::point(q % Quadrature::Rule::size);
                 for (int n = 0; n < 8; ++n) {
                     auto const tag = grid.ordered_nodes[grid.node_index(
                                                                 point.i + (n & 1),

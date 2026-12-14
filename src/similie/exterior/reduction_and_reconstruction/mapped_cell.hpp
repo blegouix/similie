@@ -138,5 +138,4 @@ std::array<double, 3> cylindrical_divergence(
     return result;
 }
 
-enum class GridTopology3D { Open, Cylindrical, CylindricalTreeGauge };
 } // namespace sil::exterior
