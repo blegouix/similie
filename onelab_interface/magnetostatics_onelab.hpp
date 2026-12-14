@@ -58,6 +58,7 @@ struct Inputs
 {
     sil::basis_function::Reconstruction reconstruction
             = sil::basis_function::Reconstruction::Lagrange1;
+    int quadrature_points = 0;
     double current_density_magnitude_x = 0.0;
     double current_density_magnitude_z = 0.0;
     double num_turns = 1.0;
@@ -1283,7 +1284,8 @@ public:
             int order = 1,
             std::array<std::vector<bool>, 3> const& cuts = {},
             std::vector<sil::exterior::MappedCell3D> const& geometry = {},
-            sil::exterior::GridTopology3D topology = sil::exterior::GridTopology3D::Open)
+            sil::exterior::GridTopology3D topology = sil::exterior::GridTopology3D::Open,
+            int quadrature_points = 0)
         : m_equations(std::move(equations))
         , m_x_coords(x_coords)
         , m_y_coords(y_coords)
@@ -1293,7 +1295,15 @@ public:
         , m_nx(x_coords.extent(0))
         , m_ny(y_coords.extent(0))
         , m_nz(z_coords.extent(0))
-        , m_quadrature(order, x_coords, y_coords, z_coords, cuts, geometry, topology)
+        , m_quadrature(
+                  order,
+                  x_coords,
+                  y_coords,
+                  z_coords,
+                  cuts,
+                  geometry,
+                  topology,
+                  quadrature_points)
         , m_d(potential_coboundary<MemorySpace, PotentialCoboundary>(m_quadrature.grid()))
     {
         if (precompute_stencils)
@@ -3128,7 +3138,18 @@ Result run_on_hexahedral_grid(
     using Faces = sil::exterior::StructuredFormReconstruction<2>;
     using Edges = sil::exterior::StructuredFormReconstruction<1>;
     Quadrature const
-            basis(order, x_coords_host, y_coords_host, z_coords_host, cuts, geometry, topology);
+            basis(order,
+                  x_coords_host,
+                  y_coords_host,
+                  z_coords_host,
+                  cuts,
+                  geometry,
+                  topology,
+                  inputs.quadrature_points);
+    log_info(
+            logger,
+            "SimiLie 3D Gauss-Legendre quadrature: " + std::to_string(basis.points_per_cell())
+                    + " points per cell");
     auto const d = magnetostatics_local::potential_coboundary<Kokkos::HostSpace>(basis.grid());
     if (solver_settings.criterion != solvers::Criterion::PotentialTemporalDerivative) {
         auto rhs_host = Kokkos::create_mirror_view(rhs);
@@ -3245,7 +3266,8 @@ Result run_on_hexahedral_grid(
                 order,
                 cuts,
                 geometry,
-                topology);
+                topology,
+                inputs.quadrature_points);
         auto const operator_setup_duration = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - operator_setup_start);
         log_info(
@@ -3352,7 +3374,7 @@ Result run_on_hexahedral_grid(
                                                     DDimZ>(point.i, point.j, point.k))
                                   : response.field(b, 1. / cell_inputs_3d[c].mu);
                 auto const physical = Edges {}(point, magnetic_vector_potential_host);
-                auto const u = Quadrature::Rule::point(q % Quadrature::Rule::size);
+                auto const u = basis.reference_point(q);
                 for (int n = 0; n < 8; ++n) {
                     auto const tag = grid.ordered_nodes[grid.node_index(
                                                                 point.i + (n & 1),

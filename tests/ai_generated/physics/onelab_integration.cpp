@@ -517,6 +517,35 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
     }
 }
 
+TEST(OnelabIntegration, FormQuadratureUsesDegreeOrExplicitPointCount)
+{
+    using namespace sil::exterior;
+    using Quadrature = FormQuadrature3D<Kokkos::HostSpace>;
+    Kokkos::View<double*, Kokkos::HostSpace> x("coordinates", 4);
+    for (int i = 0; i < 4; ++i)
+        x(i) = i;
+    for (int degree : {1, 2, 3}) {
+        for (int requested : {0, 2, 3, 4}) {
+            SCOPED_TRACE(degree);
+            SCOPED_TRACE(requested);
+            Quadrature const rule(degree, x, x, x, {}, {}, GridTopology3D::Open, requested);
+            int const n = requested ? requested : degree + 1;
+            ASSERT_EQ(rule.points_per_cell(), n * n * n);
+            ASSERT_EQ(rule.size(), 27 * n * n * n);
+            double integral = 0.;
+            for (int q = 0; q < rule.size(); ++q) {
+                auto const u = rule.reference_point(q);
+                integral += rule.point(q).weight() * std::pow(u[0] * u[1] * u[2], 2 * n - 1);
+            }
+            EXPECT_NEAR(integral, 27. / std::pow(2 * n, 3), 1.e-13);
+        }
+    }
+    for (int invalid : {-1, 1, 5})
+        EXPECT_THROW(
+                Quadrature(3, x, x, x, {}, {}, GridTopology3D::Open, invalid),
+                std::invalid_argument);
+}
+
 TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
 {
     using namespace sil::exterior;
@@ -593,7 +622,7 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
             if (order == 1) {
                 flux += point.weight() * Faces {}(point, axial)[1];
                 cell_volume += point.weight();
-                if ((q + 1) % Quadrature::Rule::size == 0) {
+                if ((q + 1) % basis.points_per_cell() == 0) {
                     EXPECT_NEAR(flux, cell_volume, 1.e-12);
                     flux = 0.;
                     cell_volume = 0.;

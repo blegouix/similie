@@ -36,14 +36,14 @@ struct VertexQuadrature
     }
 };
 
-/** Tensor product Gauss-Legendre rule on [0,1]^Dimension, with one, two
- * or three points per axis (exact through degree 2*Order-1 per coordinate).
+/** Tensor product Gauss-Legendre rule on [0,1]^Dimension, with one to four
+ * points per axis (exact through degree 2*Order-1 per coordinate).
  * \important This operator and documentation is fully AI-generated.
  */
 template <std::size_t Dimension, std::size_t Order>
 struct GaussLegendreQuadrature
 {
-    static_assert(Dimension > 0 && Order >= 1 && Order <= 3);
+    static_assert(Dimension > 0 && Order >= 1 && Order <= 4);
     static constexpr std::size_t size = [] {
         std::size_t result = 1;
         for (std::size_t axis = 0; axis < Dimension; ++axis)
@@ -61,8 +61,13 @@ struct GaussLegendreQuadrature
                 result[axis] = 0.5;
             else if constexpr (Order == 2)
                 result[axis] = 0.5 + (index == 0 ? -1.0 : 1.0) * Kokkos::sqrt(3.0) / 6.0;
-            else
+            else if constexpr (Order == 3)
                 result[axis] = 0.5 + (static_cast<double>(index) - 1.0) * Kokkos::sqrt(15.0) / 10.0;
+            else {
+                double const sign = index == 0 || index == 3 ? 1. : -1.;
+                double const root = Kokkos::sqrt((15. + sign * 2. * Kokkos::sqrt(30.)) / 35.);
+                result[axis] = .5 * (1. + (index < 2 ? -root : root));
+            }
         }
         return result;
     }
@@ -77,6 +82,8 @@ struct GaussLegendreQuadrature
                 result *= 0.5;
             else if constexpr (Order == 3)
                 result *= index == 1 ? 4.0 / 9.0 : 5.0 / 18.0;
+            else if constexpr (Order == 4)
+                result *= (18. + (index == 0 || index == 3 ? -1. : 1.) * Kokkos::sqrt(30.)) / 72.;
         }
         return result;
     }

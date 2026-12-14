@@ -19,18 +19,29 @@ class FormQuadrature3D
     Kokkos::View<MapSample3D*, MemorySpace> m_maps;
     GridTopology3D m_topology;
     int m_nx, m_ny, m_nz;
+    int m_points;
+    std::array<double, 4> m_nodes {}, m_weights {};
+
+    template <int N>
+    void initialize_rule()
+    {
+        for (int q = 0; q < N; ++q) {
+            m_nodes[q] = GaussLegendreQuadrature<1, N>::point(q)[0];
+            m_weights[q] = GaussLegendreQuadrature<1, N>::weight(q);
+        }
+    }
 
 public:
-    using Rule = GaussLegendreQuadrature<3, 2>;
     struct Point
     {
         int i, j, k;
         StructuredComplex3D grid;
         Line const* line[3];
         MapSample3D const* map;
+        double reference_weight;
         KOKKOS_FUNCTION double weight() const
         {
-            return line[0]->width * line[1]->width * line[2]->width * Rule::weight(0)
+            return line[0]->width * line[1]->width * line[2]->width * reference_weight
                    * (map ? map->determinant : 1.);
         }
     };
@@ -42,17 +53,34 @@ public:
             Coordinates const& z,
             std::array<std::vector<bool>, 3> const& cuts = {},
             std::vector<MappedCell3D> const& geometry = {},
-            GridTopology3D topology = GridTopology3D::Open)
+            GridTopology3D topology = GridTopology3D::Open,
+            int points_per_axis = 0)
         : m_topology(topology)
         , m_nx(x.extent(0))
         , m_ny(y.extent(0))
         , m_nz(z.extent(0))
+        , m_points(points_per_axis == 0 ? order + 1 : points_per_axis)
     {
         if (order < 1 || order > 3 || m_nx < 2 || m_ny < 2 || m_nz < 2)
             throw std::invalid_argument("Invalid form reconstruction degree or grid dimensions");
         if (topology != GridTopology3D::Open && (geometry.empty() || m_nz < 5))
             throw std::invalid_argument(
                     "Cylindrical reconstruction requires mapped cells and at least four sectors");
+        // p+1 integrates products of degree-p polynomials on affine cells.
+        // Keep at least two points to avoid a one-point curl-curl rule.
+        switch (m_points) {
+        case 2:
+            initialize_rule<2>();
+            break;
+        case 3:
+            initialize_rule<3>();
+            break;
+        case 4:
+            initialize_rule<4>();
+            break;
+        default:
+            throw std::invalid_argument("Expected 0 (automatic), 2, 3 or 4 Gauss points per axis");
+        }
         std::array<std::vector<double>, 3> widths;
         int axis = 0;
         for (auto const& coords : {x, y, z}) {
@@ -69,7 +97,7 @@ public:
             auto const spans = periodic ? basis_function::periodic_spans(cells, order, breaks)
                                         : basis_function::uniform_spans(cells, order, h, breaks);
             auto& lines = m_lines[axis++];
-            lines = Kokkos::View<Line*, MemorySpace>("form basis", 2 * cells);
+            lines = Kokkos::View<Line*, MemorySpace>("form basis", m_points * cells);
             auto host = Kokkos::create_mirror_view(lines);
             for (int i = 0; i < cells; ++i) {
                 auto const& s = spans[i];
@@ -77,23 +105,22 @@ public:
                 if (!(dx > 0.))
                     throw std::invalid_argument("Expected increasing logical coordinates");
                 widths[axis - 1].push_back(dx);
-                for (int q = 0; q < 2; ++q)
-                    host(2 * i + q) = Line::evaluate(s, i, dx, Rule::point(q)[0]);
+                for (int q = 0; q < m_points; ++q)
+                    host(m_points * i + q) = Line::evaluate(s, i, dx, m_nodes[q]);
             }
             Kokkos::deep_copy(lines, host);
         }
         if (!geometry.empty()) {
-            if (geometry.size() != size() / Rule::size)
+            if (geometry.size() != size() / points_per_cell())
                 throw std::invalid_argument("Wrong mapped grid size");
             m_maps = decltype(m_maps)("map samples", size());
             auto host = Kokkos::create_mirror_view(m_maps);
             for (int q = 0; q < size(); ++q) {
-                int const cell = q / Rule::size;
+                int const cell = q / points_per_cell();
                 int const i = cell % (m_nx - 1), j = cell / (m_nx - 1) % (m_ny - 1),
                           k = cell / ((m_nx - 1) * (m_ny - 1));
                 host(q) = geometry
-                        [cell](Rule::point(q % Rule::size),
-                               {widths[0][i], widths[1][j], widths[2][k]});
+                        [cell](reference_point(q), {widths[0][i], widths[1][j], widths[2][k]});
                 if (!(host(q).determinant > 0.) || !std::isfinite(host(q).determinant))
                     throw std::invalid_argument("Inverted or singular mapped cell");
             }
@@ -104,23 +131,36 @@ public:
     {
         return {m_nx, m_ny, m_nz, m_topology};
     }
+    KOKKOS_FUNCTION int points_per_cell() const
+    {
+        return m_points * m_points * m_points;
+    }
+    KOKKOS_FUNCTION std::array<double, 3> reference_point(int q) const
+    {
+        return {m_nodes[q % m_points],
+                m_nodes[q / m_points % m_points],
+                m_nodes[q / (m_points * m_points) % m_points]};
+    }
     KOKKOS_FUNCTION int size() const
     {
-        return (m_nx - 1) * (m_ny - 1) * (m_nz - 1) * Rule::size;
+        return (m_nx - 1) * (m_ny - 1) * (m_nz - 1) * points_per_cell();
     }
     KOKKOS_FUNCTION Point point(int q) const
     {
-        int const cell = q / Rule::size;
+        int const cell = q / points_per_cell();
         int const i = cell % (m_nx - 1), j = cell / (m_nx - 1) % (m_ny - 1),
                   k = cell / ((m_nx - 1) * (m_ny - 1));
+        int const a = q % m_points, b = q / m_points % m_points,
+                  c = q / (m_points * m_points) % m_points;
         return {i,
                 j,
                 k,
                 grid(),
-                {&m_lines[0](2 * i + q % 2),
-                 &m_lines[1](2 * j + q / 2 % 2),
-                 &m_lines[2](2 * k + q / 4 % 2)},
-                m_maps.data() ? &m_maps(q) : nullptr};
+                {&m_lines[0](m_points * i + a),
+                 &m_lines[1](m_points * j + b),
+                 &m_lines[2](m_points * k + c)},
+                m_maps.data() ? &m_maps(q) : nullptr,
+                m_weights[a] * m_weights[b] * m_weights[c]};
     }
 };
 } // namespace sil::exterior

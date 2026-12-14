@@ -53,6 +53,16 @@ struct QuadratureChecks
                 unit_measure);
         errors(0) += Kokkos::abs(midpoint - 0.25) + Kokkos::abs(cubic - 1.0 / 16.0);
 
+        double const seventh = sil::exterior::quadrature(
+                sil::exterior::GaussLegendreQuadrature<3, 4>(),
+                [](auto const& point, std::size_t) {
+                    double const x = point[0] * point[1] * point[2];
+                    double const x2 = x * x;
+                    return x2 * x2 * x2 * x;
+                },
+                unit_measure);
+        errors(0) += Kokkos::abs(seventh - 1. / 512.);
+
         // A scalar fibre in 3D exercises dimension and fibre-rank independence.
         std::array<std::array<double, 3>, 8> positions {};
         std::array<std::array<double, 1>, 8> nodal {};

@@ -163,6 +163,7 @@ struct SilproProblem
     SupportedPhysics physics;
     SupportedSolver solver;
     sil::basis_function::Reconstruction reconstruction;
+    int quadrature_points = 0;
     ScalarFieldWithPowerCouplingProblem scalar_field;
     PotentialFlowProblem potential_flow;
     LinearElasticityProblem linear_elasticity;
@@ -476,6 +477,13 @@ inline solvers::Criterion parse_solver_criterion(std::string const& value)
     throw std::runtime_error("unsupported solver criterion '" + value + "' in .silpro file");
 }
 
+inline int quadrature_points(double value)
+{
+    if (value != 0. && value != 2. && value != 3. && value != 4.)
+        throw std::invalid_argument("QuadraturePoints must be 0 (automatic), 2, 3 or 4");
+    return static_cast<int>(value);
+}
+
 inline SilproProblem parse_silpro_problem(std::filesystem::path const& file)
 {
     SilproSection const root = parse_silpro_tree(file);
@@ -490,6 +498,8 @@ inline SilproProblem parse_silpro_problem(std::filesystem::path const& file)
                     get_value_or(problem_section, "Solver", "MinimizeStrongFormulationResidual")),
             .reconstruction = sil::basis_function::reconstruction_method(parse_number<double>(
                     get_value_or(solver_section, "Reconstruction", "1"))),
+            .quadrature_points = quadrature_points(parse_number<double>(
+                    get_value_or(solver_section, "QuadraturePoints", "0"))),
             .scalar_field = {},
             .potential_flow = {},
             .linear_elasticity = {},
@@ -1248,6 +1258,21 @@ private:
 
         if (problem.physics == SupportedPhysics::LinearMagnetostatics
             || problem.physics == SupportedPhysics::NonLinearMagnetostatics) {
+            publish_or_sync_number(
+                    problem_parameter_name("0Problem", "4QuadraturePoints"),
+                    "3D Gauss points per axis",
+                    "Automatic uses the reconstruction degree plus one. Fewer points reduce "
+                    "integration accuracy and cost.",
+                    problem.quadrature_points,
+                    0.,
+                    4.,
+                    1.,
+                    std::vector<double> {0., 2., 3., 4.},
+                    std::map<double, std::string> {
+                            {0, "Automatic (degree + 1)"},
+                            {2, "2 (8 per cell)"},
+                            {3, "3 (27 per cell)"},
+                            {4, "4 (64 per cell)"}});
             magnetostatics_onelab::synchronize_controls(
                     problem,
                     [&](std::string const& section, std::string const& name) {
@@ -1304,6 +1329,15 @@ private:
                     });
         }
 
+        if (problem.physics == SupportedPhysics::LinearMagnetostatics
+            || problem.physics == SupportedPhysics::NonLinearMagnetostatics) {
+            char const* points = std::getenv("SIMILIE_QUADRATURE_POINTS");
+            problem.quadrature_points = detail::quadrature_points(
+                    points ? detail::parse_number<double>(points)
+                           : get_first_number_value(
+                                     problem_parameter_name("0Problem", "4QuadraturePoints"),
+                                     problem.quadrature_points));
+        }
         if (char const* method = std::getenv("SIMILIE_RECONSTRUCTION")) {
             problem.reconstruction
                     = sil::basis_function::reconstruction_method(std::string_view(method));
@@ -1418,6 +1452,7 @@ private:
                 });
         auto mutable_inputs = inputs;
         mutable_inputs.reconstruction = problem.reconstruction;
+        mutable_inputs.quadrature_points = problem.quadrature_points;
         if (mutable_inputs.use_nonlinear_magnetic_material) {
             magnetostatics_onelab::detail::validate_nonlinear_bh_curve(
                     mutable_inputs.nonlinear_bh_curve);
