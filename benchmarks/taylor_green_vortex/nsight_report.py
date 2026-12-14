@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-from ci_campaign import MESH_SIZES, STRATEGIES, execute
+from ci_campaign import BASIS_FLAGS, MESH_SIZES, STRATEGIES, execute
 from nsys_report import (
     iteration_profiles,
     markdown,
@@ -269,6 +269,7 @@ def compute_command(
         f"--{transport}",
         f"--{coupling}",
         f"--N={n}",
+        *BASIS_FLAGS,
         *flags,
         "--no-snapshots",
         f"--output-dir={directory}",

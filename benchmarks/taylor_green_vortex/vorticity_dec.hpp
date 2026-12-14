@@ -24,10 +24,10 @@ using ThreeFormTensor = sil::tensor::Tensor<
         Field::memory_space>;
 
 /** Compatible vorticity complex. W=d U is a primal two-cochain.
- * B is the primal two-cochain representing the Hodge dual of vector potential A:
- * Delta_H B=W, d B=0 (Coulomb gauge), U=delta B. Thus delta U=0 and
- * d U=W up to the elliptic solve residual. Pointwise fields are reconstructed
- * only for nonlinear transport and output; they never replace these identities.
+ * B is the primal two-cochain representing the Hodge dual of vector potential
+ * A: Delta_H B=W, d B=0 (Coulomb gauge), U=delta B. Thus delta U=0 and d U=W up
+ * to the elliptic solve residual. Pointwise fields are reconstructed only for
+ * nonlinear transport and output; they never replace these identities.
  * \important This operator and documentation is fully AI-generated.
  */
 class VorticityDEC
@@ -214,16 +214,20 @@ public:
                                 element,
                                 sil::tensor::PeriodicExtrapolationRule {});
                     });
+            m_grid.transfer.transfer<TwoForm>(reduced, true, true);
         } else
             m_grid.reduce(reduced, physical);
         unpack(m_two, cochain);
     }
-    void reconstruct_one_form(Field const& cochain, Field const& output, bool at_vertices = false)
+    void reconstruct_one_form(
+            Field const& cochain,
+            Field const& output,
+            FormSampling sampling = FormSampling::Midpoint)
     {
         pack(cochain, m_one);
         sil::exterior::Cochain<VectorTensor> const reduced(tensor<Vector>(m_one));
         sil::exterior::Form<VectorTensor> const physical(tensor<Vector>(m_physical_one));
-        if (at_vertices) {
+        if (sampling == FormSampling::Vertex) {
             PositionTensor const geometry = m_grid.geometry();
             ddc::parallel_for_each(
                     "observe_one_form",
@@ -237,16 +241,20 @@ public:
                                 element,
                                 sil::tensor::PeriodicExtrapolationRule {});
                     });
+            m_grid.transfer.transfer<Vector>(physical, false, true);
         } else
-            m_grid.reconstruct(physical, reduced);
+            m_grid.reconstruct(physical, reduced, sampling);
         unpack(m_physical_one, output);
     }
-    void reconstruct_two_form(Field const& cochain, Field const& output, bool at_vertices = false)
+    void reconstruct_two_form(
+            Field const& cochain,
+            Field const& output,
+            FormSampling sampling = FormSampling::Midpoint)
     {
         pack(cochain, m_two);
         sil::exterior::Cochain<TwoFormTensor> const reduced(tensor<TwoForm>(m_two));
         sil::exterior::Form<TwoFormTensor> const physical(tensor<TwoForm>(m_physical_two));
-        if (at_vertices) {
+        if (sampling == FormSampling::Vertex) {
             PositionTensor const geometry = m_grid.geometry();
             ddc::parallel_for_each(
                     "observe_two_form",
@@ -262,8 +270,9 @@ public:
                                 element,
                                 sil::tensor::PeriodicExtrapolationRule {});
                     });
+            m_grid.transfer.transfer<TwoForm>(physical, false, true);
         } else
-            m_grid.reconstruct(physical, reduced);
+            m_grid.reconstruct(physical, reduced, sampling);
         sil::tensor::Tensor const axial = tensor<sil::tensor::Covariant<VolumeDirection>>(m_axial);
         MetricTensor const metric = m_grid.euclidean_metric();
         ddc::parallel_for_each(
@@ -355,7 +364,6 @@ public:
                 m_grid.cells,
                 KOKKOS_LAMBDA(int i) { output(0, i) *= -1; });
     }
-
 
     double closure_rms(Field const& two_cochain)
     {

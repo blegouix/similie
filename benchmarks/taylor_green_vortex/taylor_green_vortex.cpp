@@ -605,6 +605,8 @@ public:
         if (m_file < 0)
             throw std::runtime_error("Cannot create HDF5 output");
         string_attribute(m_file, "configuration", configuration.name());
+        string_attribute(m_file, "basis", configuration.basis);
+        string_attribute(m_file, "order", std::to_string(configuration.order));
         if (configuration.coupling != Coupling::HD)
             string_attribute(
                     m_file,
@@ -874,17 +876,20 @@ void validate()
     Simulation simulation(nodes, physics);
     Monitor const initial = simulation.monitor(0);
     double const symbol = 2 * std::sin(simulation.dec.h / 2) / simulation.dec.h;
-    // Vertex quadrature of sin(x) sin(y) multiplies the face-centred
-    // potential by cos(h/2)^2. Quadratic cochain monitors inherit its square.
-    double const projection_norm = std::pow(std::cos(simulation.dec.h / 2), 4);
+    auto const transfer = sil::exterior::PeriodicFormSymbol::
+            evaluate(StructuredGrid::basis_method(configuration), simulation.dec.h);
+    double const projection_norm
+            = std::pow(std::cos(simulation.dec.h / 2) * transfer.vertex_projection, 4);
+    double const mean = transfer.mean;
     double const expected = physics == Physics::Incompressible
-                                    ? 0.125 * symbol * symbol * projection_norm
+                                    ? 0.125 * symbol * symbol * projection_norm / (mean * mean)
                                     : 0.125;
     if (std::abs(initial.energy - expected) > 1e-10
         || (physics == Physics::Incompressible && initial.divergence > 1e-10))
         throw std::runtime_error("Initial kinetic energy or periodic divergence is incorrect");
     if (physics == Physics::Incompressible
-        && std::abs(initial.enstrophy - 0.375 * std::pow(symbol, 4) * projection_norm) > 1e-10)
+        && std::abs(initial.enstrophy - 0.375 * std::pow(symbol / mean, 4) * projection_norm)
+                   > 1e-10)
         throw std::runtime_error("Initial DEC enstrophy is incorrect");
     double initial_velocity_rms = 0;
     Field constant("constant", 1, simulation.dec.cells), lap("lap", 1, simulation.dec.cells);
@@ -919,7 +924,8 @@ void validate()
                 KOKKOS_LAMBDA(int i, double& sum) {
                     int const stride = axis == 0 ? n * n : (axis == 1 ? n : 1);
                     double const x = -std::numbers::pi + ((i / stride) % n) * h;
-                    double const gradient_error = derivative(axis, i) - (sin(x + h) - sin(x)) / h;
+                    double const gradient_error
+                            = derivative(axis, i) - (sin(x + h) - sin(x)) / (h * mean);
                     double const laplacian_error
                             = lap(0, i) + 4 * sin(h / 2) * sin(h / 2) / (h * h) * sin(x);
                     sum += gradient_error * gradient_error + laplacian_error * laplacian_error;
@@ -1011,8 +1017,8 @@ void validate()
                 simulation.dec.cells,
                 KOKKOS_LAMBDA(int i, double& sum) {
                     double const x = -std::numbers::pi + (i / (n * n)) * h;
-                    double const expected
-                            = Reference::reference_pressure - h / (2 * sin(h / 2)) * cos(x - h / 2);
+                    double const expected = Reference::reference_pressure
+                                            - mean * h / (2 * sin(h / 2)) * cos(x - h / 2);
                     double const difference = uniform_pressure(0, i) - expected;
                     sum += difference * difference;
                 },
@@ -1291,7 +1297,8 @@ double run_trajectory(benchmark::State* benchmark_state)
             throw std::runtime_error("Invalid solver timing");
         std::ofstream performance(base.string() + ".performance.json");
         performance << std::setprecision(17) << "{\"configuration\":\"" << configuration.name()
-                    << "\",\"laplacian\":\""
+                    << "\",\"basis\":\"" << configuration.basis
+                    << "\",\"order\":" << configuration.order << ",\"laplacian\":\""
                     << (configuration.staged_laplacian ? "staged" : "direct") << "\",\"staging\":\""
                     << configuration.staging_name() << "\",\"operators\":\""
                     << configuration.operator_name() << "\",\"mode\":\""
@@ -1405,11 +1412,13 @@ int main(int argc, char** argv)
 {
     try {
         int retained = 1;
+        bool explicit_size = false;
         for (int i = 1; i < argc; ++i) {
             std::string const arg = argv[i];
             if (arg.starts_with("--benchmark_out=") || arg == "--benchmark_out")
                 benchmark_output_requested = true;
             if (arg.starts_with("--N=")) {
+                explicit_size = true;
                 std::string const value = arg.substr(4);
                 std::size_t consumed = 0;
                 nodes = std::stoi(value, &consumed);
@@ -1438,6 +1447,9 @@ int main(int argc, char** argv)
                     std::cout << "Taylor-Green options: --N=64 --incompressible|--compressible "
                                  "--ideal|--resistive --hd|--ehd|--mhd|--fmhd --validate "
                                  "--output-dir=PATH --reference --monitor --no-snapshots\n"
+                                 "Basis: --basis=constant|lagrange|splines|fourier --order=1 "
+                                 "(also 2 for Lagrange, 3 for splines). --N selects one suite "
+                                 "size.\n"
                                  "Suites: --strategy-suite (seven strategies at N=64,128); "
                                  "--reference-suite (staged weighted discrete Hodge star at "
                                  "N=64,128).\n"
@@ -1509,9 +1521,13 @@ int main(int argc, char** argv)
         benchmark::AddCustomContext("configuration", configuration.name());
         benchmark::AddCustomContext("Re", "1600");
         benchmark::AddCustomContext("Pr", "0.71");
+        benchmark::AddCustomContext("basis", configuration.basis);
+        benchmark::AddCustomContext("order", std::to_string(configuration.order));
+        std::vector<int> const sizes
+                = explicit_size ? std::vector<int> {nodes} : std::vector<int> {64, 128};
         if (strategy_suite) {
             for (int strategy = 0; strategy < 7; ++strategy)
-                for (int n : {64, 128})
+                for (int n : sizes)
                     register_case(
                             select_strategy(configuration, strategy),
                             n,
@@ -1519,7 +1535,7 @@ int main(int argc, char** argv)
                             output_directory / ("strategy-" + std::to_string(strategy + 1))
                                     / ("N" + std::to_string(n)));
         } else if (reference_suite) {
-            for (int n : {64, 128})
+            for (int n : sizes)
                 register_case(
                         select_strategy(configuration, 3),
                         n,

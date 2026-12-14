@@ -11,6 +11,7 @@
 #include <ddc/ddc.hpp>
 
 #include <similie/exterior/exterior.hpp>
+#include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
 #include <similie/tensor/periodic_extrapolation_rule.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 #include <similie/tensor/tensor_indices/identity_tensor.hpp>
@@ -20,11 +21,13 @@
 #include "laplacian_mode.hpp"
 
 namespace taylor_green_vortex {
-/** Benchmark storage and field placement, delegating all differential operators.
- * Geometry and Hodge stars are computed by exterior, never supplied as h powers.
- * Periodic cochain samples wrap; geometry is unwrapped, including a halo, so the
- * seam never becomes an edge of length 2*pi-h. Cochains and cell-local physical
- * coefficients are connected only by the library reduction/reconstruction maps.
+enum class FormSampling { Midpoint, Vertex, Mean };
+/** Benchmark storage and field placement, delegating all differential
+ * operators. Geometry and Hodge stars are computed by exterior, never supplied
+ * as h powers. Periodic cochain samples wrap; geometry is unwrapped, including
+ * a halo, so the seam never becomes an edge of length 2*pi-h. Cochains and
+ * cell-local physical coefficients are connected only by the library
+ * reduction/reconstruction maps.
  * \important This operator and documentation is fully AI-generated.
  */
 class StructuredGrid
@@ -137,7 +140,6 @@ class StructuredGrid
                         Field::memory_space>(field.data(), domain));
     }
 
-
 public:
     // NVCC requires methods enclosing extended device lambdas to be public.
     void reduce_one_form()
@@ -167,6 +169,18 @@ public:
         reconstruct(sil::exterior::Form(pointwise), sil::exterior::Cochain(cochain));
     }
 
+    static sil::basis_function::Reconstruction basis_method(Configuration const& selected)
+    {
+        using Method = sil::basis_function::Reconstruction;
+        if (selected.basis == "fourier")
+            return Method::Fourier;
+        if (selected.basis == "splines")
+            return selected.order == 3 ? Method::Spline3 : Method::Spline1;
+        if (selected.basis == "lagrange")
+            return selected.order == 2 ? Method::Lagrange2 : Method::Lagrange1;
+        return Method::Constant;
+    }
+    sil::exterior::PeriodicFormTransfer const transfer;
     Configuration const configuration;
     int const n, cells;
     double const h;
@@ -198,6 +212,7 @@ public:
         , m_scalar("scalar_operator_workspace", 1, nodes * nodes * nodes)
         , m_gradient_cochains("velocity_gradient_cochains", 1, 9 * nodes * nodes * nodes)
         , m_gradient_coefficients("velocity_gradient_coefficients", 1, 9 * nodes * nodes * nodes)
+        , transfer(nodes, basis_method(selected))
         , configuration(selected)
         , n(nodes)
         , cells(nodes * nodes * nodes)
@@ -322,7 +337,10 @@ public:
     }
 
     template <sil::exterior::FormType Output, sil::exterior::CochainType Input>
-    void reconstruct(Output const& output, Input const& input) const
+    void reconstruct(
+            Output const& output,
+            Input const& input,
+            FormSampling sampling = FormSampling::Midpoint) const
     {
         if (m_one_diagonal_reconstruction)
             reconstruct_batch(*m_one_diagonal_reconstruction, output, input);
@@ -346,6 +364,8 @@ public:
                             SpatialDomain::discrete_element_type> {},
                     output,
                     input);
+        if (sampling == FormSampling::Midpoint)
+            transfer.transfer<Vector>(output, false);
     }
     void reduce(
             sil::exterior::Cochain<VectorTensor> const& output,
@@ -380,10 +400,12 @@ public:
                         }
                     });
         }
+        transfer.transfer<Vector>(output, true);
     }
     void reconstruct(
             sil::exterior::Form<TwoFormTensor> const& output,
-            sil::exterior::Cochain<TwoFormTensor> const& input) const
+            sil::exterior::Cochain<TwoFormTensor> const& input,
+            FormSampling sampling = FormSampling::Midpoint) const
     {
         if (m_two_diagonal_reconstruction)
             (*m_two_diagonal_reconstruction)(output, input);
@@ -414,6 +436,8 @@ public:
                         }
                     });
         }
+        if (sampling == FormSampling::Midpoint)
+            transfer.transfer<TwoForm>(output, false);
     }
     void reduce(
             sil::exterior::Cochain<TwoFormTensor> const& output,
@@ -448,6 +472,7 @@ public:
                         }
                     });
         }
+        transfer.transfer<TwoForm>(output, true);
     }
     KOKKOS_FUNCTION static int neighbor(int index, int axis, int offset, int nodes)
     {

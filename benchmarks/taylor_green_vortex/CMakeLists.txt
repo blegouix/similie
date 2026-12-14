@@ -25,6 +25,12 @@ target_include_directories(taylor_green_vortex PRIVATE "${CMAKE_CURRENT_BINARY_D
 target_link_libraries(taylor_green_vortex PRIVATE sil::sil benchmark::benchmark HDF5::HDF5 Ginkgo::ginkgo DDC::pdi)
 configure_file(post_process.py post_process.py COPYONLY)
 if(BUILD_TESTING)
+    add_test(NAME tgv_basis_functions
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ai_generated/test_tgv_basis.py"
+            "$<TARGET_FILE:taylor_green_vortex>")
+    set_tests_properties(tgv_basis_functions PROPERTIES
+        ENVIRONMENT "OMP_NUM_THREADS=2;OMP_PROC_BIND=false")
     add_test(NAME tgv_initial_velocity_convergence
         COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ai_generated/test_tgv_initial_convergence.py"

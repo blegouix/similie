@@ -37,10 +37,10 @@ struct ElectromagneticReference
     static constexpr double electric_resistivity = 10;
 };
 
-/** EHD: evolve charge and reconstruct electrostatic D by a periodic Gauss solve.
- * MHD: evolve closed primal magnetic two-cochains. FMHD: also evolve electric
- * one-cochains and charge, using the same current in Ampere and continuity.
- * Native d and delta give d B_t=0 and (div D-charge)_t=0 in FMHD.
+/** EHD: evolve charge and reconstruct electrostatic D by a periodic Gauss
+ * solve. MHD: evolve closed primal magnetic two-cochains. FMHD: also evolve
+ * electric one-cochains and charge, using the same current in Ampere and
+ * continuity. Native d and delta give d B_t=0 and (div D-charge)_t=0 in FMHD.
  * Fluid energy is evolved separately with J.E, paired on the same edges as
  * Ampere/Ohm. The library assembly's Fluid energy convention applies here.
  * \important This operator and documentation is fully AI-generated.
@@ -385,18 +385,22 @@ public:
                     for (int a = 0; a < 3; ++a)
                         acceleration(a, i) = force_value[a];
                 });
-        m_dec.reconstruct_one_form(j, m_current_edges);
-        m_dec.reconstruct_one_form(e, m_electric_edges);
+        // Pair J and E with the same discrete Hodge mass as Ampere and
+        // Faraday. On this uniform grid the pairing is a dot product of
+        // edge means. Point samples remain available for the material laws.
+        m_dec.reconstruct_one_form(j, m_current_edges, FormSampling::Mean);
+        m_dec.reconstruct_one_form(e, m_electric_edges, FormSampling::Mean);
         Field const je = m_current_edges, ee = m_electric_edges, me = m_motional_edges,
                     power = fluid_power, heating = joule_heating;
         KokkosBlas::dot(Kokkos::subview(power, 0, Kokkos::ALL), je, ee);
         if (!resistive)
             Kokkos::deep_copy(heating, 0.0);
         else if (coupling == Coupling::MHD) {
-            KokkosBlas::dot(Kokkos::subview(heating, 0, Kokkos::ALL), je, je);
+            KokkosBlas::dot(Kokkos::subview(heating, 0, Kokkos::ALL), current, current);
             KokkosBlas::scal(heating, ElectromagneticReference::magnetic_resistivity, heating);
         } else {
             // Joule heating uses the electric field in the material rest frame.
+            Kokkos::deep_copy(ee, electric_field);
             KokkosBlas::axpby(coupling == Coupling::FMHD ? 1.0 : 0.0, me, 1.0, ee);
             KokkosBlas::dot(Kokkos::subview(heating, 0, Kokkos::ALL), ee, ee);
             KokkosBlas::
@@ -529,8 +533,8 @@ public:
                         magnetic_rate(a, i) = rate(a + 4, i);
                     }
                 });
-        m_dec.reconstruct_one_form(electric_rate, m_motional_edges);
-        m_dec.reconstruct_two_form(magnetic_rate, m_current_edges);
+        m_dec.reconstruct_one_form(electric_rate, m_motional_edges, FormSampling::Mean);
+        m_dec.reconstruct_two_form(magnetic_rate, m_current_edges, FormSampling::Mean);
         Field const d = m_displacement_edges, b = m_magnetic_faces, ddot = m_motional_edges,
                     bdot = m_current_edges;
         using FlatField = Kokkos::
@@ -547,8 +551,8 @@ public:
     // time, magnetic energy, electric energy, J.E, heat, divB, Gauss, charge, energy exchange residual.
     std::array<double, 9> monitor(double time)
     {
-        m_dec.reconstruct_one_form(m_d, m_displacement_edges);
-        m_dec.reconstruct_two_form(m_b, m_magnetic_faces);
+        m_dec.reconstruct_one_form(m_d, m_displacement_edges, FormSampling::Mean);
+        m_dec.reconstruct_two_form(m_b, m_magnetic_faces, FormSampling::Mean);
         Field const d = m_displacement_edges, b = m_magnetic_faces, power = fluid_power,
                     heat = joule_heating, gauss = gauss_error, charge = charge_density;
         using FlatField = Kokkos::

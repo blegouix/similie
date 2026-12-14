@@ -32,7 +32,6 @@ mesh_output_dir="$(dirname "${mesh_file}")"
 direct_h5_file="${mesh_output_dir}/similie_linear_magnetostatics.h5"
 default_result_file="${mesh_output_dir}/similie_magnetostatics_inputs.pos"
 legacy_result_file="${mesh_output_dir}/similie_linear_magnetostatics_inputs.pos"
-getdp_l_rel_tolerance="${SIMILIE_ONELAB_GETDP_L_REL_TOLERANCE:-0.20}"
 
 if [[ ! -f "${geometry_file}" ]]; then
     echo "missing inductor geometry file: ${geometry_file}" >&2
@@ -132,9 +131,10 @@ case "${model_dimension}" in
         exit 1
         ;;
 esac
-if [[ -z "${SIMILIE_ONELAB_GETDP_L_REL_TOLERANCE+x}" && "${model_dimension}" -eq 3 ]]; then
-    # TODO restrict tolerance
-    getdp_l_rel_tolerance=0.3
+if [[ "${model_dimension}" -eq 2 ]]; then
+    getdp_l_rel_tolerance="${SIMILIE_ONELAB_GETDP_L_REL_TOLERANCE:-0.03}"
+else
+    getdp_l_rel_tolerance="${SIMILIE_ONELAB_GETDP_L_REL_TOLERANCE:-0.05}"
 fi
 
 getdp_solver_args=()
@@ -452,7 +452,7 @@ surface_measure, gap_length, length_z = parse_mesh_airgap_geometry(
     mesh_file, airgap_tag, logged_length_z
 )
 mu0 = 4.0e-7 * math.pi
-# SimiLie uses N*Phi/I in 2D and the volume integral of B.H divided by I^2 in 3D.
+# Both solvers use winding flux linkage in 2D and the integral of B.H / I^2 in 3D.
 # GetDP's post-processing additionally restores the inherited symmetry copies.
 similie_l = similie_logged_l * symmetry_factor
 # AIRGAP covers the entire central pole of the full device. With zero core

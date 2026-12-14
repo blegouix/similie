@@ -365,7 +365,8 @@ public:
 
 /** Evolve W=dU, reconstruct B=*A by Delta_H B=W, and recover U=delta B.
  * The closed two-cochain gauge dB=0 is the Coulomb gauge div A=0.
- * Harmonic velocity is evolved separately when an external force has nonzero mean.
+ * Harmonic velocity is evolved separately when an external force has nonzero
+ * mean.
  * \important This operator and documentation is fully AI-generated.
  */
 class IncompressibleSolver
@@ -610,9 +611,9 @@ public:
             Field const& observed_vorticity,
             Field const& observed_potential)
     {
-        m_dec.reconstruct_one_form(m_one, observed_velocity, true);
-        m_dec.reconstruct_two_form(state, observed_vorticity, true);
-        m_dec.reconstruct_two_form(m_potential, observed_potential, true);
+        m_dec.reconstruct_one_form(m_one, observed_velocity, FormSampling::Vertex);
+        m_dec.reconstruct_two_form(state, observed_vorticity, FormSampling::Vertex);
+        m_dec.reconstruct_two_form(m_potential, observed_potential, FormSampling::Vertex);
         std::array<double, 3> const harmonic = mean_velocity;
         Kokkos::parallel_for(
                 "observed_velocity_harmonic",

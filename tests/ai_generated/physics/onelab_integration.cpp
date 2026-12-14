@@ -67,6 +67,37 @@ TEST(OnelabIntegration, PlanarExtrusionAndCurrentSection)
     check_diagnostics(grid, 2.0, 2);
 }
 
+TEST(OnelabIntegration, SignedWindingInductance)
+{
+    sil::onelab_interface::gmsh::StructuredGrid2D grid;
+    grid.x_coords = {0., 1., 3., 4.};
+    grid.y_coords = {0., 2., 5.};
+    std::vector<magnetostatics::detail::CellInputFields> cells(6);
+    for (int j = 0; j < 2; ++j) {
+        cells[grid.cell_index(0, j)].current_density[2] = 4.;
+        cells[grid.cell_index(2, j)].current_density[2] = -4.;
+    }
+    auto const load = magnetostatics::detail::winding_load(
+            grid,
+            cells,
+            sil::basis_function::uniform_spans(3, 1, [&](int i) { return grid.x_coords[i]; }),
+            sil::basis_function::uniform_spans(2, 1, [&](int j) { return grid.y_coords[j]; }));
+    // Each side carries 20 ampere-turns. Mean A_z differs by 3 regardless of gauge.
+    for (double offset : {0., 17.}) {
+        magnetostatics::Result result;
+        result.mesh_dimensions = {4, 3, 1};
+        result.diagnostic_current_integral = 20.;
+        result.diagnostic_flux_integral = 99.;
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 4; ++i)
+                result.potential_current_integral
+                        += 2. * load[grid.node_index(i, j)] * (offset - grid.x_coords[i]);
+        EXPECT_DOUBLE_EQ(result.inductance(10.), 30.);
+        result.diagnostic_current_integral = 0.;
+        EXPECT_DOUBLE_EQ(result.inductance(10.), 0.);
+    }
+}
+
 TEST(OnelabIntegration, SpatialSurfaceAndMiddleCurrentSection)
 {
     sil::onelab_interface::gmsh::StructuredGrid3D grid;

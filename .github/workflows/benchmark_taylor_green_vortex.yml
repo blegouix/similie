@@ -34,13 +34,14 @@ jobs:
 
   physics:
     needs: run-taylor-green-vortex-benchmark
-    name: ${{ matrix.fluid }}-${{ matrix.transport }}-${{ matrix.coupling }}
+    name: ${{ matrix.fluid }}-${{ matrix.transport }}-${{ matrix.coupling }}-${{ matrix.basis }}
     runs-on: [self-hosted, linux]
     timeout-minutes: 1380
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
+        basis: [constant, lagrange, splines, fourier]
         fluid: [incompressible, compressible]
         transport: [ideal, resistive]
         coupling: [hd, ehd, mhd, fmhd]
@@ -48,6 +49,7 @@ jobs:
         - transport: resistive
           coupling: hd
     env:
+      TGV_BASIS: ${{ matrix.basis }}
       FLUID: ${{ matrix.fluid }}
       TRANSPORT: ${{ matrix.transport }}
       COUPLING: ${{ matrix.coupling }}
@@ -64,7 +66,7 @@ jobs:
         [[ "${target_sha}" =~ ^[0-9a-f]{40}$ ]]
         echo "target_sha=${target_sha}" >> "${GITHUB_OUTPUT}"
         echo "TARGET_SHA=${target_sha}" >> "${GITHUB_ENV}"
-        echo "CI_ROOT=${RUNNER_TEMP}/similie-tgv-cuda-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${FLUID}-${TRANSPORT}-${COUPLING}" >> "${GITHUB_ENV}"
+        echo "CI_ROOT=${RUNNER_TEMP}/similie-tgv-cuda-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${FLUID}-${TRANSPORT}-${COUPLING}-${TGV_BASIS}" >> "${GITHUB_ENV}"
         echo "BUILD_ROOT=${RUNNER_WORKSPACE}/builds/cuda" >> "${GITHUB_ENV}"
     - name: Check persistent CUDA build commit tag
       run: |
@@ -76,7 +78,7 @@ jobs:
       id: benchmark
       run: |
         set -euo pipefail
-        container_name="similie-tgv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${FLUID}-${TRANSPORT}-${COUPLING}-performance"
+        container_name="similie-tgv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${FLUID}-${TRANSPORT}-${COUPLING}-${TGV_BASIS}-performance"
         publish_performance_report() {
           if [ -n "${container_name:-}" ]; then
             docker rm -f "${container_name}" >/dev/null 2>&1 || true
@@ -91,7 +93,7 @@ jobs:
         mkdir -p "${CI_ROOT}/results"
         docker image inspect "similie_env:${TARGET_SHA}" >/dev/null
         docker run --rm --gpus all --entrypoint bash --user "$(id -u):$(id -g)" --name "${container_name}" \
-          -e CI_ROOT -e FLUID -e TRANSPORT -e COUPLING \
+          -e TGV_BASIS -e CI_ROOT -e FLUID -e TRANSPORT -e COUPLING \
           -e TARGET_SHA -e BUILD_ROOT -e HOME="${BUILD_ROOT}/home" \
           -e SIMILIE_SOLVER_PROGRESS_STRIDE=0 \
           -e SIMILIE_SOLVER_QUIET=1 \
@@ -113,7 +115,7 @@ jobs:
     - name: Collect first kernel invocations in each iteration region
       run: |
         set -euo pipefail
-        container_name="similie-tgv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${FLUID}-${TRANSPORT}-${COUPLING}-compute"
+        container_name="similie-tgv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${FLUID}-${TRANSPORT}-${COUPLING}-${TGV_BASIS}-compute"
         cleanup_compute() {
           docker rm -f "${container_name}" >/dev/null 2>&1 || true
         }
@@ -124,7 +126,7 @@ jobs:
           --memory=8g --memory-swap=32g \
           -e PROFILING_DETAIL="${PROFILING_DETAIL:-full}" \
           -e HOT_KERNELS="${HOT_KERNELS:-20}" \
-          -e CI_ROOT -e FLUID -e TRANSPORT -e COUPLING \
+          -e TGV_BASIS -e CI_ROOT -e FLUID -e TRANSPORT -e COUPLING \
           -e BUILD_ROOT -e HOME="${BUILD_ROOT}/home" \
           -e SIMILIE_SOLVER_PROGRESS_STRIDE=0 -e SIMILIE_SOLVER_QUIET=1 \
           -e PYTHONDONTWRITEBYTECODE=1 \
@@ -142,7 +144,7 @@ jobs:
               --transport "${TRANSPORT}" --coupling "${COUPLING}"
           ' &
         wait $!
-    - name: Report iteration regions and all kernel performance for all 14 cases
+    - name: Report iteration regions and all kernel performance for all selected cases
       if: ${{ !cancelled() && steps.benchmark.outcome != 'skipped' }}
       run: |
         set -euo pipefail
@@ -162,7 +164,7 @@ jobs:
         }
         trap publish_nsight_report EXIT
         docker run --rm --gpus all --entrypoint bash --user "$(id -u):$(id -g)" \
-          -e CI_ROOT -e BUILD_ROOT -e PYTHONDONTWRITEBYTECODE=1 \
+          -e TGV_BASIS -e CI_ROOT -e BUILD_ROOT -e PYTHONDONTWRITEBYTECODE=1 \
           -v "${CI_ROOT}:${CI_ROOT}" -v "${BUILD_ROOT}:${BUILD_ROOT}" \
           -w "${BUILD_ROOT}/build" "similie_env:${TARGET_SHA}" -lc '
             set -euo pipefail
@@ -173,7 +175,7 @@ jobs:
       if: matrix.coupling == 'hd'
       run: |
         set -euo pipefail
-        container_name="similie-tgv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${FLUID}-${TRANSPORT}-${COUPLING}-validation"
+        container_name="similie-tgv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${FLUID}-${TRANSPORT}-${COUPLING}-${TGV_BASIS}-validation"
         publish_validation_report() {
           if [ -n "${container_name:-}" ]; then
             docker rm -f "${container_name}" >/dev/null 2>&1 || true
@@ -186,7 +188,7 @@ jobs:
         trap 'exit 130' INT
         trap 'exit 143' TERM
         docker run --rm --gpus all --entrypoint bash --user "$(id -u):$(id -g)" --name "${container_name}" \
-          -e CI_ROOT -e FLUID -e TRANSPORT -e COUPLING \
+          -e TGV_BASIS -e CI_ROOT -e FLUID -e TRANSPORT -e COUPLING \
           -e TARGET_SHA -e BUILD_ROOT -e HOME="${BUILD_ROOT}/home" \
           -e SIMILIE_SOLVER_PROGRESS_STRIDE=0 -e SIMILIE_SOLVER_QUIET=1 \
           -e PYTHONDONTWRITEBYTECODE=1 \
@@ -206,7 +208,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: tgv-cuda-${{ matrix.fluid }}-${{ matrix.transport }}-${{ matrix.coupling }}-${{ steps.target.outputs.target_sha }}
+        name: tgv-cuda-${{ matrix.fluid }}-${{ matrix.transport }}-${{ matrix.coupling }}-${{ matrix.basis }}-${{ steps.target.outputs.target_sha }}
         path: ${{ env.CI_ROOT }}/results/
         if-no-files-found: error
         compression-level: 1

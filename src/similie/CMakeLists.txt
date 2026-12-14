@@ -4,6 +4,7 @@
 add_library(similie_basis_function STATIC
     basis_function/spline_line.cpp
     basis_function/fourier_line.cpp
+    exterior/reduction_and_reconstruction/periodic_form_transfer.cpp
 )
 target_link_libraries(similie_basis_function PUBLIC DDC::splines DDC::fft)
 if(Kokkos_ENABLE_CUDA)

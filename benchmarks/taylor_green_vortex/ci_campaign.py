@@ -21,7 +21,18 @@ import numpy as np
 from post_process import process
 from nsys_report import profile_command, summarize_profile
 
-MESH_SIZES = (64, 128)
+
+# Each workflow job owns a basis, including its Systems and Compute captures.
+# Keep the original coarse/fine refinement check for the baseline.
+def basis_suite(basis):
+    order = {"constant": 1, "lagrange": 2, "splines": 3, "fourier": 1}[basis]
+    return order, (64, 128) if basis == "constant" else (64,)
+
+
+BASIS = os.environ.get("TGV_BASIS", "constant")
+ORDER, MESH_SIZES = basis_suite(BASIS)
+BASIS_FLAGS = (f"--basis={BASIS}", f"--order={ORDER}")
+
 PERFORMANCE_STEPS = 5
 STRATEGY_RTOL = 1e-7
 STRATEGY_ATOL = 1e-9
@@ -125,6 +136,26 @@ def execute(command, directory, environment=None, timeout=None, stream_output=Tr
             )
 
 
+def initial_energy(n, basis, order):
+    # The initial potential is a product of first harmonics. Its face
+    # projection has two integrated directions and velocity has one.
+    a = np.pi / n
+    c = np.cos(2 * a)
+    projection = np.cos(a)
+    mean = 1.0
+    if basis == "fourier":
+        projection = mean = np.sinc(1 / n)
+    elif basis == "lagrange" and order == 2:
+        projection *= (7 - c) / 6
+        mean = (11 + c) / 12
+    elif basis == "splines" and order == 3:
+        projection *= (5 + c) / (2 * (2 + c))
+        mean = (230 + 152 * c + 2 * np.cos(4 * a)) / (128 * (2 + c))
+    elif basis in ("lagrange", "splines"):
+        mean = (3 + c) / 4
+    return 0.125 * np.sinc(1 / n) ** 2 * projection**4 / mean**2
+
+
 def validate_trajectory(path, configuration, n, reference=False):
     record = json.loads(path.read_text())
     if record["configuration"] != configuration or record["N"] != n:
@@ -169,12 +200,14 @@ def validate_trajectory(path, configuration, n, reference=False):
                 monitors[:, 11:13] <= 0
             ):
                 raise ValueError(f"Invalid final time, density, or pressure: {hdf}")
-            initial_energy = (
-                0.125 * np.sinc(1 / n) ** 2 * np.cos(np.pi / n) ** 4
+            expected_energy = (
+                initial_energy(
+                    n, record.get("basis", "constant"), record.get("order", 1)
+                )
                 if configuration.startswith("incompressible")
                 else 0.125
             )
-            if abs(monitors[0, 1] - initial_energy) > 1e-10:
+            if abs(monitors[0, 1] - expected_energy) > 1e-10:
                 raise ValueError(
                     f"Incorrect initial Taylor-Green kinetic energy: {hdf}"
                 )
@@ -459,7 +492,7 @@ def validate_reference_comparisons(
                 failures.append(
                     f"N={n} {name}: relative L2 error {error:g}, limit {limit:g}"
                 )
-    for name in observables[:3]:
+    for name in observables[:3] if len(MESH_SIZES) == 2 else ():
         coarse = comparisons[f"N{MESH_SIZES[0]}"][name]["relative_l2_error"]
         fine = comparisons[f"N{MESH_SIZES[1]}"][name]["relative_l2_error"]
         if fine > max(1.1 * coarse, 0.005):
@@ -612,7 +645,7 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
 
 
 def write_report(output, phase, entries, error=None):
-    lines = []
+    lines = [f"Basis: {BASIS}, order {ORDER}", ""]
     if phase == "performance":
         lines.append(f"# Taylor–Green {phase}")
         lines.extend(
@@ -762,6 +795,8 @@ def campaign(
         f"--{fluid}",
         f"--{transport}",
         f"--{coupling}",
+        *BASIS_FLAGS,
+        *([f"--N={MESH_SIZES[0]}"] if len(MESH_SIZES) == 1 else []),
         f"--output-dir={directory}",
         f"--benchmark_out={directory / 'benchmark.json'}",
         "--benchmark_out_format=json",
@@ -849,6 +884,11 @@ def campaign(
                 record, hdf = validate_trajectory(
                     trajectories[0], configuration, n, phase == "validation"
                 )
+                if (record.get("basis", "constant"), record.get("order", 1)) != (
+                    BASIS,
+                    ORDER,
+                ):
+                    raise ValueError(f"Incorrect basis or order in {case}")
                 if record["strategy"] != strategy or record["flags"] != (
                     "+".join(STRATEGIES[strategy]) or "default"
                 ):

@@ -1583,6 +1583,7 @@ class WorkflowPublication(unittest.TestCase):
                     FLUID="incompressible",
                     TRANSPORT="ideal",
                     COUPLING="hd",
+                    TGV_BASIS="fourier",
                 ),
                 start_new_session=True,
                 stdout=subprocess.PIPE,
@@ -1600,7 +1601,7 @@ class WorkflowPublication(unittest.TestCase):
                 self.assertEqual(child.returncode, 143)
                 self.assertEqual(
                     (root / "cleanup").read_text().strip(),
-                    "rm -f similie-tgv-123-2-incompressible-ideal-hd-compute",
+                    "rm -f similie-tgv-123-2-incompressible-ideal-hd-fourier-compute",
                 )
             finally:
                 if child.poll() is None:

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # // AI-GENERATED
 
-"""Verify both traces of the reconstructed gradient in the Gmsh airfoil view."""
+"""Verify both traces of the reconstructed gradient in the Gmsh potential-flow view."""
 
 import sys
 from pathlib import Path
@@ -45,7 +45,7 @@ def check_traces(field, velocity, ends):
         start = end
 
 
-def check(path):
+def check(path, airfoil):
     xy, phi = read_field(path, sort=False)
     points, velocity = read_field(path, "VQ", 3, "SimiLie velocity", sort=False)
     corners, pressure = read_field(path, view="SimiLie pressure difference", sort=False)
@@ -62,11 +62,19 @@ def check(path):
     assert n % 8 == 0
     data = np.concatenate((xy, phi[..., None]), axis=2).reshape(n, nr, 4, 3)
     v = velocity.reshape(n, nr, 4, 3)[..., :2]
+    # The airfoil has a trailing-edge break at the first exported vertex.
+    # The cylinder is smooth across that seam. Start at the first box
+    # corner so the two downstream halves form a single spline interval.
+    ends = np.array([1, 2, 3, 5, 6, 7, 8]) * n // 8
+    if not airfoil:
+        data = np.roll(data, -(n // 8), axis=0)
+        v = np.roll(v, -(n // 8), axis=0)
+        ends = np.array([1, 2, 4, 5, 6, 8]) * n // 8
     for left, right in [(0, 1), (3, 2)]:
         check_traces(
             data[:, :, [left, right]],
             v[:, :, [left, right]],
-            np.array([1, 2, 3, 5, 6, 7, 8]) * n // 8,
+            ends,
         )
     for bottom, top in [(0, 3), (1, 2)]:
         check_traces(
@@ -77,4 +85,4 @@ def check(path):
 
 
 if __name__ == "__main__":
-    check(sys.argv[1])
+    check(sys.argv[1], airfoil=bool(int(sys.argv[2])))

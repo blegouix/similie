@@ -101,15 +101,15 @@ struct Result
     double diagnostic_flux_integral = 0.0;
     double diagnostic_current_integral = 0.0;
     double induction_field_integral = 0.;
+    double potential_current_integral = 0.;
 
     double inductance(double turns) const
     {
         if (diagnostic_current_integral == 0.)
             return 0.;
         double const terminal_current = diagnostic_current_integral / turns;
-        return mesh_dimensions[2] > 1
-                       ? induction_field_integral / (terminal_current * terminal_current)
-                       : turns * diagnostic_flux_integral / terminal_current;
+        return (mesh_dimensions[2] > 1 ? induction_field_integral : potential_current_integral)
+               / (terminal_current * terminal_current);
     }
     std::array<double, 3> diagnostic_traction_integral {0.0, 0.0, 0.0};
     solvers::StrongFormulationSolverDiagnostics solver_diagnostics;
@@ -378,12 +378,13 @@ void publish_outputs(
             "Inductance from upper air-gap flux [H]",
             "Inductance estimated as L = N Phi / I_terminal = N^2 Phi / integral(J dS), "
             "with Phi the upper air-gap flux integral and N the number of turns.");
-    if (result.mesh_dimensions[2] > 1)
-        publish_output_number(
-                "Secant inductance [H]",
-                result.inductance(inputs.num_turns),
-                "Secant inductance [H]",
-                "Volume integral of B dot H divided by the squared terminal current.");
+    publish_output_number(
+            "Secant inductance [H]",
+            result.inductance(inputs.num_turns),
+            "Secant inductance [H]",
+            result.mesh_dimensions[2] > 1
+                    ? "Volume integral of B dot H divided by the squared terminal current."
+                    : "Winding flux linkage divided by the terminal current.");
     std::string const integrated_traction_unit = "N";
     publish_output_number(
             "Number of upper air-gap faces",
@@ -1226,9 +1227,12 @@ public:
                         variation.x += m_gradients(cell, sample, basis, 1) * value;
                         variation.y -= m_gradients(cell, sample, basis, 0) * value;
                     }
+                    // Spline Gauss points lie inside this cell. Only nodal FEEC
+                    // quadrature samples material values at shared nodes.
+                    bool const nodal = m_galerkin && !spline;
                     ddc::DiscreteElement<DDimX, DDimY> const
-                            element(m_galerkin ? ci + sample % (spline ? 2 : width) : ci,
-                                    m_galerkin ? cj + sample / (spline ? 2 : width) : cj);
+                            element(nodal ? ci + sample % width : ci,
+                                    nodal ? cj + sample / width : cj);
                     double hx, hy;
                     if constexpr (Tangent) {
                         hx = jacobian_component<X, X>(m_equations, induction, element) * variation.x
@@ -2661,6 +2665,32 @@ inline void write_results_view(
     stream << "};\n";
 }
 
+// Signed integral of J_z against each trial function. Pairing these weights
+// with the potential coefficients gives the winding integral for either formulation.
+inline std::vector<double> winding_load(
+        sil::onelab_interface::gmsh::StructuredGrid2D const& grid,
+        std::vector<CellInputFields> const& cell_inputs,
+        std::vector<sil::basis_function::IndexedSpan> const& sx,
+        std::vector<sil::basis_function::IndexedSpan> const& sy)
+{
+    std::vector<double> load(grid.nx() * grid.ny(), 0.);
+    for (int j = 0; j < grid.ncell_y(); ++j)
+        for (int i = 0; i < grid.ncell_x(); ++i) {
+            double const current = cell_inputs[grid.cell_index(i, j)].current_density[2];
+            if (current == 0.)
+                continue;
+            double const area = (grid.x_coords[i + 1] - grid.x_coords[i])
+                                * (grid.y_coords[j + 1] - grid.y_coords[j]);
+            auto const wx = sx[i].mean(i), wy = sy[j].mean(j);
+            for (int b = 0; b <= sy[j].degree; ++b)
+                for (int a = 0; a <= sx[i].degree; ++a) {
+                    int const u = sx[i].first + a, v = sy[j].first + b;
+                    load[grid.node_index(u, v)] += area * current * wx[a] * wy[b];
+                }
+        }
+    return load;
+}
+
 template <class Logger>
 Result run_on_quadrilateral_grid(
         std::filesystem::path const& output_view_file,
@@ -2727,30 +2757,29 @@ Result run_on_quadrilateral_grid(
     int const order = sil::basis_function::degree(inputs.reconstruction);
     auto const sx = sil::basis_function::uniform_spans(grid.ncell_x(), order, x_coords_host);
     auto const sy = sil::basis_function::uniform_spans(grid.ncell_y(), order, y_coords_host);
+    std::vector<double> const load = winding_load(grid, cell_inputs, sx, sy);
     auto rhs_host = Kokkos::create_mirror_view(rhs);
     if (solver_settings.criterion != solvers::Criterion::PotentialTemporalDerivative) {
-        for (int j = 0; j < grid.ncell_y(); ++j)
-            for (int i = 0; i < grid.ncell_x(); ++i) {
-                double const current = cell_inputs[grid.cell_index(i, j)].current_density[2];
-                if (current == 0.)
-                    continue;
-                double const area = (grid.x_coords[i + 1] - grid.x_coords[i])
-                                    * (grid.y_coords[j + 1] - grid.y_coords[j]);
-                if (inputs.formulation == sil::exterior::Formulation::StrongFormulation) {
+        if (inputs.formulation == sil::exterior::Formulation::StrongFormulation) {
+            for (int j = 0; j < grid.ncell_y(); ++j)
+                for (int i = 0; i < grid.ncell_x(); ++i) {
+                    double const current = cell_inputs[grid.cell_index(i, j)].current_density[2];
+                    if (current == 0.)
+                        continue;
+                    double const area = (grid.x_coords[i + 1] - grid.x_coords[i])
+                                        * (grid.y_coords[j + 1] - grid.y_coords[j]);
                     for (int v = j; v <= j + 1; ++v)
                         for (int u = i; u <= i + 1; ++u)
                             if (u > 0 && u < grid.ncell_x() && v > 0 && v < grid.ncell_y())
                                 rhs_host(grid.node_index(u, v), 0) += .25 * area * current;
-                    continue;
                 }
-                auto const wx = sx[i].mean(i), wy = sy[j].mean(j);
-                for (int b = 0; b <= sy[j].degree; ++b)
-                    for (int a = 0; a <= sx[i].degree; ++a) {
-                        int const u = sx[i].first + a, v = sy[j].first + b;
-                        if (u > 0 && u < grid.ncell_x() && v > 0 && v < grid.ncell_y())
-                            rhs_host(grid.node_index(u, v), 0) += area * current * wx[a] * wy[b];
-                    }
-            }
+        } else {
+            for (int j = 1; j < grid.ncell_y(); ++j)
+                for (int i = 1; i < grid.ncell_x(); ++i) {
+                    std::size_t const node = grid.node_index(i, j);
+                    rhs_host(node, 0) = load[node];
+                }
+        }
     }
     Kokkos::deep_copy(rhs, rhs_host);
     log_info(logger, "SimiLie right-hand side assembled");
@@ -2794,7 +2823,7 @@ Result run_on_quadrilateral_grid(
             = Kokkos::create_mirror_view(ferromagnetic_material_alloc.allocation_kokkos_view());
     for (std::size_t j = 0; j < grid.ny(); ++j) {
         for (std::size_t i = 0; i < grid.nx(); ++i) {
-            if (inputs.formulation == sil::exterior::Formulation::StrongFormulation) {
+            if (inputs.formulation == sil::exterior::Formulation::StrongFormulation || order == 3) {
                 auto const& cell = cell_inputs
                         [grid.cell_index(std::min(i, grid.nx() - 2), std::min(j, grid.ny() - 2))];
                 mu_host(i, j, 0) = cell.mu;
@@ -2887,6 +2916,8 @@ Result run_on_quadrilateral_grid(
     for (std::size_t j = 0; j < grid.ny(); ++j) {
         for (std::size_t i = 0; i < grid.nx(); ++i) {
             std::size_t const node_index = grid.node_index(i, j);
+            result.potential_current_integral += inputs.length_z * load[node_index]
+                                                 * magnetic_vector_potential_z_host(node_index, 0);
             int const u = std::min(i, grid.ncell_x() - 1), v = std::min(j, grid.ncell_y() - 1);
             sil::exterior::PatchGradient const patch {sx[u], sy[v]};
             magnetic_vector_potential[3 * node_index + 2] = patch.interpolate(
