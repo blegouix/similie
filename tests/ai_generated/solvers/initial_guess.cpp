@@ -127,3 +127,36 @@ TEST(SolverInitialGuess, SingleEigenmodeChecksFinalResidual)
     EXPECT_NEAR(host(3, 0), 0.25, 1e-12);
     EXPECT_LE(diagnostics.final_relative_residual, 1e-11);
 }
+
+TEST(SolverInitialGuess, DenseUpdatesPreserveStridedColumns)
+{
+    Kokkos::DefaultExecutionSpace const exec;
+    for (int columns : {1, 3}) {
+        Kokkos::View<double**, Kokkos::LayoutRight> storage("storage", 257, columns + 2);
+        Kokkos::deep_copy(storage, -1.);
+        auto const output = Kokkos::subview(storage, Kokkos::ALL, std::pair(1, columns + 1));
+        Kokkos::View<double**> input("input", 257, columns);
+        auto host = Kokkos::create_mirror_view(input);
+        double expected = 0.;
+        for (int row = 0; row < 257; ++row)
+            for (int col = 0; col < columns; ++col) {
+                host(row, col) = 3 * row + col;
+                expected += host(row, col) * host(row, col);
+            }
+        Kokkos::deep_copy(input, host);
+        namespace solver = similie::solvers::detail;
+        solver::fill(exec, output, 2.);
+        EXPECT_DOUBLE_EQ(solver::dot(exec, output, output), 4. * 257 * columns);
+        solver::copy(exec, output, input);
+        solver::axpy_inplace(exec, output, 2., input);
+        solver::update_axpby(exec, output, 2., input, 1., output);
+        EXPECT_DOUBLE_EQ(solver::dot(exec, output, input), 5. * expected);
+        auto const result = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), storage);
+        for (int row = 0; row < 257; ++row) {
+            EXPECT_DOUBLE_EQ(result(row, 0), -1.);
+            EXPECT_DOUBLE_EQ(result(row, columns + 1), -1.);
+            for (int col = 0; col < columns; ++col)
+                EXPECT_DOUBLE_EQ(result(row, col + 1), 5. * host(row, col));
+        }
+    }
+}

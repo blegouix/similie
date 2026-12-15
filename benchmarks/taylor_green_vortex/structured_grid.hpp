@@ -533,10 +533,12 @@ public:
         int const count = cells;
         Kokkos::parallel_for(
                 "unpack_velocity_gradient",
-                Kokkos::MDRangePolicy<Kokkos::Rank<3>>({0, 0, 0}, {3, cells, 3}),
-                KOKKOS_LAMBDA(int component, int i, int direction) {
-                    output(3 * component + direction, i)
-                            = storage(0, 3 * (component * count + i) + direction);
+                count,
+                KOKKOS_LAMBDA(int i) {
+                    for (int component = 0; component < 3; ++component)
+                        for (int direction = 0; direction < 3; ++direction)
+                            output(3 * component + direction, i)
+                                    = storage(0, 3 * (component * count + i) + direction);
                 });
     }
     void negative_face_codifferential(

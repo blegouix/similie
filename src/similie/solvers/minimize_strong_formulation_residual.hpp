@@ -452,11 +452,10 @@ double dot(ExecSpace const& exec_space, ViewType1 const& lhs, ViewType2 const& r
     double result = 0.0;
     Kokkos::parallel_reduce(
             "similie_dot",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<2>>(exec_space, {0, 0}, {lhs.extent(0), lhs.extent(1)}),
-            KOKKOS_LAMBDA(std::size_t row, std::size_t column, double& local_sum) {
-                local_sum += lhs(row, column) * rhs(row, column);
+            Kokkos::RangePolicy<ExecSpace>(exec_space, 0, lhs.extent(0)),
+            KOKKOS_LAMBDA(std::size_t row, double& local_sum) {
+                for (std::size_t column = 0; column < lhs.extent(1); ++column)
+                    local_sum += lhs(row, column) * rhs(row, column);
             },
             result);
     exec_space.fence();
@@ -469,31 +468,51 @@ double residual_norm_l2(ExecSpace const& exec_space, ViewType const& residual)
     return std::sqrt(dot(exec_space, residual, residual));
 }
 
+// A single right-hand side is stored as a dense matrix with one column.
+// Launch one thread per row in that case, preserving strides of mapped views.
+template <class ExecSpace, class View, class Operation>
+void for_each_dense_entry(
+        char const* label,
+        ExecSpace const& exec_space,
+        View const& view,
+        Operation const& operation)
+{
+    if (view.extent(1) == 1) {
+        Kokkos::parallel_for(
+                label,
+                Kokkos::RangePolicy<ExecSpace>(exec_space, 0, view.extent(0)),
+                KOKKOS_LAMBDA(std::size_t row) { operation(row, 0); });
+    } else {
+        Kokkos::parallel_for(
+                label,
+                Kokkos::MDRangePolicy<
+                        ExecSpace,
+                        Kokkos::Rank<2>>(exec_space, {0, 0}, {view.extent(0), view.extent(1)}),
+                operation);
+    }
+    exec_space.fence();
+}
+
 template <class ExecSpace, class ViewType>
 void fill(ExecSpace const& exec_space, ViewType const& view, double value)
 {
-    Kokkos::parallel_for(
+    for_each_dense_entry(
             "similie_fill",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<2>>(exec_space, {0, 0}, {view.extent(0), view.extent(1)}),
+            exec_space,
+            view,
             KOKKOS_LAMBDA(std::size_t row, std::size_t column) { view(row, column) = value; });
-    exec_space.fence();
 }
 
 template <class ExecSpace, class DestinationView, class SourceView>
 void copy(ExecSpace const& exec_space, DestinationView const& destination, SourceView const& source)
 {
-    Kokkos::parallel_for(
+    for_each_dense_entry(
             "similie_copy",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<
-                            2>>(exec_space, {0, 0}, {destination.extent(0), destination.extent(1)}),
+            exec_space,
+            destination,
             KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                 destination(row, column) = source(row, column);
             });
-    exec_space.fence();
 }
 
 template <class ExecSpace, class ViewType1, class ViewType2, class ViewType3>
@@ -505,16 +524,13 @@ void update_axpby(
         double beta,
         ViewType3 const& y)
 {
-    Kokkos::parallel_for(
+    for_each_dense_entry(
             "similie_axpby",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<
-                            2>>(exec_space, {0, 0}, {destination.extent(0), destination.extent(1)}),
+            exec_space,
+            destination,
             KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                 destination(row, column) = alpha * x(row, column) + beta * y(row, column);
             });
-    exec_space.fence();
 }
 
 template <class ExecSpace, class ViewType1, class ViewType2>
@@ -524,16 +540,13 @@ void axpy_inplace(
         double alpha,
         ViewType2 const& source)
 {
-    Kokkos::parallel_for(
+    for_each_dense_entry(
             "similie_axpy_inplace",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<
-                            2>>(exec_space, {0, 0}, {destination.extent(0), destination.extent(1)}),
+            exec_space,
+            destination,
             KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                 destination(row, column) += alpha * source(row, column);
             });
-    exec_space.fence();
 }
 
 template <class KokkosViewType>
@@ -814,17 +827,14 @@ public:
         } else {
             m_operator_model->apply(m_exec_space, b_view, applied);
         }
-        Kokkos::parallel_for(
+        for_each_dense_entry(
                 "similie_matrix_free_linop_advanced_apply",
-                Kokkos::MDRangePolicy<
-                        ExecSpace,
-                        Kokkos::Rank<
-                                2>>(m_exec_space, {0, 0}, {x_view.extent(0), x_view.extent(1)}),
+                m_exec_space,
+                x_view,
                 KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                     x_view(row, column) = alpha_view(0, 0) * applied(row, column)
                                           + beta_view(0, 0) * x_view(row, column);
                 });
-        m_exec_space.fence();
         auto const apply_end = std::chrono::steady_clock::now();
         ++m_advanced_apply_count;
         m_advanced_apply_duration += std::chrono::duration<double>(apply_end - apply_start).count();
@@ -965,17 +975,14 @@ public:
         }
         auto const applied = m_advanced_applied;
         apply_jacobian(m_exec_space, *m_operator_model, m_state, b_view, applied);
-        Kokkos::parallel_for(
+        for_each_dense_entry(
                 "similie_state_dependent_linop_advanced_apply",
-                Kokkos::MDRangePolicy<
-                        ExecSpace,
-                        Kokkos::Rank<
-                                2>>(m_exec_space, {0, 0}, {x_view.extent(0), x_view.extent(1)}),
+                m_exec_space,
+                x_view,
                 KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                     x_view(row, column) = alpha_view(0, 0) * applied(row, column)
                                           + beta_view(0, 0) * x_view(row, column);
                 });
-        m_exec_space.fence();
     }
 };
 

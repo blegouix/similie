@@ -680,10 +680,10 @@ public:
                 ddc::parallel_for_each(
                         "similie_add_laplacian_contributions",
                         m_exec,
-                        output.domain(),
-                        KOKKOS_LAMBDA(typename Tensor::discrete_element_type element) {
-                            output.mem(element) += contribution.mem(element);
-                        });
+                        output.non_indices_domain(),
+                        KOKKOS_LAMBDA(
+                                typename Tensor::non_indices_domain_t::discrete_element_type
+                                        element) { output[element] += contribution[element]; });
             } else
                 deriv<Index, codifferential_index_t<Index, Cochain>>(m_exec, output, lower, primal);
         }
@@ -1129,9 +1129,9 @@ TensorType laplacian(
     ddc::parallel_for_each(
             "similie_add_coboundary_of_codifferential_contribution_to_laplacian",
             exec_space,
-            laplacian_tensor.domain(),
-            KOKKOS_LAMBDA(typename TensorType::discrete_element_type elem) {
-                laplacian_tensor.mem(elem) += coboundary_of_codifferential_buffer.mem(elem);
+            laplacian_tensor.non_indices_domain(),
+            KOKKOS_LAMBDA(typename TensorType::non_indices_domain_t::discrete_element_type elem) {
+                laplacian_tensor[elem] += coboundary_of_codifferential_buffer[elem];
             });
 
     return laplacian_tensor;
