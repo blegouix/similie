@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <similie/exterior/quadrature/quadrature.hpp>
+
 #include <Kokkos_Core.hpp>
 
 namespace sil::feec {
@@ -26,7 +28,12 @@ KOKKOS_FUNCTION void integrate_test_form(
  * and test functions. The callback decides how local entries are accumulated.
  * \important This operator and documentation is fully AI-generated.
  */
-template <class Rule, class Measure, class TrialResponse, class Pairing, class Accumulate>
+template <
+        exterior::QuadratureConcept Rule,
+        class Measure,
+        class TrialResponse,
+        class Pairing,
+        class Accumulate>
 KOKKOS_FUNCTION void assemble_bilinear_form(
         Rule const& rule,
         std::size_t trial_count,

@@ -374,6 +374,8 @@ int main(int argc, char** argv)
     std::string_view method = "cell-local-constant-form";
     std::string_view order = "1";
     std::string_view formulation = "StrongFormulation";
+    std::string_view mass_quadrature = "gauss-legendre";
+    bool explicit_mass = false;
     bool explicit_order = false;
     bool small_run = false;
     int iterations = 0;
@@ -393,7 +395,10 @@ int main(int argc, char** argv)
             method = option.substr(sizeof("--reconstruction=") - 1);
         else if (option.starts_with("--formulation="))
             formulation = option.substr(sizeof("--formulation=") - 1);
-        else if (option == "--fourier")
+        else if (option.starts_with("--mass-quadrature=")) {
+            mass_quadrature = option.substr(sizeof("--mass-quadrature=") - 1);
+            explicit_mass = true;
+        } else if (option == "--fourier")
             method = "fourier";
         else if (option == "--splines")
             method = "splines";
@@ -417,6 +422,16 @@ int main(int argc, char** argv)
                      "1.\n";
         return EXIT_FAILURE;
     }
+    bool const quadratic_feec = formulation == "FEEC" && method == "lagrange" && order == "2";
+    if (explicit_mass
+        && (!quadratic_feec
+            || (mass_quadrature != "gauss-legendre" && mass_quadrature != "simpson"))) {
+        std::cerr << "Use --mass-quadrature=gauss-legendre or simpson with quadratic Lagrange "
+                     "FEEC.\n";
+        return EXIT_FAILURE;
+    }
+    if (quadratic_feec)
+        std::cout << "Scalar mass quadrature: " << mass_quadrature << '\n';
     // Initialize PDI, Kokkos and DDC
     PC_tree_t conf_pdi = PC_parse_string(PDI_CFG);
     PC_errhandler(PC_NULL_HANDLER);
@@ -432,7 +447,7 @@ int main(int argc, char** argv)
     // Produce mesh
     ddc::Coordinate<X, Y> lower_bounds(-5., -5.);
     ddc::Coordinate<X, Y> upper_bounds(5., 5.);
-    int const grid_size = small_run ? 512 : 2000;
+    int const grid_size = small_run ? 1000 : 2000;
     // A Fourier period contains N independent vertices on [lower,upper).
     if (fourier) {
         ddc::get<X>(upper_bounds)
@@ -512,7 +527,10 @@ int main(int argc, char** argv)
                                         / ddc::get<DDimY>(nb_cells);
     std::cout << "Space sampling = " << std::max(dx, dy)
               << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
-    double const max_wave = fourier ? std::numbers::pi : 2.;
+    // Largest 1D quadratic eigenvalues in units of 1/h² for each scalar mass.
+    double const max_wave = fourier          ? std::numbers::pi
+                            : quadratic_feec ? std::sqrt(mass_quadrature == "simpson" ? 6. : 15.)
+                                             : 2.;
     double const dt_max = 2.
                           / std::sqrt(
                                   mass * mass + max_wave * max_wave / (dx * dx)
@@ -640,7 +658,9 @@ int main(int argc, char** argv)
                         reconstructed_spatial_moments},
                 codifferential,
                 selected_formulation,
-                order == "2");
+                order == "2",
+                mass_quadrature == "simpson" ? sil::feec::MassQuadrature::Simpson
+                                             : sil::feec::MassQuadrature::GaussLegendre);
     };
     std::move_only_function<void(bool)> laplacian;
     if (fourier) {
@@ -849,6 +869,20 @@ int main(int argc, char** argv)
     }
 
 #if defined(SIMILIE_ASSERT_EXAMPLE_RESULTS_CORRECTNESS)
+    // The last export can precede the final step by up to 99 iterations.
+    bool const finite = ddc::parallel_transform_reduce(
+            "Check final scalar field",
+            Exec(),
+            potential.domain(),
+            true,
+            ddc::reducer::land<bool>(),
+            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+                return Kokkos::isfinite(potential(elem)) && Kokkos::isfinite(temporal_moment(elem));
+            });
+    if (!finite) {
+        std::cerr << "ERROR: nonfinite final scalar field or temporal moment\n";
+        return EXIT_FAILURE;
+    }
     if (small_run || !local || nb_iter != 20000 || formulation == "FEEC")
         return EXIT_SUCCESS;
     std::array<double, 200> const expected_central_potential_values

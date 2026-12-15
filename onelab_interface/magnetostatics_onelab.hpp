@@ -1061,8 +1061,8 @@ public:
         auto const y = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), y_coords);
         auto const sx = sil::basis_function::uniform_spans(m_nx - 1, order, x);
         auto const sy = sil::basis_function::uniform_spans(m_ny - 1, order, y);
-        m_columns = sx.back().index + 1;
-        int const spans = m_columns * (sy.back().index + 1);
+        m_columns = m_nx - 1;
+        int const cells = m_columns * (m_ny - 1);
         m_sx = decltype(m_sx)("x_spans", sx.size());
         m_sy = decltype(m_sy)("y_spans", sy.size());
         using SpanView = Kokkos::View<
@@ -1074,8 +1074,6 @@ public:
         int const count = (order + 1) * (order + 1);
         if (!m_galerkin) {
             using Flux = sil::exterior::DualFlux;
-            m_columns = m_nx - 1;
-            int const cells = m_columns * (m_ny - 1);
             m_gradients = decltype(m_gradients)("magnetic gradients", cells, Flux::count, count, 2);
             m_flux = decltype(m_flux)("dual flux", cells, Flux::count, 4, 2);
             auto gradients = Kokkos::create_mirror_view(m_gradients);
@@ -1106,42 +1104,39 @@ public:
             Kokkos::deep_copy(m_flux, normals);
             return;
         }
-        int const samples = order == 3 ? 4 : count;
-        m_gradients = decltype(m_gradients)("magnetic_gradients", spans, samples, count, 2);
-        m_measures = decltype(m_measures)("magnetic_measures", spans, samples);
-        auto gradients = Kokkos::create_mirror_view(m_gradients);
-        auto measures = Kokkos::create_mirror_view(m_measures);
-        for (int j = 0; j < m_ny - 1; j += order == 3 ? 1 : sy[j].degree)
-            for (int i = 0; i < m_nx - 1; i += order == 3 ? 1 : sx[i].degree) {
-                sil::exterior::PatchGradient const patch {sx[i], sy[j]};
-                int const cell = sx[i].index + m_columns * sy[j].index;
-                for (int sample = 0; sample < (order == 3 ? 4 : patch.count()); ++sample) {
-                    int const a = patch.i(sample) - i, b = patch.j(sample) - j;
-                    auto const gauss = [](int k) { return .5 + (k - .5) / std::sqrt(3.); };
-                    auto const data
-                            = order == 3 ? patch.rectilinear(
-                                                   i,
-                                                   j,
-                                                   x(i + 1) - x(i),
-                                                   y(j + 1) - y(j),
-                                                   gauss(sample % 2),
-                                                   gauss(sample / 2))
-                                         : patch(
-                                                   [&](int u, int v) {
-                                                       return std::array<double, 2> {x(u), y(v)};
-                                                   },
-                                                   double(a) / patch.x.degree,
-                                                   double(b) / patch.y.degree);
-                    measures(cell, sample)
-                            = data.measure
-                              * (order == 3 ? .25 : patch.x.integral(a) * patch.y.integral(b));
-                    for (int basis = 0; basis < patch.count(); ++basis)
-                        for (int axis = 0; axis < 2; ++axis)
-                            gradients(cell, sample, basis, axis) = data.gradient[basis][axis];
+        // Integrate cell by cell, even when a quadratic element straddles a
+        // material interface. Keep the two-point spline rule on each subcell.
+        auto const assemble = [&]<sil::exterior::QuadratureConcept Rule>(Rule const& rule) {
+            m_gradients = decltype(m_gradients)("magnetic_gradients", cells, Rule::size, count, 2);
+            m_measures = decltype(m_measures)("magnetic_measures", cells, Rule::size);
+            auto gradients = Kokkos::create_mirror_view(m_gradients);
+            auto measures = Kokkos::create_mirror_view(m_measures);
+            for (int j = 0; j < m_ny - 1; ++j)
+                for (int i = 0; i < m_nx - 1; ++i) {
+                    sil::exterior::PatchGradient const patch {sx[i], sy[j]};
+                    int const cell = i + m_columns * j;
+                    for (std::size_t q = 0; q < Rule::size; ++q) {
+                        auto const point = rule.point(q);
+                        auto const data = patch.rectilinear(
+                                i,
+                                j,
+                                x(i + 1) - x(i),
+                                y(j + 1) - y(j),
+                                point[0],
+                                point[1]);
+                        measures(cell, q) = data.measure * rule.weight(q);
+                        for (int basis = 0; basis < patch.count(); ++basis)
+                            for (int axis = 0; axis < 2; ++axis)
+                                gradients(cell, q, basis, axis) = data.gradient[basis][axis];
+                    }
                 }
-            }
-        Kokkos::deep_copy(m_gradients, gradients);
-        Kokkos::deep_copy(m_measures, measures);
+            Kokkos::deep_copy(m_gradients, gradients);
+            Kokkos::deep_copy(m_measures, measures);
+        };
+        if (order == 2)
+            assemble(sil::exterior::GaussLegendreQuadrature<2, 3>());
+        else
+            assemble(sil::exterior::GaussLegendreQuadrature<2, 2>());
     }
 
     int order() const
@@ -1180,18 +1175,12 @@ public:
         if (is_boundary_node(i, j))
             return basis_input ? double(row == basis_column) : input(row, 0);
         double result = 0.0;
-        // A cubic coefficient influences four adjacent knot spans.
-        bool const spline = m_order == 3;
-        int const x0 = !m_galerkin ? int(i) - 1
-                       : spline    ? Kokkos::max(0, int(i) - 3)
-                                   : m_sx(i - 1).first;
-        int const y0 = !m_galerkin ? int(j) - 1
-                       : spline    ? Kokkos::max(0, int(j) - 3)
-                                   : m_sy(j - 1).first;
-        int const x1 = m_galerkin && spline ? Kokkos::min(int(m_nx) - 2, int(i) + 2) : int(i);
-        int const y1 = m_galerkin && spline ? Kokkos::min(int(m_ny) - 2, int(j) + 2) : int(j);
-        for (int cj = y0; cj <= y1; cj += !m_galerkin || spline ? 1 : m_sy(cj).degree)
-            for (int ci = x0; ci <= x1; ci += !m_galerkin || spline ? 1 : m_sx(ci).degree) {
+        int const radius = m_galerkin ? m_order : 1;
+        int const x0 = Kokkos::max(0, int(i) - radius), y0 = Kokkos::max(0, int(j) - radius);
+        int const x1 = Kokkos::min(int(m_nx) - 2, int(i) + radius - 1);
+        int const y1 = Kokkos::min(int(m_ny) - 2, int(j) + radius - 1);
+        for (int cj = y0; cj <= y1; ++cj)
+            for (int ci = x0; ci <= x1; ++ci) {
                 auto const sx = m_sx(ci), sy = m_sy(cj);
                 if (int(i) < sx.first || int(i) > sx.first + sx.degree || int(j) < sy.first
                     || int(j) > sy.first + sy.degree)
@@ -1202,13 +1191,11 @@ public:
                         || v > sy.first + sy.degree)
                         continue;
                 }
-                int const cell = m_galerkin ? sx.index + m_columns * sy.index : ci + m_columns * cj;
+                int const cell = ci + m_columns * cj;
                 int const width = sx.degree + 1, count = width * (sy.degree + 1);
                 int const corner = m_galerkin ? i - sx.first + width * (j - sy.first)
                                               : i - ci + 2 * (j - cj);
-                for (int sample = 0;
-                     sample < (m_galerkin ? (spline ? 4 : count) : sil::exterior::DualFlux::count);
-                     ++sample) {
+                for (int sample = 0; sample < m_gradients.extent_int(1); ++sample) {
                     auto const& test = m_galerkin ? m_gradients : m_flux;
                     if (test(cell, sample, corner, 0) == 0. && test(cell, sample, corner, 1) == 0.)
                         continue;
@@ -1227,12 +1214,7 @@ public:
                         variation.x += m_gradients(cell, sample, basis, 1) * value;
                         variation.y -= m_gradients(cell, sample, basis, 0) * value;
                     }
-                    // Spline Gauss points lie inside this cell. Only nodal FEEC
-                    // quadrature samples material values at shared nodes.
-                    bool const nodal = m_galerkin && !spline;
-                    ddc::DiscreteElement<DDimX, DDimY> const
-                            element(nodal ? ci + sample % width : ci,
-                                    nodal ? cj + sample / width : cj);
+                    ddc::DiscreteElement<DDimX, DDimY> const element(ci, cj);
                     double hx, hy;
                     if constexpr (Tangent) {
                         hx = jacobian_component<X, X>(m_equations, induction, element) * variation.x
@@ -2823,38 +2805,10 @@ Result run_on_quadrilateral_grid(
             = Kokkos::create_mirror_view(ferromagnetic_material_alloc.allocation_kokkos_view());
     for (std::size_t j = 0; j < grid.ny(); ++j) {
         for (std::size_t i = 0; i < grid.nx(); ++i) {
-            if (inputs.formulation == sil::exterior::Formulation::StrongFormulation || order == 3) {
-                auto const& cell = cell_inputs
-                        [grid.cell_index(std::min(i, grid.nx() - 2), std::min(j, grid.ny() - 2))];
-                mu_host(i, j, 0) = cell.mu;
-                ferromagnetic_material_host(i, j, 0) = cell.nonlinear_material ? 1. : 0.;
-                continue;
-            }
-            double accumulated_mu = 0.0;
-            double accumulated_ferromagnetic_material = 0.0;
-            std::size_t count = 0;
-            for (int dj = -1; dj <= 0; ++dj) {
-                for (int di = -1; di <= 0; ++di) {
-                    std::ptrdiff_t const ci = static_cast<std::ptrdiff_t>(i) + di;
-                    std::ptrdiff_t const cj = static_cast<std::ptrdiff_t>(j) + dj;
-                    if (ci < 0 || cj < 0 || ci >= static_cast<std::ptrdiff_t>(grid.ncell_x())
-                        || cj >= static_cast<std::ptrdiff_t>(grid.ncell_y())) {
-                        continue;
-                    }
-                    CellInputFields const& cell_input = cell_inputs[grid.cell_index(
-                            static_cast<std::size_t>(ci),
-                            static_cast<std::size_t>(cj))];
-                    accumulated_mu += cell_input.mu;
-                    accumulated_ferromagnetic_material
-                            += (cell_input.nonlinear_material ? 1.0 : 0.0);
-                    ++count;
-                }
-            }
-            mu_host(i, j, 0)
-                    = count == 0 ? inputs.mu0 : accumulated_mu / static_cast<double>(count);
-            ferromagnetic_material_host(i, j, 0)
-                    = count == 0 ? 0.0
-                                 : accumulated_ferromagnetic_material / static_cast<double>(count);
+            auto const& cell = cell_inputs
+                    [grid.cell_index(std::min(i, grid.nx() - 2), std::min(j, grid.ny() - 2))];
+            mu_host(i, j, 0) = cell.mu;
+            ferromagnetic_material_host(i, j, 0) = cell.nonlinear_material ? 1. : 0.;
         }
     }
     Kokkos::deep_copy(mu_alloc.allocation_kokkos_view(), mu_host);

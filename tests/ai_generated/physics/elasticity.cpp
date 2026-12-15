@@ -189,7 +189,7 @@ TEST(Elasticity, FluxBalanceAndBackendAgreement)
     EXPECT_NEAR(rh(2 * 4 + 1, 0), 0.0, 1e-11);
 }
 
-TEST(Elasticity, ReconstructedEnergyConvergesUnderRefinement)
+TEST(Elasticity, GaussQuadratureIntegratesBilinearDisplacementEnergy)
 {
     using Memory = Kokkos::DefaultExecutionSpace::memory_space;
     using Equations = similie::physics::HamiltonEquations<
@@ -201,7 +201,6 @@ TEST(Elasticity, ReconstructedEnergyConvergesUnderRefinement)
     double const exact = (elasticity::detail::linear_elasticity_stress(equations, {.xx = 1.0}).xx
                           + elasticity::detail::linear_elasticity_stress(equations, {.xy = 0.5}).xy)
                          / 3.0;
-    double previous_error = 0.0;
     for (int cells : {2, 4}) {
         int const n = cells + 1;
         Kokkos::View<double*, Memory> x("x", n * n), y("y", n * n);
@@ -232,11 +231,7 @@ TEST(Elasticity, ReconstructedEnergyConvergesUnderRefinement)
             if (entry.row % 2 == 0 && entry.column % 2 == 0)
                 work += x_host(entry.row / 2) * y_host(entry.row / 2) * entry.value
                         * x_host(entry.column / 2) * y_host(entry.column / 2);
-        double const error = std::abs(work - exact);
-        EXPECT_GT(work, 0.0);
-        if (previous_error > 0.0)
-            EXPECT_NEAR(error, previous_error / 4.0, 1e-10);
-        previous_error = error;
+        EXPECT_NEAR(work, exact, 1.e-10);
         elasticity::detail::ElasticityOperator2D<Memory, Equations> const quadratic(
                 n,
                 n,
@@ -254,7 +249,6 @@ TEST(Elasticity, ReconstructedEnergyConvergesUnderRefinement)
                 quadratic_work += x_host(entry.row / 2) * y_host(entry.row / 2) * entry.value
                                   * x_host(entry.column / 2) * y_host(entry.column / 2);
         EXPECT_NEAR(quadratic_work, exact, 1.e-10);
-        EXPECT_LT(std::abs(quadratic_work - exact), error);
     }
 }
 

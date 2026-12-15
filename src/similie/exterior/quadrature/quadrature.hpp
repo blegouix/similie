@@ -5,11 +5,23 @@
 #pragma once
 
 #include <array>
+#include <concepts>
 #include <cstddef>
+#include <tuple>
 
 #include <Kokkos_Core.hpp>
 
 namespace sil::exterior {
+
+template <class Rule>
+concept QuadratureConcept = requires(Rule const& rule, std::size_t sample) {
+    { Rule::size } -> std::convertible_to<std::size_t>;
+    requires(Rule::size > 0);
+    {
+        rule.point(sample)
+    } -> std::same_as<std::array<double, std::tuple_size<decltype(rule.point(sample))>::value>>;
+    { rule.weight(sample) } -> std::same_as<double>;
+};
 
 /** Tensor product trapezoidal rule on the reference cube [0,1]^Dimension.
  * \important This operator and documentation is fully AI-generated.
@@ -33,6 +45,44 @@ struct VertexQuadrature
     [[nodiscard]] KOKKOS_FUNCTION static constexpr double weight(std::size_t)
     {
         return 1.0 / size;
+    }
+};
+
+/** Tensor product Simpson rule on [0,1]^Dimension.
+ * \important This operator and documentation is fully AI-generated.
+ * The three nodes coincide with the quadratic Lagrange interpolation nodes.
+ * Evaluating products of nodal basis functions here gives a diagonal mass.
+ */
+template <std::size_t Dimension>
+struct SimpsonQuadrature
+{
+    static_assert(Dimension > 0);
+    static constexpr std::size_t size = [] {
+        std::size_t result = 1;
+        for (std::size_t axis = 0; axis < Dimension; ++axis)
+            result *= 3;
+        return result;
+    }();
+
+    [[nodiscard]] KOKKOS_FUNCTION static constexpr std::array<double, Dimension> point(
+            std::size_t sample)
+    {
+        std::array<double, Dimension> result {};
+        for (std::size_t axis = 0; axis < Dimension; ++axis) {
+            result[axis] = 0.5 * (sample % 3);
+            sample /= 3;
+        }
+        return result;
+    }
+
+    [[nodiscard]] KOKKOS_FUNCTION static constexpr double weight(std::size_t sample)
+    {
+        double result = 1.;
+        for (std::size_t axis = 0; axis < Dimension; ++axis) {
+            result *= sample % 3 == 1 ? 2. / 3. : 1. / 6.;
+            sample /= 3;
+        }
+        return result;
     }
 };
 
@@ -89,6 +139,10 @@ struct GaussLegendreQuadrature
     }
 };
 
+static_assert(QuadratureConcept<VertexQuadrature<1>>);
+static_assert(QuadratureConcept<SimpsonQuadrature<1>>);
+static_assert(QuadratureConcept<GaussLegendreQuadrature<1, 3>>);
+
 /** Integrate a scalar evaluator with an independent reference-cell rule.
  * \important This operator and documentation is fully AI-generated.
  * evaluator(point, sample) supplies the reconstructed integrand, while
@@ -96,7 +150,7 @@ struct GaussLegendreQuadrature
  * inferred from the other. The sample number allows cached reconstructions;
  * evaluators at arbitrary points can ignore it.
  */
-template <class Rule, class Evaluator, class Measure>
+template <QuadratureConcept Rule, class Evaluator, class Measure>
 [[nodiscard]] KOKKOS_FUNCTION double quadrature(
         Rule const& rule,
         Evaluator const& evaluator,

@@ -453,106 +453,51 @@ public:
                 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dirichlet);
         std::vector<std::map<std::size_t, double>> rows(2 * nx * ny);
         int const order = sil::basis_function::degree(method);
-        if (order > 1 || !m_galerkin) {
-            auto const position = [&](int u, int v) {
-                return std::array<double, 2> {x(u + nx * v), y(u + nx * v)};
-            };
-            std::vector<std::array<double, 2>> geometry;
-            if (order == 3)
-                geometry = sil::basis_function::control_net(nx, ny, position, {int(nx - 1)});
-            using sil::basis_function::Span;
-            for (int j = 0; j < ny - 1; ++j) {
-                auto const sy = Span::support(j, ny - 1, order);
-                if (m_galerkin && j && sy.first == Span::support(j - 1, ny - 1, order).first)
+        auto const position = [&](int u, int v) {
+            return std::array<double, 2> {x(u + nx * v), y(u + nx * v)};
+        };
+        std::vector<std::array<double, 2>> geometry;
+        if (order == 3)
+            geometry = sil::basis_function::control_net(nx, ny, position, {int(nx - 1)});
+        using sil::basis_function::Span;
+        for (int j = 0; j < ny - 1; ++j) {
+            auto const sy = Span::support(j, ny - 1, order);
+            if (m_galerkin && j && sy.first == Span::support(j - 1, ny - 1, order).first)
+                continue;
+            for (int i = 0; i < nx - 1; ++i) {
+                auto const sx = Span::support(i, nx - 1, order);
+                if (m_galerkin && i && sx.first == Span::support(i - 1, nx - 1, order).first)
                     continue;
-                for (int i = 0; i < nx - 1; ++i) {
-                    auto const sx = Span::support(i, nx - 1, order);
-                    if (m_galerkin && i && sx.first == Span::support(i - 1, nx - 1, order).first)
-                        continue;
-                    sil::exterior::PatchGradient const patch {sx, sy};
-                    auto const index = [&](int a) { return patch.i(a) + nx * patch.j(a); };
-                    auto const control = [&](int u, int v) {
-                        return order == 3 ? geometry[u + nx * v] : position(u, v);
-                    };
-                    auto const add = [&](auto const& gradients,
-                                         int b,
-                                         auto const& normal,
-                                         double weight) {
-                        for (int a = 0; a < patch.count(); ++a)
-                            for (int component = 0; component < 2; ++component) {
-                                auto const [dx, dy] = gradients[a];
-                                auto const stress = linear_elasticity_stress(
-                                        equations,
-                                        physics::elasticity::DisplacementToStrain::from_gradient(
-                                                component == 0 ? dx : 0.,
-                                                component == 1 ? dy : 0.,
-                                                component == 0 ? dy : 0.,
-                                                component == 1 ? dx : 0.));
-                                auto const [tx, ty] = normal;
-                                rows[2 * index(b)][2 * index(a) + component]
-                                        += weight * (tx * stress.xx + ty * stress.xy);
-                                rows[2 * index(b) + 1][2 * index(a) + component]
-                                        += weight * (tx * stress.xy + ty * stress.yy);
-                            }
-                    };
-                    if (m_galerkin)
-                        sil::feec::integrate_test_gradient(patch, control, add);
-                    else
-                        sil::exterior::integrate_dual_flux(patch, i, j, control, add);
-                }
-            }
-        } else {
-            // Integrate the reconstructed virtual stress work at the four corners:
-            // K_ab = sum_c V_c grad(v_a):sigma(grad(v_b)). The symmetric strain
-            // leaves rigid motions in the kernel; corner sampling controls the
-            // non-affine modes without an additional material-Hodge stabilization.
-            // The constitutive law receives physical strain, and geometric weights
-            // belong to this numerical assembly.
-            for (std::size_t j = 0; j + 1 < ny; ++j) {
-                for (std::size_t i = 0; i + 1 < nx; ++i) {
-                    std::array<std::size_t, 4> const
-                            nodes {i + nx * j,
-                                   i + 1 + nx * j,
-                                   i + nx * (j + 1),
-                                   i + 1 + nx * (j + 1)};
-                    std::array<std::array<double, 2>, 4> positions {};
-                    for (std::size_t a = 0; a < 4; ++a)
-                        positions[a] = {x(nodes[a]), y(nodes[a])};
-                    DisplacementCellReconstruction2D const reconstruction(positions);
-                    sil::feec::assemble_bilinear_form(
-                            sil::exterior::VertexQuadrature<2>(),
-                            8,
-                            8,
-                            [&](auto const&, std::size_t sample) {
-                                return reconstruction.measures[sample];
-                            },
-                            [&](std::size_t input, auto const&, std::size_t sample) {
-                                std::array<double, 4> const& gradient
-                                        = reconstruction.gradients[sample][input];
-                                return linear_elasticity_stress(
-                                        equations,
-                                        physics::elasticity::DisplacementToStrain::from_gradient(
-                                                gradient[0],
-                                                gradient[3],
-                                                gradient[1],
-                                                gradient[2]));
-                            },
-                            [&](std::size_t output,
-                                physics::elasticity::CauchyStress2D const& stress,
-                                auto const&,
-                                std::size_t sample) {
-                                std::array<double, 4> const& test_gradient
-                                        = reconstruction.gradients[sample][output];
-                                return stress.xx * test_gradient[0]
-                                       + stress.xy * (test_gradient[1] + test_gradient[2])
-                                       + stress.yy * test_gradient[3];
-                            },
-                            [&](std::size_t output, std::size_t input, double work) {
-                                rows[2 * nodes[output / 2] + output % 2]
-                                    [2 * nodes[input / 2] + input % 2]
-                                        += work;
-                            });
-                }
+                sil::exterior::PatchGradient const patch {sx, sy};
+                auto const index = [&](int a) { return patch.i(a) + nx * patch.j(a); };
+                auto const control = [&](int u, int v) {
+                    return order == 3 ? geometry[u + nx * v] : position(u, v);
+                };
+                auto const add = [&](auto const& gradients,
+                                     int b,
+                                     auto const& normal,
+                                     double weight) {
+                    for (int a = 0; a < patch.count(); ++a)
+                        for (int component = 0; component < 2; ++component) {
+                            auto const [dx, dy] = gradients[a];
+                            auto const stress = linear_elasticity_stress(
+                                    equations,
+                                    physics::elasticity::DisplacementToStrain::from_gradient(
+                                            component == 0 ? dx : 0.,
+                                            component == 1 ? dy : 0.,
+                                            component == 0 ? dy : 0.,
+                                            component == 1 ? dx : 0.));
+                            auto const [tx, ty] = normal;
+                            rows[2 * index(b)][2 * index(a) + component]
+                                    += weight * (tx * stress.xx + ty * stress.xy);
+                            rows[2 * index(b) + 1][2 * index(a) + component]
+                                    += weight * (tx * stress.xy + ty * stress.yy);
+                        }
+                };
+                if (m_galerkin)
+                    sil::feec::integrate_test_gradient(patch, control, add);
+                else
+                    sil::exterior::integrate_dual_flux(patch, i, j, control, add);
             }
         }
         auto columns_host = Kokkos::create_mirror_view(m_columns);
@@ -882,39 +827,21 @@ Result run_on_quadrilateral_grid(
         for (std::size_t i = 0; i < grid.ncell_x; ++i) {
             detail::CellFields& fields = cell_fields[grid.cell_index(i, j)];
             std::array<double, 4> gradient {};
-            if (order > 1) {
-                auto const patch = support(i, j);
-                auto const sample = patch(
-                        [&](int u, int v) {
-                            return order == 3 ? geometry[u + grid.nx() * v] : position(u, v);
-                        },
-                        patch.x.parameter(i, .5),
-                        patch.y.parameter(j, .5));
-                for (int a = 0; a < patch.count(); ++a)
-                    for (int c = 0; c < 2; ++c)
-                        for (int d = 0; d < 2; ++d)
-                            gradient[2 * c + d]
-                                    += sample.gradient[a][d]
-                                       * displacement_host(
-                                               2 * grid.node_index(patch.i(a), patch.j(a)) + c,
-                                               0);
-            } else {
-                std::array<std::size_t, 4> const
-                        nodes {grid.node_index(i, j),
-                               grid.node_index(i + 1, j),
-                               grid.node_index(i, j + 1),
-                               grid.node_index(i + 1, j + 1)};
-                std::array<std::array<double, 2>, 4> positions;
-                for (int a = 0; a < 4; ++a) {
-                    positions[a] = {grid.ordered_nodes[nodes[a]].x, grid.ordered_nodes[nodes[a]].y};
-                }
-                detail::DisplacementCellReconstruction2D const reconstruction(positions);
-                std::array<std::array<double, 2>, 4> nodal_displacement {};
-                for (int a = 0; a < 4; ++a)
-                    nodal_displacement[a]
-                            = {displacement[2 * nodes[a]], displacement[2 * nodes[a] + 1]};
-                gradient = reconstruction.gradient(nodal_displacement);
-            }
+            auto const patch = support(i, j);
+            auto const sample = patch(
+                    [&](int u, int v) {
+                        return order == 3 ? geometry[u + grid.nx() * v] : position(u, v);
+                    },
+                    patch.x.parameter(i, .5),
+                    patch.y.parameter(j, .5));
+            for (int a = 0; a < patch.count(); ++a)
+                for (int c = 0; c < 2; ++c)
+                    for (int d = 0; d < 2; ++d)
+                        gradient[2 * c + d]
+                                += sample.gradient[a][d]
+                                   * displacement_host(
+                                           2 * grid.node_index(patch.i(a), patch.j(a)) + c,
+                                           0);
             fields.strain = physics::elasticity::DisplacementToStrain::
                     from_gradient(gradient[0], gradient[3], gradient[1], gradient[2]);
             fields.stress = detail::linear_elasticity_stress(equations, fields.strain);

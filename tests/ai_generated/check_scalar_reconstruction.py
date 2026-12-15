@@ -78,7 +78,7 @@ def initial_negative_laplacian(positions, dt):
     return moving + np.sqrt(1.264) * np.exp(-2 * r2) * (8 - 16 * r2)
 
 
-def feec_matrices(n, method, order):
+def feec_matrices(n, method, order, mass_quadrature="gauss-legendre"):
     """Assemble independent 1D stiffness and mass matrices on the unit grid."""
     mass = np.zeros((n, n))
     stiffness = np.zeros_like(mass)
@@ -109,21 +109,32 @@ def feec_matrices(n, method, order):
             else:
                 mass[span, span] += np.array([[2, 1], [1, 2]]) / 6
                 stiffness[span, span] += np.array([[1, -1], [-1, 1]])
+        if order == "2" and mass_quadrature == "gauss-legendre":
+            return np.eye(n), np.linalg.solve(mass, stiffness)
         lumped = mass.sum(axis=1)
     return mass / lumped[:, None], stiffness / lumped[:, None]
 
 
-def check(path, method, order, formulation="StrongFormulation", iterations=None):
+def check(
+    path,
+    method,
+    order,
+    formulation="StrongFormulation",
+    iterations=None,
+    mass_quadrature="gauss-legendre",
+):
     with h5py.File(path) as output:
         if iterations is not None:
             assert output["potential"].shape == (
                 (int(iterations) + 99) // 100,
-                512,
-                512,
+                1000,
+                1000,
             )
         matrices = None
         if formulation == "FEEC" and method in ("lagrange", "splines"):
-            matrices = feec_matrices(output["potential"].shape[1], method, order)
+            matrices = feec_matrices(
+                output["potential"].shape[1], method, order, mass_quadrature
+            )
         for name, dataset in output.items():
             if not np.isfinite(dataset[:]).all():
                 raise ValueError(f"Nonfinite {name}")

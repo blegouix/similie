@@ -5,6 +5,7 @@
 #pragma once
 
 #include <similie/basis_function/patch.hpp>
+#include <similie/exterior/quadrature/quadrature.hpp>
 
 namespace sil::exterior {
 
@@ -97,20 +98,17 @@ struct PatchGradient
         return sample;
     }
 
-    template <class Position, class Integrand>
-    void integrate(Position const& position, Integrand const& add) const
+    template <
+            class Position,
+            class Integrand,
+            QuadratureConcept Rule = GaussLegendreQuadrature<2, 4>>
+    void integrate(Position const& position, Integrand const& add, Rule const& rule = {}) const
     {
-        // Four Gauss points integrate products through degree six exactly
-        // on affine spans, including the transverse cubic factors.
-        constexpr double points[]
-                = {.06943184420297371, .33000947820757187, .6699905217924281, .9305681557970262};
-        constexpr double weights[]
-                = {.17392742256872693, .32607257743127307, .32607257743127307, .17392742256872693};
-        for (int k = 0; k < 4; ++k)
-            for (int l = 0; l < 4; ++l) {
-                Sample const s = (*this)(position, points[k], points[l]);
-                add(s.gradient, s.measure * weights[k] * weights[l]);
-            }
+        for (std::size_t q = 0; q < Rule::size; ++q) {
+            auto const point = rule.point(q);
+            Sample const s = (*this)(position, point[0], point[1]);
+            add(s.gradient, s.measure * rule.weight(q));
+        }
     }
 };
 } // namespace sil::exterior

@@ -21,31 +21,40 @@ KOKKOS_FUNCTION inline double nodal_weight(int i, int last, bool quadratic)
     double const linear = last != end && i >= end ? .5 : 0.;
     if (i > end || end == 0)
         return linear;
-    return linear + (i % 2 ? 4. : i == 0 || i == end ? 1. : 2.) / 3.;
+    // Each quadratic element is two cells wide. Interior vertices are shared.
+    int const elements = i % 2 || i == 0 || i == end ? 1 : 2;
+    return linear + 2. * elements * exterior::SimpsonQuadrature<1>::weight(i % 2);
 }
 
 // Apply the Gram operator of the reconstructed gradient, R^T W R.
-// The common physical cell area cancels against the lumped scalar mass.
-template <int Order, class Exec, class X, class Y, class Evaluator, class Input, class Output>
+// The common physical cell area cancels against the scalar mass.
+template <
+        exterior::QuadratureConcept Rule,
+        class Exec,
+        class X,
+        class Y,
+        class Evaluator,
+        class Input,
+        class Output>
 void gradient_gram(
         Exec const& exec,
         ddc::DiscreteDomain<X, Y> const& mesh,
         std::array<double, 2> const& spacing,
         Evaluator const& evaluator,
         Input const& input,
-        Output const& output)
+        Output const& output,
+        Rule const& rule = {})
 {
-    using Rule = exterior::GaussLegendreQuadrature<2, Order>;
     using Node = ddc::DiscreteElement<X, Y>;
     ddc::parallel_for_each(
             exec,
             mesh.remove_last(ddc::DiscreteVector<X, Y>(1, 1)),
             KOKKOS_LAMBDA(Node cell) {
                 for (std::size_t q = 0; q < Rule::size; ++q) {
-                    basis_function::ReferenceCellPoint<X, Y> const point {cell, Rule::point(q)};
+                    basis_function::ReferenceCellPoint<X, Y> const point {cell, rule.point(q)};
                     auto value = evaluator(point, input);
                     for (int d = 0; d < 2; ++d)
-                        value[d] *= Rule::weight(q) / (spacing[d] * spacing[d]);
+                        value[d] *= rule.weight(q) / (spacing[d] * spacing[d]);
                     evaluator.adjoint(output, point, value);
                 }
             });
@@ -59,7 +68,8 @@ void transpose_incidence(
         ddc::DiscreteDomain<X, Y> const& mesh,
         std::array<double, 2> const& spacing,
         Fields const& fields,
-        bool quadratic)
+        bool quadratic,
+        bool consistent)
 {
     using Node = ddc::DiscreteElement<X, Y>;
     ddc::parallel_for_each(
@@ -70,7 +80,7 @@ void transpose_incidence(
                 for (int d = 0; d < 2; ++d) {
                     int const i = ddc::detail::array(node)[d] - ddc::detail::array(mesh.front())[d];
                     int const last = ddc::detail::array(mesh.extents())[d] - 1;
-                    double const weight = nodal_weight(i, last, quadratic);
+                    double const weight = consistent ? 1. : nodal_weight(i, last, quadratic);
                     auto const& dual = Local ? fields.edges : fields.weighted_edges;
                     ddc::DiscreteElement<Edge> const e(d);
                     double diff = i == last ? 0. : -dual.mem(node, e);

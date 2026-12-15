@@ -11,6 +11,7 @@
 #include <similie/exterior/codifferential/codifferential.hpp>
 #include <similie/exterior/formulation.hpp>
 #include <similie/feec/cartesian_scalar.hpp>
+#include <similie/feec/quadratic_mass.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 
 namespace sil::exterior {
@@ -112,7 +113,8 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
         CartesianScalarFields<Field, Vector> const& fields,
         Codifferential const& codifferential,
         Formulation formulation = Formulation::StrongFormulation,
-        bool quadratic = false)
+        bool quadratic = false,
+        feec::MassQuadrature mass = feec::MassQuadrature::GaussLegendre)
 {
     using Node = ddc::DiscreteElement<GridX, GridY>;
     using Point = basis_function::ReferenceCellPoint<GridX, GridY>;
@@ -123,6 +125,16 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
                   EvaluationCoefficients,
                   std::array<double, 2>>);
     CartesianEdgeHodge<GridX, GridY, Evaluator> const hodge {mesh, evaluator};
+    bool const consistent = formulation == Formulation::FEEC && quadratic
+                            && mass == feec::MassQuadrature::GaussLegendre;
+    feec::QuadraticMassInverse<GridX, typename Exec::memory_space> inverse_x;
+    feec::QuadraticMassInverse<GridY, typename Exec::memory_space> inverse_y;
+    if (consistent) {
+        inverse_x = feec::QuadraticMassInverse<GridX, typename Exec::memory_space>(
+                ddc::DiscreteDomain<GridX>(mesh));
+        inverse_y = feec::QuadraticMassInverse<GridY, typename Exec::memory_space>(
+                ddc::DiscreteDomain<GridY>(mesh));
+    }
     return [=, builder = std::move(builder), storage = std::move(allocation)](
                    bool export_gradient) {
         static_cast<void>(storage);
@@ -137,7 +149,7 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
             if constexpr (std::is_same_v<Allocation, std::nullptr_t>) {
                 if constexpr (!Local) {
                     ddc::parallel_fill(exec, fields.weighted_edges, 0.);
-                    feec::gradient_gram<3>(
+                    feec::gradient_gram<GaussLegendreQuadrature<2, 3>>(
                             exec,
                             mesh,
                             spacing,
@@ -148,7 +160,17 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
                 feec::transpose_incidence<
                         Edge,
                         Scalar,
-                        Local>(exec, mesh, spacing, fields, quadratic);
+                        Local>(exec, mesh, spacing, fields, quadratic, consistent);
+                if (consistent) {
+                    ddc::ChunkSpan<
+                            double,
+                            ddc::DiscreteDomain<GridX, GridY>,
+                            Kokkos::layout_right,
+                            typename Exec::memory_space> const
+                            output(fields.output.data_handle(), mesh);
+                    inverse_x(exec, output);
+                    inverse_y(exec, output);
+                }
             } else {
                 // SplineReferenceGradient already differentiates scalar coefficients.
                 // Pull the weak residual back through the interpolation solve.
@@ -156,7 +178,7 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
                         dual(coefficients.domain(),
                              ddc::KokkosAllocator<double, typename Exec::memory_space>());
                 ddc::parallel_fill(exec, dual.span_view(), 0.);
-                feec::gradient_gram<4>(
+                feec::gradient_gram<GaussLegendreQuadrature<2, 4>>(
                         exec,
                         mesh,
                         spacing,
