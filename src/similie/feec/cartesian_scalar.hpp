@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <stdexcept>
+
 #include <ddc/ddc.hpp>
 
 #include <similie/basis_function/lagrange.hpp>
@@ -59,6 +61,95 @@ void gradient_gram(
                 }
             });
 }
+
+// On a Cartesian patch the spline gradient pairing separates as
+// Kx tensor My + Mx tensor Ky. Integrate the one-dimensional bands once,
+// including the boundary rows, instead of scattering every quadrature
+// sample to overlapping coefficients at every time step.
+template <class Space>
+class SplineGradientGram
+{
+    using Bands = Kokkos::View<double** [2], Space>;
+    Bands m_x, m_y;
+
+    template <class Basis>
+    static Bands assemble(double spacing)
+    {
+        constexpr int p = Basis::degree();
+        using Rule = exterior::GaussLegendreQuadrature<1, 4>;
+        static_assert(p >= 1 && p <= 3);
+        auto const& basis = ddc::discrete_space<Basis>();
+        // SplineReferenceGradient uses cell indices as knot coordinates.
+        if (basis.rmin() != 0. || basis.rmax() != double(basis.ncells()))
+            throw std::invalid_argument("Expected unit spline knots starting at zero");
+        Bands bands("spline mass and stiffness", basis.full_domain().size(), 2 * p + 1);
+        auto host = Kokkos::create_mirror_view(bands);
+        for (std::size_t cell = 0; cell < basis.ncells(); ++cell) {
+            for (std::size_t q = 0; q < Rule::size; ++q) {
+                std::array<double, 2 * (p + 1)> values;
+                Kokkos::mdspan<double, Kokkos::dextents<std::size_t, 2>> const
+                        table(values.data(), p + 1, 2);
+                ddc::Coordinate<typename Basis::continuous_dimension_type> const point(
+                        cell + Rule::point(q)[0]);
+                int const first = basis.eval_basis_and_n_derivs(table, point, 1).uid();
+                for (int i = 0; i <= p; ++i)
+                    for (int j = 0; j <= p; ++j) {
+                        host(first + i, p + j - i, 0)
+                                += Rule::weight(q) * values[2 * i] * values[2 * j];
+                        host(first + i, p + j - i, 1) += Rule::weight(q) * values[2 * i + 1]
+                                                         * values[2 * j + 1] / (spacing * spacing);
+                    }
+            }
+        }
+        Kokkos::deep_copy(bands, host);
+        return bands;
+    }
+
+public:
+    SplineGradientGram() = default;
+
+    template <class BX, class BY>
+    SplineGradientGram(ddc::DiscreteDomain<BX, BY> const&, std::array<double, 2> const& spacing)
+        : m_x(assemble<BX>(spacing[0]))
+        , m_y(assemble<BY>(spacing[1]))
+    {
+    }
+
+    template <class Exec, class BX, class BY, class Layout, class Output>
+    void operator()(
+            Exec const& exec,
+            ddc::ChunkSpan<double const, ddc::DiscreteDomain<BX, BY>, Layout, Space> input,
+            Output const& output) const
+    {
+        Bands const x = m_x, y = m_y;
+        constexpr int px = BX::degree(), py = BY::degree();
+        if (input.domain() != output.domain()
+            || input.domain().template extent<BX>() != x.extent_int(0)
+            || input.domain().template extent<BY>() != y.extent_int(0)
+            || x.extent_int(1) != 2 * px + 1 || y.extent_int(1) != 2 * py + 1
+            || input.domain().front() != ddc::DiscreteElement<BX, BY>(0, 0))
+            throw std::invalid_argument("Incompatible spline gradient coefficient domain");
+        ddc::parallel_for_each(
+                exec,
+                input.domain(),
+                KOKKOS_LAMBDA(ddc::DiscreteElement<BX, BY> node) {
+                    int const i = node.template uid<BX>(), j = node.template uid<BY>();
+                    double sum = 0.;
+                    for (int a = -px; a <= px; ++a) {
+                        if (i + a < 0 || i + a >= x.extent_int(0))
+                            continue;
+                        for (int b = -py; b <= py; ++b) {
+                            if (j + b < 0 || j + b >= y.extent_int(0))
+                                continue;
+                            double const entry = x(i, px + a, 1) * y(j, py + b, 0)
+                                                 + x(i, px + a, 0) * y(j, py + b, 1);
+                            sum += entry * input(node + ddc::DiscreteVector<BX, BY>(a, b));
+                        }
+                    }
+                    output(node) = sum;
+                });
+    }
+};
 
 // For edge coefficients the transpose of the gradient is the transposed
 // incidence matrix. Constant edge forms have diagonal, clipped dual volumes.

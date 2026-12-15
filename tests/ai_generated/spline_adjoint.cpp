@@ -270,6 +270,20 @@ void check_tensor_product()
     EXPECT_NEAR(work, dot(c, out), 1.e-10);
     prepare.adjoint(reverse.span_view(), out.span_cview());
     EXPECT_NEAR(work, dot(physical, reverse), 1.e-10);
+
+    // Check the cached Cartesian operator against direct DDC evaluation
+    // and its adjoint, including the end knots and anisotropic spacing.
+    std::array<double, 2> const spacing {.4, .7};
+    ddc::parallel_fill(Exec(), destination, 0.);
+    sil::feec::gradient_gram<sil::exterior::GaussLegendreQuadrature<
+            2,
+            4>>(Exec(), mesh, spacing, gradient, coeff, destination);
+    ddc::Chunk cached(c.domain(), Alloc {});
+    sil::feec::SplineGradientGram<Space> const gram(c.domain(), spacing);
+    gram(Exec(), coeff, cached.span_view());
+    auto const reference = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), out.span_cview());
+    auto const result = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), cached.span_cview());
+    ddc::host_for_each(c.domain(), [&](auto i) { EXPECT_NEAR(reference(i), result(i), 1.e-11); });
 }
 
 TEST(SplineAdjoint, TensorProduct)

@@ -129,6 +129,12 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
                             && mass == feec::MassQuadrature::GaussLegendre;
     feec::QuadraticMassInverse<GridX, typename Exec::memory_space> inverse_x;
     feec::QuadraticMassInverse<GridY, typename Exec::memory_space> inverse_y;
+    feec::SplineGradientGram<typename Exec::memory_space> spline_gram;
+    if constexpr (!std::is_same_v<Allocation, std::nullptr_t>) {
+        if (formulation == Formulation::FEEC)
+            spline_gram = feec::SplineGradientGram<
+                    typename Exec::memory_space>(coefficients.domain(), spacing);
+    }
     if (consistent) {
         inverse_x = feec::QuadraticMassInverse<GridX, typename Exec::memory_space>(
                 ddc::DiscreteDomain<GridX>(mesh));
@@ -177,14 +183,7 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
                 ddc::Chunk
                         dual(coefficients.domain(),
                              ddc::KokkosAllocator<double, typename Exec::memory_space>());
-                ddc::parallel_fill(exec, dual.span_view(), 0.);
-                feec::gradient_gram<GaussLegendreQuadrature<2, 4>>(
-                        exec,
-                        mesh,
-                        spacing,
-                        evaluator,
-                        evaluation_coefficients,
-                        dual.span_view());
+                spline_gram(exec, evaluation_coefficients, dual.span_view());
                 ddc::ChunkSpan<
                         double,
                         typename Input::discrete_domain_type,

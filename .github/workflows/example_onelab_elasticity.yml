@@ -79,7 +79,9 @@ jobs:
       run: |
         set -o pipefail
         docker image inspect "${IMAGE_TAG}" >/dev/null
-        docker run --rm --gpus all \
+        container_name="similie-onelab-elasticity-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ strategy.job-index }}"
+        trap 'docker rm -f "${container_name}" >/dev/null 2>&1 || true; exit 130' INT TERM
+        docker run --rm --name "${container_name}" --gpus all \
           --user "$(id -u):$(id -g)" \
           -e SIMILIE_FORMULATION="${{ matrix.formulation }}" \
           -e HOME="${BUILD_ROOT}/home" \
@@ -104,7 +106,9 @@ jobs:
             SIMILIE_ONELAB_RESULT_FILE="${output_dir}/similie_elasticity_inputs.pos" \
               "${BUILD_ROOT}/src/examples/onelab_elasticity/run_similie_onelab.sh" \
               "--${{ matrix.case.backend }}" ${{ matrix.case.arguments }}
-          ' 2>&1 | tee -a "${EXAMPLE_LOG}"
+          ' 2>&1 | tee -a "${EXAMPLE_LOG}" &
+        wait "$!"
+        trap - INT TERM
     - name: Upload example outputs
       if: always()
       uses: actions/upload-artifact@v7

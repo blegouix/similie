@@ -539,9 +539,13 @@ int main(int argc, char** argv)
     std::cout << "Time step = " << dt << " (2*pi/omega = " << 2 * std::numbers::pi / omega
               << " while the linearized CFL estimate gives maximal dt = " << dt_max << ")"
               << std::endl;
+    // Launch over spatial nodes. Including the singleton scalar index in the
+    // iteration domain leaves only one active lane per warp on CUDA.
     ddc::parallel_for_each(
-            potential.domain(),
-            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+            mesh_xy,
+            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                        elem(node, ddc::DiscreteElement<DummyIndex>());
                 double const x = ddc::coordinate(ddc::DiscreteElement<DDimX>(elem));
                 double const y = ddc::coordinate(ddc::DiscreteElement<DDimY>(elem));
                 // Two Gaussian wave packets
@@ -600,8 +604,10 @@ int main(int argc, char** argv)
     sil::tensor::Tensor temporal_moment(temporal_moment_alloc);
 
     ddc::parallel_for_each(
-            potential.domain(),
-            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+            mesh_xy,
+            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                        elem(node, ddc::DiscreteElement<DummyIndex>());
                 double const x = ddc::coordinate(ddc::DiscreteElement<DDimX>(elem));
                 double const y = ddc::coordinate(ddc::DiscreteElement<DDimY>(elem));
                 // Group velocity toward the right for left wave packet
@@ -755,8 +761,10 @@ int main(int argc, char** argv)
         // First half-advect phi by solving dphi/dx^0 = -dH/dpi_0
         ddc::parallel_for_each(
                 Kokkos::DefaultExecutionSpace(),
-                half_step_potential.domain(),
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+                mesh_xy,
+                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                    ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                            elem(node, ddc::DiscreteElement<DummyIndex>());
                     Hamiltonian::State state {};
                     state.potential[0] = potential(elem);
                     state.moments[0] = temporal_moment(elem);
@@ -774,8 +782,10 @@ int main(int argc, char** argv)
         // Compute dpi_0/dx^0 = dH/dphi - \delta \pi from the DeDonder-Weyl equation then perform the whole-step advection
         ddc::parallel_for_each(
                 Kokkos::DefaultExecutionSpace(),
-                minus_spatial_moments_div.domain(),
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+                mesh_xy,
+                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                    ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                            elem(node, ddc::DiscreteElement<DummyIndex>());
                     const double half_step_potential_ = half_step_potential(elem);
                     const double temporal_moment_ = temporal_moment(elem);
                     const double minus_spatial_moments_div_ = minus_spatial_moments_div(elem);
@@ -873,10 +883,12 @@ int main(int argc, char** argv)
     bool const finite = ddc::parallel_transform_reduce(
             "Check final scalar field",
             Exec(),
-            potential.domain(),
+            mesh_xy,
             true,
             ddc::reducer::land<bool>(),
-            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                        elem(node, ddc::DiscreteElement<DummyIndex>());
                 return Kokkos::isfinite(potential(elem)) && Kokkos::isfinite(temporal_moment(elem));
             });
     if (!finite) {

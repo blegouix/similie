@@ -92,7 +92,9 @@ jobs:
       run: |
         set -o pipefail
         docker image inspect "${IMAGE_TAG}" >/dev/null
-        docker run --rm --gpus all \
+        container_name="similie-onelab-potential-flow-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ strategy.job-index }}"
+        trap 'docker rm -f "${container_name}" >/dev/null 2>&1 || true; exit 130' INT TERM
+        docker run --rm --name "${container_name}" --gpus all \
           --user "$(id -u):$(id -g)" \
           -e SIMILIE_FORMULATION="${{ matrix.formulation }}" \
           -e HOME="${BUILD_ROOT}/home" \
@@ -120,7 +122,9 @@ jobs:
               -setnumber "Model/Object" ${{ matrix.case.object }} \
               -setnumber "Model/Impose circulation" ${{ matrix.case.impose_circulation }} \
               ${{ matrix.case.arguments }} \
-              | tee similie.log
+              | tee similie.log &
+        wait "$!"
+        trap - INT TERM
             test -s "${output_dir}/similie_potential_flow.pos"
             SIMILIE_ONELAB_MESH_FILE="${output_dir}/magnus.msh" \
             SIMILIE_GETDP_REUSE_MESH=1 \

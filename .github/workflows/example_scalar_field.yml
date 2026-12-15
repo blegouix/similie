@@ -64,7 +64,9 @@ jobs:
         if [[ -n "${MASS_QUADRATURE:-}" ]]; then
           args+=("--mass-quadrature=${MASS_QUADRATURE}")
         fi
-        docker run --rm --gpus all \
+        container_name="similie-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${BASIS}-${FORMULATION}"
+        trap 'docker rm -f "${container_name}" >/dev/null 2>&1 || true; exit 130' INT TERM
+        docker run --rm --name "${container_name}" --gpus all \
           --user "$(id -u):$(id -g)" \
           -e HOME="${BUILD_ROOT}/home" \
           -e CACHE_ROOT="${BUILD_ROOT}" \
@@ -75,11 +77,16 @@ jobs:
           python3 -c '
         import subprocess, sys, time
         from pathlib import Path
+        subprocess.run(["nvidia-smi"], check=True)
         start = time.monotonic()
         subprocess.run(sys.argv[1:], check=True)
-        Path("duration.txt").write_text(f"{time.monotonic() - start:.6f}\n")
+        elapsed = time.monotonic() - start
+        print(f"Scalar field executable wall time: {elapsed:.3f} s")
+        Path("duration.txt").write_text(f"{elapsed:.6f}\n")
         ' "${BUILD_ROOT}/build/examples/2d_scalar_field" "${args[@]}" \
-          2>&1 | tee "${result_dir}/run.log"
+          2>&1 | tee "${result_dir}/run.log" &
+        wait "$!"
+        trap - INT TERM
         grep -Fxq "Scalar field: ${BASIS}, ${FORMULATION}, 1000x1000, 500 iterations" "${result_dir}/run.log"
         test -s "${result_dir}/2d_scalar_field.h5"
         test -s "${result_dir}/2d_scalar_field.xmf"
@@ -178,7 +185,9 @@ jobs:
       run: |
         set -o pipefail
         docker image inspect "${IMAGE_TAG}" >/dev/null
-        docker run --rm --gpus all \
+        container_name="similie-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-long"
+        trap 'docker rm -f "${container_name}" >/dev/null 2>&1 || true; exit 130' INT TERM
+        docker run --rm --name "${container_name}" --gpus all \
           --user "$(id -u):$(id -g)" \
           -e HOME="${BUILD_ROOT}/home" \
           -e CACHE_ROOT="${BUILD_ROOT}" \
@@ -192,7 +201,9 @@ jobs:
             git config --global --add safe.directory "*"
             nvidia-smi
             ./examples/2d_scalar_field
-          ' 2>&1 | tee -a "${EXAMPLE_LOG}"
+          ' 2>&1 | tee -a "${EXAMPLE_LOG}" &
+        wait "$!"
+        trap - INT TERM
     - name: Upload example outputs
       if: always() && (steps.long-run.outcome == 'success' || steps.long-run.outcome == 'failure')
       uses: actions/upload-artifact@v7
