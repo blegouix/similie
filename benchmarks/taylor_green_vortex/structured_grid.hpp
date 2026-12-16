@@ -12,6 +12,7 @@
 
 #include <similie/exterior/exterior.hpp>
 #include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
+#include <similie/feec/periodic_hodge.hpp>
 #include <similie/tensor/periodic_extrapolation_rule.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 #include <similie/tensor/tensor_indices/identity_tensor.hpp>
@@ -21,7 +22,7 @@
 #include "laplacian_mode.hpp"
 
 namespace taylor_green_vortex {
-enum class FormSampling { Midpoint, Vertex, Mean };
+enum class FormSampling { Midpoint, Vertex, Mean, WeightedMean };
 /** Benchmark storage and field placement, delegating all differential
  * operators. Geometry and Hodge stars are computed by exterior, never supplied
  * as h powers. Periodic cochain samples wrap; geometry is unwrapped, including
@@ -150,9 +151,11 @@ public:
     void negative_reduced_codifferential(Field const& output, int component)
     {
         reduce_one_form();
+        hodge.mass<Vector>(m_oneform.data());
         (*m_codifferential)(
                 sil::exterior::Cochain(scalar(output, component)),
                 sil::exterior::Cochain(vector(m_oneform)));
+        hodge.mass<Scalar>(output.data() + component * cells, true);
         Kokkos::parallel_for(
                 "codifferential_to_divergence",
                 cells,
@@ -181,6 +184,7 @@ public:
         return Method::Constant;
     }
     sil::exterior::PeriodicFormTransfer const transfer;
+    sil::feec::PeriodicHodge const hodge;
     Configuration const configuration;
     int const n, cells;
     double const h;
@@ -213,6 +217,11 @@ public:
         , m_gradient_cochains("velocity_gradient_cochains", 1, 9 * nodes * nodes * nodes)
         , m_gradient_coefficients("velocity_gradient_coefficients", 1, 9 * nodes * nodes * nodes)
         , transfer(nodes, basis_method(selected))
+        , hodge(selected.feec
+                        ? sil::feec::PeriodicHodge(
+                                  2 * std::numbers::pi / nodes,
+                                  sil::feec::periodic_mass_spectrum(nodes, basis_method(selected)))
+                        : sil::feec::PeriodicHodge())
         , configuration(selected)
         , n(nodes)
         , cells(nodes * nodes * nodes)
@@ -270,12 +279,13 @@ public:
                     sil::exterior::Form(twoform(m_face_pointwise)),
                     geometry);
         }
-        m_laplacian = make_scalar_laplacian(
-                configuration,
-                sil::exterior::Cochain(scalar(m_scalar)),
-                sil::exterior::Cochain(scalar(m_scalar)),
-                metric(),
-                geometry);
+        if (!hodge)
+            m_laplacian = make_scalar_laplacian(
+                    configuration,
+                    sil::exterior::Cochain(scalar(m_scalar)),
+                    sil::exterior::Cochain(scalar(m_scalar)),
+                    metric(),
+                    geometry);
         m_codifferential = std::make_unique<VectorCodifferential>(
                 Kokkos::DefaultExecutionSpace(),
                 sil::exterior::Cochain(vector(m_oneform)),
@@ -572,9 +582,14 @@ public:
 
     void laplacian(Field const& input, int component, Field const& output, int out_component)
     {
-        m_laplacian
-                ->apply(sil::exterior::Cochain(scalar(output, out_component)),
-                        sil::exterior::Cochain(scalar(input, component)));
+        if (hodge)
+            hodge.positive_laplacian(
+                    input.data() + component * cells,
+                    output.data() + out_component * cells);
+        else
+            m_laplacian
+                    ->apply(sil::exterior::Cochain(scalar(output, out_component)),
+                            sil::exterior::Cochain(scalar(input, component)));
         // exterior uses the positive Hodge Laplacian; viscosity uses its negative.
         Kokkos::parallel_for(
                 "hodge_laplacian_to_diffusion",

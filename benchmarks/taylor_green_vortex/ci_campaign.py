@@ -31,7 +31,8 @@ def basis_suite(basis):
 
 BASIS = os.environ.get("TGV_BASIS", "constant")
 ORDER, MESH_SIZES = basis_suite(BASIS)
-BASIS_FLAGS = (f"--basis={BASIS}", f"--order={ORDER}")
+FORMULATION = os.environ.get("TGV_FORMULATION", "strong-formulation")
+BASIS_FLAGS = (f"--basis={BASIS}", f"--order={ORDER}", f"--{FORMULATION}")
 
 PERFORMANCE_STEPS = 5
 STRATEGY_RTOL = 1e-7
@@ -76,6 +77,11 @@ STRATEGIES = (
         "--diagonal-reconstruction",
     ),
 )
+# The periodic FEEC Laplacian is diagonal in Fourier space. Only the
+# general and diagonal geometry maps remain distinct for this suite.
+if FORMULATION == "feec":
+    STRATEGIES = ((), ("--diagonal-reduction", "--diagonal-reconstruction"))
+REFERENCE_STRATEGY = 0 if FORMULATION == "feec" else 3
 REFERENCE_URL = "https://cfd.ku.edu/hiocfd/data.tgz"
 REFERENCE_FILE = "spectral_Re1600_512.gdiag"
 REFERENCE_SLICE = "wn_slice_x0_08000.out"
@@ -136,7 +142,7 @@ def execute(command, directory, environment=None, timeout=None, stream_output=Tr
             )
 
 
-def initial_energy(n, basis, order):
+def initial_energy(n, basis, order, formulation="strong-formulation"):
     # The initial potential is a product of first harmonics. Its face
     # projection has two integrated directions and velocity has one.
     a = np.pi / n
@@ -153,7 +159,21 @@ def initial_energy(n, basis, order):
         mean = (230 + 152 * c + 2 * np.cos(4 * a)) / (128 * (2 + c))
     elif basis in ("lagrange", "splines"):
         mean = (3 + c) / 4
-    return 0.125 * np.sinc(1 / n) ** 2 * projection**4 / mean**2
+    amplitude = np.sinc(1 / n) * projection**2
+    if formulation != "feec":
+        return 0.125 * (amplitude / mean) ** 2
+
+    # The potential contributes one edge/nodal ratio via the
+    # codifferential. The energy pairing contributes edge * nodal**2,
+    # leaving just the cube of the one-dimensional edge mass.
+    edge = 1.0
+    if basis == "fourier":
+        edge = 1 / mean**2
+    elif basis == "lagrange" and order == 2:
+        edge = (7 - c) / 6
+    elif basis == "splines" and order == 3:
+        edge = (66 + 52 * c + 2 * np.cos(4 * a)) / (120 * ((2 + c) / 3) ** 2)
+    return 0.125 * amplitude**2 * edge**3
 
 
 def validate_trajectory(path, configuration, n, reference=False):
@@ -202,7 +222,10 @@ def validate_trajectory(path, configuration, n, reference=False):
                 raise ValueError(f"Invalid final time, density, or pressure: {hdf}")
             expected_energy = (
                 initial_energy(
-                    n, record.get("basis", "constant"), record.get("order", 1)
+                    n,
+                    record.get("basis", "constant"),
+                    record.get("order", 1),
+                    record.get("formulation", "strong-formulation"),
                 )
                 if configuration.startswith("incompressible")
                 else 0.125
@@ -645,7 +668,7 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
 
 
 def write_report(output, phase, entries, error=None):
-    lines = [f"Basis: {BASIS}, order {ORDER}", ""]
+    lines = [f"{FORMULATION} with {BASIS}, order {ORDER}", ""]
     if phase == "performance":
         lines.append(f"# Taylor–Green {phase}")
         lines.extend(
@@ -837,11 +860,10 @@ def campaign(
         ) or any(row.get("error_occurred") or row.get("skipped") for row in rows):
             raise ValueError("Incomplete Google Benchmark suite")
         benchmark_rows = {}
-        expected_cases = [
-            (strategy, n)
-            for strategy in (range(len(STRATEGIES)) if phase == "performance" else (3,))
-            for n in MESH_SIZES
-        ]
+        strategies = (
+            range(len(STRATEGIES)) if phase == "performance" else (REFERENCE_STRATEGY,)
+        )
+        expected_cases = [(strategy, n) for strategy in strategies for n in MESH_SIZES]
         expected_names = {
             f"TaylorGreen/{configuration}/N{n}/{'+'.join(STRATEGIES[strategy]) or 'default'}"
             + ("/iterations:1/repeats:1" if phase == "validation" else ""): (
@@ -871,7 +893,7 @@ def campaign(
             )
         files = {}
         records = {}
-        for strategy in range(len(STRATEGIES)) if phase == "performance" else (3,):
+        for strategy in strategies:
             for n in MESH_SIZES:
                 case = (
                     directory / f"strategy-{strategy + 1}" / f"N{n}"
@@ -889,6 +911,8 @@ def campaign(
                     ORDER,
                 ):
                     raise ValueError(f"Incorrect basis or order in {case}")
+                if record.get("formulation", "strong-formulation") != FORMULATION:
+                    raise ValueError(f"Incorrect formulation in {case}")
                 if record["strategy"] != strategy or record["flags"] != (
                     "+".join(STRATEGIES[strategy]) or "default"
                 ):
@@ -936,7 +960,7 @@ def campaign(
         else:
             comparisons = {}
             for n in MESH_SIZES:
-                hdf = files[3, n]
+                hdf = files[REFERENCE_STRATEGY, n]
                 process(hdf, plots=True)
                 comparisons[f"N{n}"] = compare_reference(
                     hdf,

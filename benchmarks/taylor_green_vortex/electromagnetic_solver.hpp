@@ -386,9 +386,8 @@ public:
                         acceleration(a, i) = force_value[a];
                 });
         // Pair J and E with the same discrete Hodge mass as Ampere and
-        // Faraday. On this uniform grid the pairing is a dot product of
-        // edge means. Point samples remain available for the material laws.
-        m_dec.reconstruct_one_form(j, m_current_edges, FormSampling::Mean);
+        // Faraday. Weight one argument and keep point samples for material laws.
+        m_dec.reconstruct_one_form(j, m_current_edges, FormSampling::WeightedMean);
         m_dec.reconstruct_one_form(e, m_electric_edges, FormSampling::Mean);
         Field const je = m_current_edges, ee = m_electric_edges, me = m_motional_edges,
                     power = fluid_power, heating = joule_heating;
@@ -513,8 +512,11 @@ public:
 
     double field_energy_rate()
     {
-        Field const rate = m_rate, phi = potential;
+        Field const rate = m_rate;
         if (m_configuration.coupling == Coupling::EHD) {
+            Field const phi = m_work;
+            Kokkos::deep_copy(phi, potential);
+            m_grid.hodge.mass<Scalar>(phi.data());
             double value;
             Kokkos::parallel_reduce(
                     "electrostatic_energy_rate",
@@ -551,16 +553,22 @@ public:
     // time, magnetic energy, electric energy, J.E, heat, divB, Gauss, charge, energy exchange residual.
     std::array<double, 9> monitor(double time)
     {
-        m_dec.reconstruct_one_form(m_d, m_displacement_edges, FormSampling::Mean);
-        m_dec.reconstruct_two_form(m_b, m_magnetic_faces, FormSampling::Mean);
+        m_dec.reconstruct_one_form(m_d, m_displacement_edges, FormSampling::WeightedMean);
+        m_dec.reconstruct_two_form(m_b, m_magnetic_faces, FormSampling::WeightedMean);
         Field const d = m_displacement_edges, b = m_magnetic_faces, power = fluid_power,
                     heat = joule_heating, gauss = gauss_error, charge = charge_density;
         using FlatField = Kokkos::
                 View<double*, Field::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
         std::array<double, 9> values {time};
-        values[1] = KokkosBlas::dot(FlatField(b.data(), b.size()), FlatField(b.data(), b.size()))
+        m_dec.reconstruct_one_form(m_d, m_motional_edges, FormSampling::Mean);
+        m_dec.reconstruct_two_form(m_b, m_current_edges, FormSampling::Mean);
+        values[1] = KokkosBlas::
+                            dot(FlatField(b.data(), b.size()),
+                                FlatField(m_current_edges.data(), b.size()))
                     / (2 * ElectromagneticReference::permeability * m_grid.cells);
-        values[2] = KokkosBlas::dot(FlatField(d.data(), d.size()), FlatField(d.data(), d.size()))
+        values[2] = KokkosBlas::
+                            dot(FlatField(d.data(), d.size()),
+                                FlatField(m_motional_edges.data(), d.size()))
                     / (2 * ElectromagneticReference::permittivity * m_grid.cells);
         for (int diagnostic = 3; diagnostic < 8; ++diagnostic) {
             if (diagnostic == 5) {

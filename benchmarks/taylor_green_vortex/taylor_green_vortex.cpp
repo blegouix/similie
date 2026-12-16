@@ -137,8 +137,8 @@ public:
     Physics const kind;
     int const components;
     Field state, initial, stage, rhs, velocity, gradient, vorticity, density, pressure, temperature,
-            heat_flux, velocity_divergence, velocity_rate, vector_potential,
-            speed_squared, vorticity_squared, kinetic_rate, stress, stress_contraction, cfl_speed;
+            heat_flux, velocity_divergence, velocity_rate, vector_potential, speed_squared,
+            vorticity_squared, kinetic_rate, stress, stress_contraction, cfl_speed;
     std::unique_ptr<IncompressibleSolver> incompressible;
     std::unique_ptr<CompressibleSolver> compressible;
     std::unique_ptr<ElectromagneticSolver> electromagnetic;
@@ -410,7 +410,15 @@ public:
             incompressible->divergence(velocity_divergence);
             // Differentiate the linear elliptic reconstruction to obtain du/dt
             // from dW/dt; u dot dW/dt is not the kinetic-energy derivative.
-            incompressible->reconstruct_velocity(rhs, velocity_rate, true);
+            if (dec.hodge)
+                incompressible->monitor_quadratic_forms(
+                        state,
+                        rhs,
+                        speed_squared,
+                        vorticity_squared,
+                        kinetic_rate);
+            else
+                incompressible->reconstruct_velocity(rhs, velocity_rate, true);
         }
         Field const q = state, u = velocity, rho = density, p = pressure, t = temperature,
                     g = gradient, w = vorticity;
@@ -452,14 +460,16 @@ public:
             Kokkos::deep_copy(heat_flux, 0.0);
         Field const speed2 = speed_squared, omega2 = vorticity_squared, rate = kinetic_rate,
                     stress_values = stress, viscous_work = stress_contraction;
-        KokkosBlas::dot(Kokkos::subview(speed2, 0, Kokkos::ALL), u, u);
-        KokkosBlas::dot(Kokkos::subview(omega2, 0, Kokkos::ALL), w, w);
+        if (gas || !dec.hodge) {
+            KokkosBlas::dot(Kokkos::subview(speed2, 0, Kokkos::ALL), u, u);
+            KokkosBlas::dot(Kokkos::subview(omega2, 0, Kokkos::ALL), w, w);
+        }
         if (gas)
             KokkosBlas::
                     dot(Kokkos::subview(rate, 0, Kokkos::ALL),
                         u,
                         Kokkos::subview(rhs, std::pair<int, int>(1, 4), Kokkos::ALL));
-        else
+        else if (!dec.hodge)
             KokkosBlas::dot(Kokkos::subview(rate, 0, Kokkos::ALL), u, velocity_rate);
         Kokkos::parallel_for(
                 "constitutive_viscous_stress",
@@ -605,6 +615,7 @@ public:
         if (m_file < 0)
             throw std::runtime_error("Cannot create HDF5 output");
         string_attribute(m_file, "configuration", configuration.name());
+        string_attribute(m_file, "formulation", configuration.feec ? "feec" : "strong-formulation");
         string_attribute(m_file, "basis", configuration.basis);
         string_attribute(m_file, "order", std::to_string(configuration.order));
         if (configuration.coupling != Coupling::HD)
@@ -878,17 +889,24 @@ void validate()
     double const symbol = 2 * std::sin(simulation.dec.h / 2) / simulation.dec.h;
     auto const transfer = sil::exterior::PeriodicFormSymbol::
             evaluate(StructuredGrid::basis_method(configuration), simulation.dec.h);
+    sil::feec::PeriodicMass const mass = simulation.dec.hodge.symbol(1);
+    double const ratio = mass.edge / mass.nodal;
     double const projection_norm
-            = std::pow(std::cos(simulation.dec.h / 2) * transfer.vertex_projection, 4);
+            = std::pow(std::cos(simulation.dec.h / 2) * transfer.vertex_projection, 4) * ratio
+              * ratio;
     double const mean = transfer.mean;
+    double const velocity_norm
+            = configuration.feec ? mass.nodal * mass.nodal * mass.edge : 1. / (mean * mean);
+    double const curl_norm
+            = configuration.feec ? mass.nodal * mass.edge * mass.edge : std::pow(mean, -4);
     double const expected = physics == Physics::Incompressible
-                                    ? 0.125 * symbol * symbol * projection_norm / (mean * mean)
+                                    ? 0.125 * symbol * symbol * projection_norm * velocity_norm
                                     : 0.125;
     if (std::abs(initial.energy - expected) > 1e-10
         || (physics == Physics::Incompressible && initial.divergence > 1e-10))
         throw std::runtime_error("Initial kinetic energy or periodic divergence is incorrect");
     if (physics == Physics::Incompressible
-        && std::abs(initial.enstrophy - 0.375 * std::pow(symbol / mean, 4) * projection_norm)
+        && std::abs(initial.enstrophy - 0.375 * std::pow(symbol, 4) * projection_norm * curl_norm)
                    > 1e-10)
         throw std::runtime_error("Initial DEC enstrophy is incorrect");
     double initial_velocity_rms = 0;
@@ -901,11 +919,12 @@ void validate()
             simulation.dec.cells,
             KOKKOS_LAMBDA(int i, double& sum) { sum += lap(0, i) * lap(0, i); },
             error);
-    if (error != 0)
+    if (error / simulation.dec.cells > 1e-22)
         throw std::runtime_error("Periodic DEC Laplacian of constant is nonzero");
 
     Field wave("periodic_fourier_mode", 1, simulation.dec.cells);
     Field derivative("periodic_fourier_derivative", 3, simulation.dec.cells);
+    Field divergence("periodic_gradient_divergence", 1, simulation.dec.cells);
     int const n = simulation.dec.n;
     double const h = simulation.dec.h;
     for (int axis = 0; axis < 3; ++axis) {
@@ -918,6 +937,7 @@ void validate()
                 });
         simulation.dec.gradient(wave, derivative);
         simulation.dec.laplacian(wave, 0, lap, 0);
+        simulation.dec.negative_reduced_codifferential(derivative, divergence);
         Kokkos::parallel_reduce(
                 "periodic_fourier_symbols",
                 simulation.dec.cells,
@@ -927,8 +947,10 @@ void validate()
                     double const gradient_error
                             = derivative(axis, i) - (sin(x + h) - sin(x)) / (h * mean);
                     double const laplacian_error
-                            = lap(0, i) + 4 * sin(h / 2) * sin(h / 2) / (h * h) * sin(x);
-                    sum += gradient_error * gradient_error + laplacian_error * laplacian_error;
+                            = lap(0, i) + ratio * 4 * sin(h / 2) * sin(h / 2) / (h * h) * sin(x);
+                    double const composition_error = lap(0, i) - divergence(0, i);
+                    sum += gradient_error * gradient_error + laplacian_error * laplacian_error
+                           + composition_error * composition_error;
                 },
                 error);
         if (error / simulation.dec.cells > 1e-22)
@@ -1047,7 +1069,7 @@ void validate()
                         sum += uniform_rhs(c, i) * uniform_rhs(c, i);
                 },
                 error);
-        if (error != 0)
+        if (error / simulation.dec.cells > 1e-22)
             throw std::runtime_error("Uniform gas is not a discrete steady state");
         // Isobaric, motionless gas isolates Fourier conduction: E_rhs=kappa*Delta T.
         Kokkos::parallel_for(
@@ -1070,9 +1092,9 @@ void validate()
                 simulation.dec.cells,
                 KOKKOS_LAMBDA(int i, double& sum) {
                     double const x = -std::numbers::pi + (i / (n * n)) * h;
-                    double const expected = -Reference::conductivity() * 4 * sin(h / 2) * sin(h / 2)
-                                            / (h * h) * Reference::reference_pressure * 0.001
-                                            * sin(x);
+                    double const expected = -Reference::conductivity() * ratio * 4 * sin(h / 2)
+                                            * sin(h / 2) / (h * h) * Reference::reference_pressure
+                                            * 0.001 * sin(x);
                     double const difference = uniform_rhs(4, i) - expected;
                     sum += difference * difference;
                     for (int c = 0; c < 4; ++c)
@@ -1297,10 +1319,14 @@ double run_trajectory(benchmark::State* benchmark_state)
             throw std::runtime_error("Invalid solver timing");
         std::ofstream performance(base.string() + ".performance.json");
         performance << std::setprecision(17) << "{\"configuration\":\"" << configuration.name()
-                    << "\",\"basis\":\"" << configuration.basis
-                    << "\",\"order\":" << configuration.order << ",\"laplacian\":\""
-                    << (configuration.staged_laplacian ? "staged" : "direct") << "\",\"staging\":\""
-                    << configuration.staging_name() << "\",\"operators\":\""
+                    << "\",\"formulation\":\""
+                    << (configuration.feec ? "feec" : "strong-formulation") << "\",\"basis\":\""
+                    << configuration.basis << "\",\"order\":" << configuration.order
+                    << ",\"laplacian\":\""
+                    << (simulation.dec.hodge             ? "spectral"
+                        : configuration.staged_laplacian ? "staged"
+                                                         : "direct")
+                    << "\",\"staging\":\"" << configuration.staging_name() << "\",\"operators\":\""
                     << configuration.operator_name() << "\",\"mode\":\""
                     << (benchmark_state ? "performance" : "reference")
                     << "\",\"monitoring_enabled\":" << (monitoring_enabled ? "true" : "false")
@@ -1362,6 +1388,11 @@ class JsonReporter : public benchmark::JSONReporter
 
 Configuration select_strategy(Configuration selected, int strategy)
 {
+    if (selected.feec) {
+        selected.diagonal_reduction = strategy == 1;
+        selected.diagonal_reconstruction = strategy == 1;
+        return selected;
+    }
     selected.levi_civita_continuous_hodge_star = strategy >= 1 && strategy <= 6;
     selected.weighted_levi_civita_discrete_hodge_star
             = strategy == 2 || strategy == 5 || strategy == 6;
@@ -1447,12 +1478,13 @@ int main(int argc, char** argv)
                     std::cout << "Taylor-Green options: --N=64 --incompressible|--compressible "
                                  "--ideal|--resistive --hd|--ehd|--mhd|--fmhd --validate "
                                  "--output-dir=PATH --reference --monitor --no-snapshots\n"
+                                 "Formulation: --strong-formulation (default) or --feec\n"
                                  "Basis: --basis=constant|lagrange|splines|fourier --order=1 "
                                  "(also 2 for Lagrange, 3 for splines). --N selects one suite "
                                  "size.\n"
-                                 "Suites: --strategy-suite (seven strategies at N=64,128); "
-                                 "--reference-suite (staged weighted discrete Hodge star at "
-                                 "N=64,128).\n"
+                                 "Suites: --strategy-suite (seven strong or two FEEC strategies); "
+                                 "--reference-suite (staged weighted strong or spectral FEEC "
+                                 "at N=64,128).\n"
                                  "Staging: --staged-laplacian --staged-codifferential "
                                  "--staged-discrete-hodge-star "
                                  "--staged-reduction --staged-reconstruction "
@@ -1483,6 +1515,15 @@ int main(int argc, char** argv)
             }
         }
         configuration.validate();
+        if (configuration.feec && configuration.basis != "constant"
+            && (configuration.staged_laplacian || configuration.staged_codifferential
+                || configuration.staged_discrete_hodge_star
+                || configuration.weighted_levi_civita_discrete_hodge_star
+                || configuration.staged_weighted_levi_civita_discrete_hodge_star
+                || configuration.levi_civita_continuous_hodge_star))
+            throw std::runtime_error(
+                    "The spectral FEEC Laplacian does not use geometric Hodge or Laplacian "
+                    "strategy flags");
         if (reference_run && (configuration.coupling != Coupling::HD || verify))
             throw std::runtime_error(
                     "--reference requires HD and cannot be combined with --validate");
@@ -1521,12 +1562,14 @@ int main(int argc, char** argv)
         benchmark::AddCustomContext("configuration", configuration.name());
         benchmark::AddCustomContext("Re", "1600");
         benchmark::AddCustomContext("Pr", "0.71");
+        benchmark::
+                AddCustomContext("formulation", configuration.feec ? "feec" : "strong-formulation");
         benchmark::AddCustomContext("basis", configuration.basis);
         benchmark::AddCustomContext("order", std::to_string(configuration.order));
         std::vector<int> const sizes
                 = explicit_size ? std::vector<int> {nodes} : std::vector<int> {64, 128};
         if (strategy_suite) {
-            for (int strategy = 0; strategy < 7; ++strategy)
+            for (int strategy = 0; strategy < (configuration.feec ? 2 : 7); ++strategy)
                 for (int n : sizes)
                     register_case(
                             select_strategy(configuration, strategy),
@@ -1535,11 +1578,12 @@ int main(int argc, char** argv)
                             output_directory / ("strategy-" + std::to_string(strategy + 1))
                                     / ("N" + std::to_string(n)));
         } else if (reference_suite) {
+            int const strategy = configuration.feec ? 0 : 3;
             for (int n : sizes)
                 register_case(
-                        select_strategy(configuration, 3),
+                        select_strategy(configuration, strategy),
                         n,
-                        3,
+                        strategy,
                         output_directory / ("N" + std::to_string(n)));
         } else
             register_case(configuration, nodes, -1, output_directory);

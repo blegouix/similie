@@ -225,6 +225,8 @@ public:
             FormSampling sampling = FormSampling::Midpoint)
     {
         pack(cochain, m_one);
+        if (sampling == FormSampling::WeightedMean)
+            m_grid.hodge.mass<Vector>(m_one.data());
         sil::exterior::Cochain<VectorTensor> const reduced(tensor<Vector>(m_one));
         sil::exterior::Form<VectorTensor> const physical(tensor<Vector>(m_physical_one));
         if (sampling == FormSampling::Vertex) {
@@ -252,6 +254,8 @@ public:
             FormSampling sampling = FormSampling::Midpoint)
     {
         pack(cochain, m_two);
+        if (sampling == FormSampling::WeightedMean)
+            m_grid.hodge.mass<TwoForm>(m_two.data());
         sil::exterior::Cochain<TwoFormTensor> const reduced(tensor<TwoForm>(m_two));
         sil::exterior::Form<TwoFormTensor> const physical(tensor<TwoForm>(m_physical_two));
         if (sampling == FormSampling::Vertex) {
@@ -322,22 +326,41 @@ public:
                     for (int a = 0; a < 3; ++a)
                         one(0, 3 * i + a) += h * harmonic[a];
                 });
+        // The vertex product tests against the same observation used
+        // for velocity. Its transpose followed by G1^-1 is the weak load.
+        if (m_grid.hodge) {
+            m_grid.transfer.transfer<Vector>(tensor<Vector>(m_one), false, true);
+            m_grid.transfer.transfer<TwoForm>(tensor<TwoForm>(m_two), false, true);
+        }
         (*m_interior_product)(
                 sil::exterior::Cochain(tensor<Vector>(m_two_output)),
                 sil::exterior::Cochain(tensor<Vector>(m_one)),
                 sil::exterior::Cochain(tensor<TwoForm>(m_two)));
+        if (m_grid.hodge) {
+            m_grid.transfer.transfer<Vector>(tensor<Vector>(m_two_output), false, true);
+            m_grid.hodge.mass<Vector>(m_two_output.data(), true);
+        }
         unpack(m_two_output, output);
     }
     void codifferential(Field const& two_cochain, Field const& one_cochain)
     {
         pack(two_cochain, m_two);
+        m_grid.hodge.mass<TwoForm>(m_two.data());
         (*m_codifferential)(
                 sil::exterior::Cochain(tensor<Vector>(m_one)),
                 sil::exterior::Cochain(tensor<TwoForm>(m_two)));
+        m_grid.hodge.mass<Vector>(m_one.data(), true);
         unpack(m_one, one_cochain);
     }
     void positive_laplacian(Field const& input, Field const& output)
     {
+        if (m_grid.hodge) {
+            for (int c = 0; c < 3; ++c)
+                m_grid.hodge.positive_laplacian(
+                        input.data() + c * m_grid.cells,
+                        output.data() + c * m_grid.cells);
+            return;
+        }
         // Electromagnetic helpers use the cochain maps without this Laplacian.
         // Avoid allocating a second full stencil cache for those helpers.
         if (!m_laplacian)
@@ -356,9 +379,11 @@ public:
     void negative_codifferential_one_form(Field const& one_cochain, Field const& output)
     {
         pack(one_cochain, m_one);
+        m_grid.hodge.mass<Vector>(m_one.data());
         (*m_one_codifferential)(
                 sil::exterior::Cochain(m_grid.scalar(output)),
                 sil::exterior::Cochain(tensor<Vector>(m_one)));
+        m_grid.hodge.mass<Scalar>(output.data(), true);
         Kokkos::parallel_for(
                 "physical_cochain_divergence",
                 m_grid.cells,

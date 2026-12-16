@@ -533,18 +533,47 @@ public:
             || last_relative_residual > 10 * settings.relative_tolerance)
             throw std::runtime_error("Vector-potential true DEC residual is too large");
         m_dec.codifferential(m_potential, m_one);
-        m_dec.reconstruct_one_form(m_one, output);
-        std::array<double, 3> const harmonic = time_derivative ? mean_rate : mean_velocity;
+        reconstruct_velocity_form(
+                output,
+                time_derivative ? mean_rate : mean_velocity,
+                time_derivative && m_grid.hodge ? FormSampling::Mean : FormSampling::Midpoint);
+        Kokkos::fence("vector_potential_reconstruction");
+        reconstruction_seconds
+                += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+    void reconstruct_velocity_form(
+            Field const& output,
+            std::array<double, 3> harmonic,
+            FormSampling sampling)
+    {
+        m_dec.reconstruct_one_form(m_one, output, sampling);
         Kokkos::parallel_for(
                 "velocity_harmonic",
-                cells,
+                m_grid.cells,
                 KOKKOS_LAMBDA(int i) {
                     for (int a = 0; a < 3; ++a)
                         output(a, i) += harmonic[a];
                 });
-        Kokkos::fence("vector_potential_reconstruction");
-        reconstruction_seconds
-                += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+
+    void monitor_quadratic_forms(
+            Field const& state,
+            Field const& rhs,
+            Field const& speed2,
+            Field const& omega2,
+            Field const& rate)
+    {
+        // Pair each mean with its mass-weighted dual. The normalized
+        // mass preserves the harmonic velocity. Save the velocity dual
+        // before the rate solve replaces the velocity cochain.
+        m_dec.reconstruct_two_form(state, m_transport, FormSampling::Mean);
+        m_dec.reconstruct_two_form(state, m_lap, FormSampling::WeightedMean);
+        KokkosBlas::dot(Kokkos::subview(omega2, 0, Kokkos::ALL), m_transport, m_lap);
+        reconstruct_velocity_form(m_transport, mean_velocity, FormSampling::Mean);
+        reconstruct_velocity_form(m_lap, mean_velocity, FormSampling::WeightedMean);
+        KokkosBlas::dot(Kokkos::subview(speed2, 0, Kokkos::ALL), m_transport, m_lap);
+        reconstruct_velocity(rhs, m_transport, true);
+        KokkosBlas::dot(Kokkos::subview(rate, 0, Kokkos::ALL), m_transport, m_lap);
     }
     void rhs(
             Field const& state,

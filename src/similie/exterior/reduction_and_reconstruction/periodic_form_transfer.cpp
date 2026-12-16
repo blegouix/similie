@@ -4,28 +4,11 @@
 
 #include <numbers>
 
-#include <similie/basis_function/fourier.hpp>
+#include <similie/basis_function/periodic_filter.hpp>
 
 #include "periodic_form_transfer.hpp"
 
 namespace sil::exterior {
-namespace {
-template <int D>
-struct Axis
-{
-};
-template <int D>
-struct Grid : ddc::UniformPointSampling<Axis<D>>
-{
-};
-using Mesh = ddc::DiscreteDomain<Grid<0>, Grid<1>, Grid<2>>;
-using Spectrum = ddc::DiscreteDomain<
-        basis_function::FourierGrid<Grid<0>>,
-        basis_function::FourierGrid<Grid<1>>,
-        basis_function::FourierGrid<Grid<2>>>;
-using Complex = Kokkos::complex<double>;
-} // namespace
-
 // Periodic interpolation and integration are circulant. For samples at
 // edge centres, integrate the interpolant over [-1/2,1/2]. For vertex
 // input integrate over [0,1]. VertexFormProjection and its transpose
@@ -64,25 +47,12 @@ PeriodicFormSymbol PeriodicFormSymbol::evaluate(basis_function::Reconstruction b
     throw std::invalid_argument("Unknown periodic basis");
 }
 
-struct PeriodicFormTransfer::Workspace
+struct PeriodicFormTransfer::Workspace : basis_function::detail::PeriodicFilter
 {
-    int n;
-    Mesh mesh;
-    Spectrum spectrum;
-    ddc::Chunk<double, Mesh, ddc::DeviceAllocator<double>> samples;
-    ddc::Chunk<Complex, Spectrum, ddc::DeviceAllocator<Complex>> modes;
     Kokkos::View<PeriodicFormSymbol*> weights;
 
     Workspace(int size, basis_function::Reconstruction basis)
-        : n(size)
-        , mesh(Mesh::discrete_element_type(0, 0, 0), Mesh::discrete_vector_type(n, n, n))
-        , spectrum(
-                  ddc::fourier_mesh<
-                          basis_function::FourierGrid<Grid<0>>,
-                          basis_function::FourierGrid<Grid<1>>,
-                          basis_function::FourierGrid<Grid<2>>>(mesh, false))
-        , samples(mesh, ddc::DeviceAllocator<double>())
-        , modes(spectrum, ddc::DeviceAllocator<Complex>())
+        : PeriodicFilter(size)
         , weights("periodic form symbols", n)
     {
         auto host = Kokkos::create_mirror_view(weights);
@@ -113,41 +83,27 @@ void PeriodicFormTransfer::apply(
     int const cells = w.mesh.size();
     if (size % (components * cells))
         throw std::invalid_argument("Periodic form extent mismatch");
-    auto const samples = w.samples.span_view();
-    auto const modes = w.modes.span_view();
     auto const weights = w.weights;
     auto const integrated = axes;
-    Kokkos::DefaultExecutionSpace const exec;
     for (std::size_t start = 0; start < size; start += components * cells) {
         double* const field = data + start + component;
-        double* const buffer = samples.data_handle();
-        Kokkos::parallel_for(
-                "gather form component",
-                cells,
-                KOKKOS_LAMBDA(int i) { buffer[i] = field[components * i]; });
-        ddc::fft(exec, modes, samples, {ddc::FFT_Normalization::FORWARD});
-        ddc::parallel_for_each(
-                "periodic form transfer",
-                exec,
-                w.spectrum,
-                KOKKOS_LAMBDA(Spectrum::discrete_element_type k) {
+        w.apply(
+                field,
+                field,
+                components,
+                KOKKOS_LAMBDA(std::array<int, 3> const& k) {
                     double factor = 1.;
                     for (int d = 0; d < 3; ++d)
                         if (integrated[d]) {
-                            auto const s = weights(ddc::detail::array(k)[d]);
+                            auto const s = weights(k[d]);
                             if (vertices)
                                 factor *= reduce ? s.vertex_projection
                                                  : s.vertex_observation / s.mean;
                             else
                                 factor *= reduce ? s.mean : 1. / s.mean;
                         }
-                    modes(k) *= factor;
+                    return factor;
                 });
-        ddc::ifft(exec, samples, modes, {ddc::FFT_Normalization::OFF});
-        Kokkos::parallel_for(
-                "scatter form component",
-                cells,
-                KOKKOS_LAMBDA(int i) { field[components * i] = buffer[i]; });
     }
 }
 } // namespace sil::exterior

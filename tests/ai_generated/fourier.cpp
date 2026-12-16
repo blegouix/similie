@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
+#include <similie/feec/periodic_mass.hpp>
 
 namespace {
 using namespace sil::basis_function;
@@ -120,6 +121,48 @@ void check_line()
                 direct(ddc::DiscreteElement<G>(j)),
                 .3 - theta / h * std::sin(theta * (j + .37)),
                 1.e-12);
+}
+
+// Closed-form unit-cell Gram entries provide an independent reference
+// for the assembled spectrum, including wrapped supports and Nyquist.
+TEST(PeriodicFEEC, NodalAndEdgeSpectra)
+{
+    for (int n : {7, 8, 32}) {
+        auto const check = [n](Reconstruction basis, auto const& reference) {
+            SCOPED_TRACE(int(basis));
+            std::vector<sil::feec::PeriodicMass> const mass
+                    = sil::feec::periodic_mass_spectrum(n, basis);
+            ASSERT_EQ(mass.size(), n);
+            for (int k = 0; k < n; ++k) {
+                SCOPED_TRACE(k);
+                double const angle = 2. * std::numbers::pi * std::min(k, n - k) / n;
+                sil::feec::PeriodicMass const expected = reference(angle);
+                EXPECT_NEAR(mass[k].nodal, expected.nodal, 1.e-12);
+                EXPECT_NEAR(mass[k].edge, expected.edge, 1.e-12);
+            }
+        };
+        check(Reconstruction::Constant, [](double) { return sil::feec::PeriodicMass {1., 1.}; });
+        for (Reconstruction method : {Reconstruction::Lagrange1, Reconstruction::Spline1})
+            check(method,
+                  [](double a) { return sil::feec::PeriodicMass {(2. + std::cos(a)) / 3., 1.}; });
+        check(Reconstruction::Lagrange2, [](double a) {
+            return sil::feec::PeriodicMass {
+                    (12. + 4. * std::cos(a) - std::cos(2. * a)) / 15.,
+                    (7. - std::cos(a)) / 6.};
+        });
+        check(Reconstruction::Spline3, [](double a) {
+            double const c = std::cos(a), collocation = std::pow((2. + c) / 3., 2);
+            return sil::feec::PeriodicMass {
+                    (2416. + 2382. * c + 240. * std::cos(2. * a) + 2. * std::cos(3. * a))
+                            / (5040. * collocation),
+                    (66. + 52. * c + 2. * std::cos(2. * a)) / (120. * collocation)};
+        });
+        check(Reconstruction::Fourier, [](double a) {
+            double const scale = a == std::numbers::pi ? .5 : 1.;
+            double const mean = a == 0. ? 1. : std::sin(a / 2.) / (a / 2.);
+            return sil::feec::PeriodicMass {scale, scale / (mean * mean)};
+        });
+    }
 }
 
 TEST(CompatibleFourier, OddAndEvenCoboundariesAndAdjoints)

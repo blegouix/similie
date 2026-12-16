@@ -21,6 +21,7 @@ struct Configuration
     std::string basis = "constant";
     int order = 1;
     bool basis_selected = false, order_selected = false;
+    bool feec = false, formulation_selected = false;
     Physics fluid = Physics::Incompressible;
     Transport transport = Transport::Ideal;
     Coupling coupling = Coupling::HD;
@@ -44,7 +45,9 @@ struct Configuration
     }
     bool consume(std::string const& argument)
     {
-        if (argument.starts_with("--basis=") || argument.starts_with("--basis-function=")) {
+        if (argument == "--strong-formulation" || argument == "--feec") {
+            select(argument == "--feec", feec, formulation_selected, "formulation");
+        } else if (argument.starts_with("--basis=") || argument.starts_with("--basis-function=")) {
             std::string name = argument.substr(argument.find('=') + 1);
             if (name == "spline")
                 name = "splines";

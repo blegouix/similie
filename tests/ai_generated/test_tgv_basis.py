@@ -7,6 +7,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+import h5py
+import numpy as np
+
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "benchmarks/taylor_green_vortex")
 )
@@ -42,25 +45,55 @@ with tempfile.TemporaryDirectory() as work:
             )
             assert cases.count("/N64/") == count, cases
             assert cases.count("/N128/") == (count if basis == "constant" else 0), cases
-        directory = Path(work) / basis
-        run(
-            *flags,
-            "--N=8",
-            "--monitor",
-            "--no-snapshots",
-            f"--output-dir={directory}",
-            "--benchmark_min_time=5x",
+        states = {}
+        for formulation in ("strong-formulation", "feec"):
+            directory = Path(work) / basis / formulation
+            run(
+                *flags,
+                f"--{formulation}",
+                "--N=8",
+                "--monitor",
+                "--no-snapshots",
+                f"--output-dir={directory}",
+                "--benchmark_min_time=5x",
+            )
+            (path,) = directory.glob("*.performance.json")
+            record, hdf = validate_trajectory(path, "incompressible_ideal_hd", 8)
+            assert (record["basis"], record["order"]) == (basis, order)
+            assert record["formulation"] == formulation
+            with h5py.File(hdf) as data:
+                states[formulation] = data["final_state"][:]
+                if formulation == "feec":
+                    # The weak interior product does no work. In periodic
+                    # unforced flow only viscosity dissipates kinetic energy.
+                    monitors = data["monitors"][:]
+                    np.testing.assert_allclose(
+                        monitors[:, 3], monitors[:, 5], atol=1e-10, rtol=0
+                    )
+        same = np.allclose(
+            states["strong-formulation"], states["feec"], atol=1e-10, rtol=1e-10
         )
-        (path,) = directory.glob("*.performance.json")
-        record, _ = validate_trajectory(path, "incompressible_ideal_hd", 8)
-        assert (record["basis"], record["order"]) == (basis, order)
+        assert same == (basis == "constant"), basis
+        cases = run(
+            *flags, "--feec", "--N=64", "--strategy-suite", "--benchmark_list_tests"
+        )
+        assert cases.count("/N64/") == 2, cases
+        assert "--diagonal-reduction+--diagonal-reconstruction" in cases
         if basis != "constant":
             # Energy exchange uses the discrete Hodge pairing, while the
             # Lorentz force and constitutive laws use point samples.
             run(*flags, "--N=8", "--fmhd", "--resistive", "--validate")
             for fluid in ("--incompressible", "--compressible"):
                 run(*flags, fluid, "--N=8", "--validate")
+            run(*flags, "--feec", "--N=8", "--compressible", "--validate")
+            run(*flags, "--feec", "--N=8", "--fmhd", "--resistive", "--validate")
+    for basis in ("lagrange", "splines"):
+        run(f"--basis={basis}", "--feec", "--N=8", "--validate")
+    for coupling in ("--mhd", "--ehd"):
+        run("--feec", "--basis=splines", "--order=3", "--N=8", coupling, "--validate")
     for flag in (
+        "--strong-formulation --feec",
+        "--feec --basis=fourier --staged-laplacian",
         "--basis=unknown",
         "--order=0",
         "--basis=lagrange --order=3",
