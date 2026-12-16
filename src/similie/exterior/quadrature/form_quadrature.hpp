@@ -191,6 +191,10 @@ public:
     {
         return {m_nx, m_ny, m_nz, m_topology, m_periodic};
     }
+    KOKKOS_FUNCTION int points_per_axis() const
+    {
+        return m_points;
+    }
     KOKKOS_FUNCTION int points_per_cell() const
     {
         return m_points * m_points * m_points;

@@ -1437,6 +1437,13 @@ public:
         typename Equations::State s {};
         if constexpr (!IS_LINEAR)
             s.moments = Reconstruction {}(m_quadrature.point(q), state);
+        return material_tangent(q, s.moments);
+    }
+
+    KOKKOS_FUNCTION auto material_tangent(int q, Field const& b) const
+    {
+        typename Equations::State s {};
+        s.moments = b;
         auto const point = m_quadrature.point(q);
         return Response::euclidean().jacobian(
                 m_equations,
@@ -1512,16 +1519,15 @@ public:
         auto const base
                 = Tangent ? linearization(exec, state) : Kokkos::View<double**, MemorySpace>();
         bool const galerkin = m_galerkin;
-        auto const dual = sil::exterior::quadrature_hodge(
+        auto const dual = sil::exterior::factored_face_hodge(
                 exec,
                 m_quadrature,
-                Reconstruction {},
                 faces,
-                KOKKOS_LAMBDA(int q, Field const& b) {
+                base,
+                KOKKOS_LAMBDA(int q, Field const& b0, Field const& b) {
                     static_cast<void>(op);
-                    static_cast<void>(base);
                     if constexpr (Tangent) {
-                        auto const jac = op.tangent(q, base);
+                        auto const jac = op.material_tangent(q, b0);
                         Field h {};
                         for (int i = 0; i < 3; ++i)
                             for (int j = 0; j < 3; ++j)
@@ -1530,16 +1536,7 @@ public:
                     } else
                         return op.field(op.m_quadrature.point(q), b);
                 },
-                KOKKOS_LAMBDA(
-                        Reconstruction const& evaluator,
-                        Kokkos::View<double**, MemorySpace> const& output,
-                        typename sil::exterior::FormQuadrature3D<MemorySpace>::Point const& point,
-                        Field const& value) {
-                    if (!galerkin)
-                        sil::exterior::reduce_dual_edges(output, point, value);
-                    else
-                        sil::feec::integrate_test_form(evaluator, output, point, value);
-                });
+                galerkin);
         m_d.adjoint(exec, output, dual);
     }
 

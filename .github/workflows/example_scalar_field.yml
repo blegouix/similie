@@ -176,6 +176,8 @@ jobs:
       uses: actions/upload-artifact@v7
       with:
         name: example-2d_scalar_field-small
+        # Dense floating-point fields compress by only a few percent.
+        compression-level: 0
         retention-days: 15
         if-no-files-found: error
         path: ${{ runner.temp }}/2d-scalar-field-${{ github.run_id }}-${{ github.run_attempt }}/
@@ -209,6 +211,8 @@ jobs:
       uses: actions/upload-artifact@v7
       with:
         name: example-2d_scalar_field
+        # Dense floating-point fields compress by only a few percent.
+        compression-level: 0
         overwrite: true
         retention-days: 15
         if-no-files-found: error

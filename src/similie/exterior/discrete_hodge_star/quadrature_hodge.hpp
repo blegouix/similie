@@ -103,4 +103,161 @@ Kokkos::View<double**, typename Input::memory_space> quadrature_hodge(
             });
     return dual;
 }
+
+namespace detail {
+// Sum factorization for face cochains. Expand the last axis first, so
+// the global Fourier sum is shared by all transverse quadrature points.
+// The reverse sweep contracts either test forms or staggered dual edges.
+template <int D, bool Transpose, class Exec, class Rule, class Coarse, class Fine>
+void contract_faces(
+        Exec const& exec,
+        Rule const& rule,
+        Coarse const& coarse,
+        Fine const& fine,
+        bool galerkin)
+{
+    auto const grid = rule.grid();
+    int const p = rule.points_per_axis();
+    int const nx = D == 0 ? (grid.nx - 1) * p : grid.nx;
+    int const ny = D <= 1 ? (grid.ny - 1) * p : grid.ny;
+    Kokkos::parallel_for(
+            "face basis contraction",
+            Kokkos::RangePolicy<Exec>(exec, 0, fine.extent(0)),
+            KOKKOS_LAMBDA(int n) {
+                int const x = n % nx, y = n / nx % ny, z = n / (nx * ny);
+                int const cell = (D == 0 ? x / p : 0)
+                                 + (grid.nx - 1) * ((D <= 1 ? y / p : 0) + (grid.ny - 1) * (z / p));
+                int const q = (D == 0 ? x % p : 0)
+                              + p * ((D <= 1 ? y % p : 0) + p * (z % p + p * cell));
+                auto const point = rule.point(q);
+                auto const& line = *point.line[D];
+                int const i = D == 0 ? point.i : D == 1 ? point.j : point.k;
+                bool const dual = Transpose && !galerkin;
+                // A fourth channel carries the angular derivative of the
+                // theta-normal face on the collapsed first radial cell.
+                for (int a = 0; a < (grid.cylindrical() && !dual ? 4 : 3); ++a) {
+                    int const axis = a == 3 ? 2 : a;
+                    bool const spans = axis != D;
+                    int const count = dual && !line.period ? 1 + int(!spans) : line.count(spans);
+                    double sum = 0.;
+                    for (int l = 0; l < count; ++l) {
+                        int index = (dual ? i : line.first) + l;
+                        if (D != 2 && grid.periodic(D)) {
+                            int const period = (D == 0 ? grid.nx : grid.ny) - 1;
+                            index = (index + period) % period;
+                        }
+                        int row;
+                        int column;
+                        if constexpr (D == 2) {
+                            row = grid.template row<2>(axis, x, y, index);
+                            if (row < 0)
+                                continue;
+                            column = 0;
+                        } else {
+                            row = D == 1 ? x + grid.nx * (index + grid.ny * z)
+                                         : index + grid.nx * (y + ny * z);
+                            column = a;
+                        }
+                        double w;
+                        if (dual) {
+                            if (line.period) {
+                                auto const& k = line.kernel[l ? line.period - l : 0];
+                                w = spans ? k.dual_node : k.dual_edge;
+                            } else
+                                w = spans ? 1. : l ? 1. - point.lower[D] : point.lower[D];
+                            if (!spans)
+                                w *= line.width;
+                        } else if (a == 3 && D == 2)
+                            w = line.gradient(l);
+                        else if (a == 3 && D == 0)
+                            w = i == 0 ? 1. : 0.;
+                        else
+                            w = line.value(l, spans);
+                        if (Transpose)
+                            Kokkos::atomic_add(&coarse(row, column), w * fine(n, a));
+                        else
+                            sum += w * coarse(row, column);
+                    }
+                    if (!Transpose)
+                        fine(n, a) = sum;
+                }
+            });
+}
+
+template <class Exec, class Rule, class Input>
+auto expand_faces(Exec const& exec, Rule const& rule, Input const& input)
+{
+    auto const g = rule.grid();
+    int const p = rule.points_per_axis();
+    using Buffer = Kokkos::View<double* [4], typename Input::memory_space>;
+    auto const alloc = Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "face samples");
+    Buffer z(alloc, g.nx * g.ny * (g.nz - 1) * p),
+            yz(alloc, g.nx * (g.ny - 1) * (g.nz - 1) * p * p), xyz(alloc, rule.size());
+    contract_faces<2, false>(exec, rule, input, z, true);
+    contract_faces<1, false>(exec, rule, z, yz, true);
+    contract_faces<0, false>(exec, rule, yz, xyz, true);
+    return xyz;
+}
+
+template <class Point, class Samples>
+KOKKOS_FUNCTION MapSample3D::Field face_value(Point const& point, Samples const& samples, int n)
+{
+    MapSample3D::Field b {samples(n, 0), samples(n, 1), samples(n, 2)};
+    if (point.grid.cylindrical() && point.i == 0) {
+        double const r = point.line[0]->nodal[1];
+        b[0] = r * b[0] - r * (1. - r) * samples(n, 3);
+        b[1] *= 2. * r;
+    }
+    return point.map ? point.map->template pushforward<2>(b) : b;
+}
+} // namespace detail
+
+template <class Exec, class Rule, class Input, class Law>
+Kokkos::View<double**, typename Input::memory_space> factored_face_hodge(
+        Exec const& exec,
+        Rule const& rule,
+        Input const& input,
+        Input const& base,
+        Law const& law,
+        bool galerkin)
+{
+    auto const g = rule.grid();
+    int const p = rule.points_per_axis();
+    auto const samples = detail::expand_faces(exec, rule, input);
+    using Buffer = Kokkos::View<double* [4], typename Input::memory_space>;
+    Buffer const state = base.extent(0) ? detail::expand_faces(exec, rule, base) : Buffer();
+    Kokkos::parallel_for(
+            "face material response",
+            Kokkos::RangePolicy<Exec>(exec, 0, rule.size()),
+            KOKKOS_LAMBDA(int q) {
+                auto const point = rule.point(q);
+                int const x = p * point.i + q % p, y = p * point.j + q / p % p,
+                          z = p * point.k + q / (p * p) % p;
+                int const n = x + p * (g.nx - 1) * (y + p * (g.ny - 1) * z);
+                auto const b0 = state.extent(0) ? detail::face_value(point, state, n)
+                                                : MapSample3D::Field {};
+                auto const h = law(q, b0, detail::face_value(point, samples, n));
+                auto const logical = point.map ? point.map->template pullback<1>(h) : h;
+                double const scale
+                        = galerkin ? point.weight() / (point.map ? point.map->determinant : 1.)
+                                   : point.reference_weight;
+                for (int a = 0; a < 3; ++a)
+                    samples(n, a) = scale * logical[a];
+                samples(n, 3) = 0.;
+                if (galerkin && g.cylindrical() && point.i == 0) {
+                    double const r = point.line[0]->nodal[1];
+                    samples(n, 3) = -r * (1. - r) * samples(n, 0);
+                    samples(n, 0) *= r;
+                    samples(n, 1) *= 2. * r;
+                }
+            });
+    auto const alloc = Kokkos::view_alloc(exec, "dual face samples");
+    Buffer z(alloc, g.nx * g.ny * (g.nz - 1) * p),
+            yz(alloc, g.nx * (g.ny - 1) * (g.nz - 1) * p * p);
+    Kokkos::View<double**, typename Input::memory_space> dual(alloc, input.extent(0), 1);
+    detail::contract_faces<0, true>(exec, rule, yz, samples, galerkin);
+    detail::contract_faces<1, true>(exec, rule, z, yz, galerkin);
+    detail::contract_faces<2, true>(exec, rule, dual, z, galerkin);
+    return dual;
+}
 } // namespace sil::exterior

@@ -65,7 +65,10 @@ y4 = htot / 2 - hcoreE + hcoil + wcoreE;
 // Sweep concentric contours about the y axis. Each quadrant consists of
 // the side leg, a quarter turn, and half of the straight end turn.
 n = refinement_factor * nn_wcore;
-side = Ceil(n * Lz / (2*wcoil));
+// Match the 2*n sectors on each half end face. The triangles swept
+// from the axis then have equal area on both sides of each corner,
+// so a uniform axial field requires only the zero Fourier mode.
+side = 2*n;
 quarter = side + 2*n;
 sectors = 4*quarter;
 outer = refinement_factor * nn_ro;

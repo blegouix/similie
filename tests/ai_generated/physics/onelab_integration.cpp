@@ -720,6 +720,18 @@ TEST(OnelabIntegration, TensorProductDualFourierProjection)
         }
 }
 
+struct FaceResponse
+{
+    using Field = sil::exterior::MapSample3D::Field;
+
+    KOKKOS_FUNCTION Field operator()(int q, Field const& b0, Field b) const
+    {
+        for (int a = 0; a < 3; ++a)
+            b[a] *= 1. + b0[(a + 1) % 3] * b0[(a + 1) % 3] + .1 * Kokkos::cos(double(q));
+        return b;
+    }
+};
+
 TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
 {
     using namespace sil::exterior;
@@ -787,6 +799,26 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
                 Kokkos::HostSpace>(basis.grid(), false);
         Kokkos::DefaultHostExecutionSpace const exec;
         auto const exact = d(exec, gradient), axial = d(exec, azimuth);
+        // Compare both reductions with direct pointwise integration, including
+        // angular variation on the collapsed axis and a nonzero tangent state.
+        Kokkos::View<double**, Kokkos::HostSpace> const trial("trial", basis.grid().size(), 1);
+        for (int row = 0; row < basis.grid().size(); ++row)
+            trial(row, 0) = std::sin(.37 * row);
+        for (bool galerkin : {false, true}) {
+            FaceResponse const response {};
+            auto const actual = factored_face_hodge(exec, basis, trial, axial, response, galerkin);
+            auto const expected = Kokkos::create_mirror(trial);
+            for (int q = 0; q < basis.size(); ++q) {
+                auto const point = basis.point(q);
+                auto const h = response(q, Faces {}(point, axial), Faces {}(point, trial));
+                if (galerkin)
+                    sil::feec::integrate_test_form(Faces {}, expected, point, h);
+                else
+                    reduce_dual_edges(expected, point, h);
+            }
+            for (int row = 0; row < basis.grid().size(); ++row)
+                EXPECT_NEAR(actual(row, 0), expected(row, 0), 1.e-11) << row;
+        }
         auto dual_faces = Kokkos::create_mirror(exact),
              dual_edges = Kokkos::create_mirror(gradient), load = Kokkos::create_mirror(gradient);
         double pairing = 0.;
