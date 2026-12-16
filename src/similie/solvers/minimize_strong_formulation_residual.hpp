@@ -125,6 +125,8 @@ inline PreconditionerType parse_preconditioner(std::string_view name)
     throw std::runtime_error("unknown strong-formulation preconditioner: " + std::string(name));
 }
 
+enum class KrylovMethod { Automatic, Cg, Fcg, Gmres, Bicgstab, Gcr, Idr, Minres };
+
 struct StrongFormulationSolverSettings
 {
     unsigned int max_iterations = 2000U;
@@ -144,6 +146,10 @@ struct StrongFormulationSolverSettings
     unsigned int ir_iterations = 8U;
     double ir_relaxation_factor = 1.0;
     double multigrid_relaxation_factor = 0.8;
+    // Zero retains the requested linear tolerance at every Newton step.
+    double max_newton_forcing = 0.;
+    KrylovMethod krylov_method = KrylovMethod::Automatic;
+    std::optional<int> gmres_krylov_dim;
 };
 
 struct StrongFormulationSolverDiagnostics
@@ -995,6 +1001,34 @@ inline auto build_jacobi_preconditioner_factory(
             .on(gko_exec);
 }
 
+inline KrylovMethod selected_krylov_method(
+        StrongFormulationSolverSettings const& settings,
+        bool nonsymmetric)
+{
+    char const* const value = std::getenv("SIMILIE_SOLVER");
+    if (value && *value) {
+        std::string_view const name(value);
+        if (name == "cg")
+            return KrylovMethod::Cg;
+        if (name == "fcg")
+            return KrylovMethod::Fcg;
+        if (name == "gmres")
+            return KrylovMethod::Gmres;
+        if (name == "bicgstab")
+            return KrylovMethod::Bicgstab;
+        if (name == "gcr")
+            return KrylovMethod::Gcr;
+        if (name == "idr")
+            return KrylovMethod::Idr;
+        if (name == "minres")
+            return KrylovMethod::Minres;
+        throw std::invalid_argument("Unknown SIMILIE_SOLVER: " + std::string(name));
+    }
+    if (settings.krylov_method != KrylovMethod::Automatic)
+        return settings.krylov_method;
+    return nonsymmetric ? KrylovMethod::Gmres : KrylovMethod::Cg;
+}
+
 inline PreconditionerType selected_preconditioner(StrongFormulationSolverSettings const& settings)
 {
     char const* const value = std::getenv("SIMILIE_PRECONDITIONER");
@@ -1215,25 +1249,29 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
         }
         return std::is_base_of_v<gko::LinOp, OperatorModel>;
     }();
-    bool const default_to_gmres = nonsymmetric_operator && std::getenv("SIMILIE_SOLVER") == nullptr;
-    gko::size_type const gmres_krylov_dim = static_cast<gko::size_type>(std::max(
-            1,
-            env_int_or("SIMILIE_GMRES_KRYLOV_DIM", nonsymmetric_operator ? 1500 : 100)));
-    if (detail::env_value_equals("SIMILIE_SOLVER", "minres")) {
+    KrylovMethod const method = selected_krylov_method(settings, nonsymmetric_operator);
+    gko::size_type const gmres_krylov_dim = static_cast<gko::size_type>(
+            std::
+                    max(1,
+                        env_int_or(
+                                "SIMILIE_GMRES_KRYLOV_DIM",
+                                settings.gmres_krylov_dim.value_or(
+                                        nonsymmetric_operator ? 1500 : 100))));
+    if (method == KrylovMethod::Minres) {
         solver_factory = gko::solver::Minres<double>::build()
                                  .with_generated_preconditioner(preconditioner)
                                  .with_criteria(
                                          std::move(residual_criterion),
                                          std::move(iterations_criterion))
                                  .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "fcg")) {
+    } else if (method == KrylovMethod::Fcg) {
         solver_factory = gko::solver::Fcg<double>::build()
                                  .with_generated_preconditioner(preconditioner)
                                  .with_criteria(
                                          std::move(residual_criterion),
                                          std::move(iterations_criterion))
                                  .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "gmres") || default_to_gmres) {
+    } else if (method == KrylovMethod::Gmres) {
         solver_factory = gko::solver::Gmres<double>::build()
                                  .with_generated_preconditioner(preconditioner)
                                  .with_criteria(
@@ -1241,14 +1279,14 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
                                          std::move(iterations_criterion))
                                  .with_krylov_dim(gmres_krylov_dim)
                                  .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "bicgstab")) {
+    } else if (method == KrylovMethod::Bicgstab) {
         solver_factory = gko::solver::Bicgstab<double>::build()
                                  .with_generated_preconditioner(preconditioner)
                                  .with_criteria(
                                          std::move(residual_criterion),
                                          std::move(iterations_criterion))
                                  .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "gcr")) {
+    } else if (method == KrylovMethod::Gcr) {
         solver_factory
                 = gko::solver::Gcr<double>::build()
                           .with_generated_preconditioner(preconditioner)
@@ -1259,7 +1297,7 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
                                   static_cast<gko::size_type>(
                                           std::max(1, env_int_or("SIMILIE_GCR_KRYLOV_DIM", 100))))
                           .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "idr")) {
+    } else if (method == KrylovMethod::Idr) {
         solver_factory
                 = gko::solver::Idr<double>::build()
                           .with_generated_preconditioner(preconditioner)
@@ -1420,10 +1458,9 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
     diagnostics.converged = convergence_logger->has_converged();
     auto residual_norm_dense = dynamic_cast<gko::matrix::Dense<double> const*>(
             convergence_logger->get_residual_norm());
-    bool const check_final_residual = env_value_equals("SIMILIE_SOLVER", "minres")
-                                      || env_value_equals("SIMILIE_SOLVER", "bicgstab")
-                                      || env_value_equals("SIMILIE_SOLVER", "gcr")
-                                      || env_value_equals("SIMILIE_SOLVER", "idr");
+    bool const check_final_residual = method == KrylovMethod::Minres
+                                      || method == KrylovMethod::Bicgstab
+                                      || method == KrylovMethod::Gcr || method == KrylovMethod::Idr;
     if (residual_norm_dense != nullptr && !check_final_residual) {
         auto host_dense = gko::matrix::Dense<
                 double>::create(gko_exec->get_master(), residual_norm_dense->get_size());
@@ -1668,6 +1705,11 @@ StrongFormulationSolverDiagnostics minimize_strong_formulation_residual(
             detail::copy(exec_space, correction_rhs, residual);
             StrongFormulationSolverSettings correction_settings = settings;
             correction_settings.use_initial_guess = false;
+            // Inexact Newton: bound the linear residual relative to the current
+            // nonlinear residual. Tighten the bound as the outer solve converges.
+            correction_settings.relative_tolerance = std::
+                    max(settings.relative_tolerance,
+                        std::min(settings.max_newton_forcing, diagnostics.final_relative_residual));
             if (settings.use_matrix_free) {
                 auto operator_model_ptr = std::shared_ptr<
                         OperatorModel const>(&operator_model, [](OperatorModel const*) {});

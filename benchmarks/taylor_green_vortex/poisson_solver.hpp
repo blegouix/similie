@@ -59,11 +59,11 @@ public:
         double const diagonal = 6 / (m_h * m_h) + 1;
         settings.chebyshev_lower_bound = 1 / diagonal;
         settings.chebyshev_upper_bound = (12 / (m_h * m_h) + 1) / diagonal;
-        settings.chebyshev_iterations = static_cast<unsigned int>(
-                std::
-                        max(1,
-                            similie::solvers::detail::
-                                    env_int_or("SIMILIE_CHEBYSHEV_ITERATIONS", 8)));
+        // A longer polynomial saves expensive matrix-free Laplacian calls
+        // on finer meshes. Balance these against the extra sparse products.
+        int const iterations = similie::solvers::detail::
+                env_int_or("SIMILIE_CHEBYSHEV_ITERATIONS", m_n >= 128 ? 12 : 10);
+        settings.chebyshev_iterations = static_cast<unsigned int>(std::max(1, iterations));
         similie::solvers::PreconditionerType const type
                 = similie::solvers::detail::selected_preconditioner(settings);
         if (!m_preconditioner || type != m_type) {

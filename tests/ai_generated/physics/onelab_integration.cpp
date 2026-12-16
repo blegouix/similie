@@ -323,26 +323,31 @@ TEST(OnelabIntegration, NonlinearMagneticSolveOnNonuniformGrid)
                 quadratic_form += host_direction(row, 0) * assembled_action;
             }
             EXPECT_GT(quadratic_form, 0.0);
-            for (bool matrix_free : {false, true}) {
-                similie::solvers::StrongFormulationSolverSettings settings;
-                settings.preconditioner = similie::solvers::PreconditionerType::Identity;
-                settings.use_matrix_free = matrix_free;
-                settings.max_iterations = 200;
-                settings.relative_tolerance = 1e-9;
-                auto const diagnostics = similie::solvers::minimize_strong_formulation_residual(
-                        Kokkos::DefaultExecutionSpace(),
-                        op,
-                        rhs,
-                        solution,
-                        settings);
-                EXPECT_TRUE(diagnostics.converged);
-                op.apply(Kokkos::DefaultExecutionSpace(), solution, response);
-                auto const host_rhs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), rhs);
-                auto const host_response
-                        = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
-                for (int i = 0; i < 25; ++i)
-                    EXPECT_NEAR(host_response(i, 0), host_rhs(i, 0), 1e-8);
-            }
+            for (double forcing : {0., 0.1})
+                for (bool matrix_free : {false, true}) {
+                    SCOPED_TRACE(forcing);
+                    similie::solvers::StrongFormulationSolverSettings settings;
+                    settings.max_newton_forcing = forcing;
+                    settings.preconditioner = similie::solvers::PreconditionerType::Identity;
+                    settings.use_matrix_free = matrix_free;
+                    settings.max_iterations = 200;
+                    settings.relative_tolerance = 1e-9;
+                    auto const diagnostics = similie::solvers::minimize_strong_formulation_residual(
+                            Kokkos::DefaultExecutionSpace(),
+                            op,
+                            rhs,
+                            solution,
+                            settings);
+                    EXPECT_TRUE(diagnostics.converged);
+                    EXPECT_LE(diagnostics.final_relative_residual, settings.relative_tolerance);
+                    op.apply(Kokkos::DefaultExecutionSpace(), solution, response);
+                    auto const host_rhs
+                            = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), rhs);
+                    auto const host_response
+                            = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), response);
+                    for (int i = 0; i < 25; ++i)
+                        EXPECT_NEAR(host_response(i, 0), host_rhs(i, 0), 1e-8);
+                }
         }
 }
 

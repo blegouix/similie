@@ -1575,6 +1575,8 @@ private:
                 .chebyshev_upper_bound = problem.solver_settings.chebyshev_upper_bound,
                 .ir_iterations = problem.solver_settings.ir_iterations,
                 .ir_relaxation_factor = problem.solver_settings.ir_relaxation_factor,
+                .max_newton_forcing = 1.e-3,
+                .gmres_krylov_dim = 500,
         };
         auto const result = magnetostatics_onelab::
                 run(mesh_file,
@@ -1670,6 +1672,11 @@ private:
                 .use_matrix_free = problem.solver_settings.use_matrix_free,
                 .criterion = problem.solver_settings.criterion,
                 .preconditioner = problem.solver_settings.preconditioner,
+                // Eliminating Dirichlet data preserves the FEEC gradient Gram
+                // matrix's symmetry. The strong flux balance is nonsymmetric.
+                .krylov_method = inputs.formulation == sil::exterior::Formulation::FEEC
+                                         ? solvers::KrylovMethod::Cg
+                                         : solvers::KrylovMethod::Bicgstab,
         };
         std::filesystem::path const output_file
                 = mesh_file.parent_path() / "similie_potential_flow.pos";
