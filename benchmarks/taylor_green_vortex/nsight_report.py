@@ -18,6 +18,7 @@ import time
 
 from ci_campaign import execute, suite_cases
 from nsys_report import (
+    CUFFT_RANGE,
     iteration_profiles,
     markdown,
     profiling_environment,
@@ -448,6 +449,12 @@ def reconcile_compute_invocations(plan, group, samples):
         invocation = selected[symbol][number - 1]
         expected_label = labels.get((sample["region"], symbol, invocation))
         if expected_label is not None:
+            # Keep Compute's independent transform direction. A mismatch
+            # must remain visible to the coverage check.
+            if expected_label.startswith(CUFFT_RANGE) or sample["label"].startswith(
+                CUFFT_RANGE
+            ):
+                continue
             sample["label"] = expected_label
 
 

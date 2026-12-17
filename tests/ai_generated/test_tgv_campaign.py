@@ -90,13 +90,13 @@ class IsolatedSystemsCaptures(unittest.TestCase):
                     re.sub(r"\x1b\[[0-9;]*m", "", line).startswith("TaylorGreen/")
                     for line in console.getvalue().splitlines()
                 ),
-                41,
+                len(names),
             )
             self.assertNotIn("Profiler chatter", console.getvalue())
             self.assertNotIn("Collecting data", console.getvalue())
             self.assertIn("\x1b[0;32m", console.getvalue())
-            self.assertEqual(len(set(captures)), 41)
-            self.assertEqual(summary.call_count, 41)
+            self.assertEqual(len(set(captures)), len(names))
+            self.assertEqual(summary.call_count, len(names))
             self.assertEqual(
                 [
                     row["run_name"]
@@ -108,7 +108,7 @@ class IsolatedSystemsCaptures(unittest.TestCase):
             )
             self.assertEqual(
                 len(json.loads((directory / "nsys/timings.json").read_text())["cases"]),
-                41,
+                len(names),
             )
 
     def test_failed_summary_stops_before_publishing_combined_timings(self):
@@ -132,7 +132,7 @@ class IsolatedSystemsCaptures(unittest.TestCase):
                     profile_performance(
                         ["binary"], directory, "incompressible_ideal_hd"
                     )
-            self.assertEqual(execute_capture.call_count, 41)
+            self.assertEqual(execute_capture.call_count, len(list(suite_cases())))
             self.assertFalse((directory / "nsys/timings.json").exists())
 
 
@@ -342,6 +342,26 @@ class CampaignExecution(unittest.TestCase):
 
 
 class CampaignConfiguration(unittest.TestCase):
+    def test_performance_uses_validation_strategies_at_both_sizes(self):
+        for reference in (False, True):
+            selected = {
+                (case.basis, case.formulation, case.strategy, case.n)
+                for case in suite_cases(reference)
+                if case.basis != "constant"
+            }
+            self.assertEqual(
+                selected,
+                {
+                    (basis, formulation, strategy, size)
+                    for basis in ("lagrange", "splines", "fourier")
+                    for formulation, strategy in (
+                        ("strong-formulation", 3),
+                        ("feec", 0),
+                    )
+                    for size in ((64,) if reference else (64, 128))
+                },
+            )
+
     def test_strategies_compare_only_with_their_own_discretization(self):
         def simulate(command, directory, configuration):
             self.assertIn("--ci-suite", command)
@@ -396,7 +416,7 @@ class CampaignConfiguration(unittest.TestCase):
                 (output / "performance/strategy-comparison.json").read_text()
             )
             self.assertTrue(results["passed"])
-            self.assertEqual(len(results["comparisons"]), 33)
+            self.assertEqual(len(results["comparisons"]), 12)
 
     @patch("ci_campaign.VARIANTS", (("constant", "strong-formulation"),))
     def test_filtered_slice_reaches_validation_gate_and_failure_report(self):

@@ -25,6 +25,7 @@ LAUNCH_COLUMNS = (
     "blockY",
     "blockZ",
 )
+CUFFT_RANGE = "KokkosFFT::exec_plan[TPL_cufft"
 
 
 def launch_metrics(activity):
@@ -134,6 +135,7 @@ def iteration_profiles(database, diagnostics=None):
         cases = {}
         first_iterations = {}
         launches = {}
+        fft_stages = {}
         for row in connection.execute("""
             SELECT n.rowid AS id, n.start, n.end, n.globalTid AS tid,
                    coalesce(s.value, n.text, '') AS name
@@ -274,6 +276,24 @@ def iteration_profiles(database, diagnostics=None):
             # Preserve the innermost operation label, including library scopes.
             # Kernels launched directly in a TGV region use their CUDA name.
             label = "" if iteration_case(active[-1]["name"]) else active[-1]["name"]
+            if activity["symbol"] and label.startswith(CUFFT_RANGE):
+                # TGV repeats a fixed-size transform in each direction. Systems
+                # can reuse stale kernel names after cuFFT destroys a plan.
+                # Identify a repeated stage by its position in the transform
+                # and its complete launch geometry and resource usage.
+                scope = active[-1]
+                stage = scope.get("fft_stage", 0)
+                scope["fft_stage"] = stage + 1
+                shape = tuple(activity[column] for column in LAUNCH_COLUMNS)
+                if None not in shape:
+                    key = (scope["case"], activity["device"], label, stage, shape)
+                    names = activity["symbol"], activity["name"]
+                    original = fft_stages.setdefault(key, names)
+                    if original != names:
+                        activity = dict(activity, symbol=original[0], name=original[1])
+                        profile["fft_symbol_corrections"] = (
+                            profile.get("fft_symbol_corrections", 0) + 1
+                        )
             first = active[-1]["iteration"] == first_iterations[active[-1]["case"]]
             in_solver = any(
                 solver_case(scope["name"]) == active[-1]["case"] for scope in active
@@ -474,6 +494,9 @@ def summarize_profile(directory, expected_cases=None):
     print("Attributing CUDA launches to TGV iteration regions", flush=True)
     diagnostics = {}
     data = dict(cases=iteration_profiles(database, diagnostics))
+    for case, profile in data["cases"].items():
+        if corrections := profile.get("fft_symbol_corrections"):
+            print(f"{case} reconciled {corrections} inconsistent cuFFT launch names")
     validate_iteration_setup(data["cases"])
     if not data["cases"] or any(
         not region["kernels"] or region["gpu_ns"] <= 0

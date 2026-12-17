@@ -23,10 +23,9 @@ from post_process import process
 from nsys_report import profile_command, summarize_profile
 
 
-# Keep the original coarse/fine refinement check for the baseline.
-def basis_suite(basis):
+def basis_suite(basis, reference=False):
     order = {"constant": 1, "lagrange": 2, "splines": 3, "fourier": 1}[basis]
-    return order, (64, 128) if basis == "constant" else (64,)
+    return order, (64,) if reference and basis != "constant" else (64, 128)
 
 
 PERFORMANCE_STEPS = 5
@@ -72,8 +71,8 @@ STRATEGIES = (
         "--diagonal-reconstruction",
     ),
 )
-# Keep the FEEC campaign on the fused Laplacian and compare
-# general and diagonal transfers. Explicit stencil flags also work in FEEC.
+# CI uses the default FEEC strategy. The standalone strategy suite also
+# supports diagonal transfers.
 FEEC_STRATEGIES = ((), ("--diagonal-reduction", "--diagonal-reconstruction"))
 VARIANTS = tuple(
     (basis, formulation)
@@ -129,11 +128,11 @@ def suite_cases(reference=False):
         feec = formulation == "feec"
         strategies = (
             (0 if feec else 3,)
-            if reference
-            else range(len(FEEC_STRATEGIES if feec else STRATEGIES))
+            if reference or basis != "constant"
+            else range(len(STRATEGIES))
         )
         for strategy in strategies:
-            for n in basis_suite(basis)[1]:
+            for n in basis_suite(basis, reference)[1]:
                 yield Case(basis, formulation, n, strategy, reference)
 
 
@@ -723,7 +722,7 @@ def write_report(output, phase, entries, error=None):
         lines.extend(
             (
                 "",
-                f"Final fluid/field states and final times are compared with the default strategy using rtol={STRATEGY_RTOL:g}, atol={STRATEGY_ATOL:g}. Monitoring can be enabled separately for validation.",
+                f"For the constant basis, final fluid/field states and final times are compared with the default strategy using rtol={STRATEGY_RTOL:g}, atol={STRATEGY_ATOL:g}. Other bases use the validation strategy for each formulation.",
             )
         )
         comparison_path = output / "strategy-comparison.json"
@@ -956,7 +955,7 @@ def campaign(
         if phase == "performance":
             comparisons = {}
             for spec, hdf in files.items():
-                if spec.strategy == 0:
+                if spec.basis != "constant" or spec.strategy == 0:
                     continue
                 default = replace(spec, strategy=0)
                 comparisons[spec.relative] = compare_strategies(
@@ -1020,7 +1019,7 @@ def campaign(
                             reference_relative_tolerance,
                             reference_slice_relative_tolerance,
                             reference_energy_relative_tolerance,
-                            sizes=basis_suite(basis)[1],
+                            sizes=basis_suite(basis, reference=True)[1],
                         )
                     except ReferenceValidationError as error:
                         failures.append(f"{variant}: {error}")

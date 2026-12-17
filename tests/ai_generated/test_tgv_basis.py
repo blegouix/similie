@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory() as work:
     for strong, weak in zip(*odd):
         np.testing.assert_allclose(strong, weak, atol=1e-10, rtol=1e-10)
 
-    for reference, count in ((False, 41), (True, 8)):
+    for reference, count in ((False, 26), (True, 8)):
         flags = ["--ci-suite", "--benchmark_list_tests"]
         if reference:
             flags.append("--reference-suite")
@@ -59,16 +59,19 @@ with tempfile.TemporaryDirectory() as work:
         ]
         assert len(set(names)) == len(names) == count, names
         assert set(names) == set(expected), (names, expected)
-        assert sum("/N128/" in name for name in names) == (1 if reference else 7)
-        assert all(
-            "/constant-1-strong-formulation/" in name
-            for name in names
-            if "/N128/" in name
-        )
+        fine = {name for name in names if "/N128/" in name}
+        assert len(fine) == (1 if reference else 13)
+        assert set(run(*flags, "--N=128").splitlines()) == fine
+        if reference:
+            assert "/constant-1-strong-formulation/" in next(iter(fine))
+        else:
+            assert fine == {
+                name.replace("/N64/", "/N128/") for name in names if "/N64/" in name
+            }
     filtered = run(
         "--ci-suite", "--benchmark_list_tests", "--benchmark_filter=/splines-3-feec/"
     )
-    assert filtered.count("/N64/") == 2, filtered
+    assert filtered.count("/N64/") == filtered.count("/N128/") == 1, filtered
     for basis, order in (
         ("constant", 1),
         ("lagrange", 2),
@@ -76,7 +79,8 @@ with tempfile.TemporaryDirectory() as work:
         ("fourier", 1),
     ):
         sizes = (64, 128) if basis == "constant" else (64,)
-        assert basis_suite(basis) == (order, sizes)
+        assert basis_suite(basis, reference=True) == (order, sizes)
+        assert basis_suite(basis) == (order, (64, 128))
         flags = [f"--basis={basis}", f"--order={order}"]
         for suite, count in (("--strategy-suite", 7), ("--reference-suite", 1)):
             cases = run(

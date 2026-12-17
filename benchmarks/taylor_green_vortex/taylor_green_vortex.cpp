@@ -1446,26 +1446,25 @@ void register_case(
 void register_suite(
         Configuration const& selected,
         std::vector<int> const& sizes,
-        std::filesystem::path const& directory)
+        std::filesystem::path const& directory,
+        bool single_strategy = false)
 {
-    if (reference_suite) {
-        int const strategy = selected.feec ? 0 : 3;
+    auto add_strategy = [&](int strategy) {
+        auto const path = reference_suite
+                                  ? directory
+                                  : directory / ("strategy-" + std::to_string(strategy + 1));
         for (int n : sizes)
             register_case(
                     select_strategy(selected, strategy),
                     n,
                     strategy,
-                    directory / ("N" + std::to_string(n)));
-        return;
-    }
-    for (int strategy = 0; strategy < (selected.feec ? 2 : 7); ++strategy)
-        for (int n : sizes)
-            register_case(
-                    select_strategy(selected, strategy),
-                    n,
-                    strategy,
-                    directory / ("strategy-" + std::to_string(strategy + 1))
-                            / ("N" + std::to_string(n)));
+                    path / ("N" + std::to_string(n)));
+    };
+    if (reference_suite || single_strategy)
+        add_strategy(selected.feec ? 0 : 3);
+    else
+        for (int strategy = 0; strategy < (selected.feec ? 2 : 7); ++strategy)
+            add_strategy(strategy);
 }
 
 // One Google Benchmark family per physics configuration. A filter can
@@ -1486,16 +1485,16 @@ void register_ci_suite(bool explicit_size)
         selected.basis = basis.name;
         selected.order = basis.order;
         bool const baseline = selected.basis == "constant";
-        if (explicit_size && nodes == 128 && !baseline)
+        if (reference_suite && explicit_size && nodes == 128 && !baseline)
             continue;
         std::vector<int> sizes {explicit_size ? nodes : 64};
-        if (!explicit_size && baseline)
+        if (!explicit_size && (!reference_suite || baseline))
             sizes.push_back(128);
         for (bool feec : {false, true}) {
             if (baseline && feec)
                 continue;
             selected.feec = feec;
-            register_suite(selected, sizes, output_directory / variant_name(selected));
+            register_suite(selected, sizes, output_directory / variant_name(selected), !baseline);
         }
     }
 }
