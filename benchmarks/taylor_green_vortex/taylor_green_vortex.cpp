@@ -1138,12 +1138,19 @@ void validate()
               << ", initial_velocity_rms=" << initial_velocity_rms << "\n";
 }
 
+std::string variant_name(Configuration const& selected)
+{
+    return selected.basis + "-" + std::to_string(selected.order) + "-"
+           + (selected.feec ? "feec" : "strong-formulation");
+}
+
 double run_trajectory(benchmark::State* benchmark_state)
 {
     static int invocation = 0;
     try {
         ProfilingRegion const case_region(
-                "N=" + std::to_string(nodes) + "/" + configuration.strategy_flags());
+                "N=" + std::to_string(nodes) + "/" + variant_name(configuration) + "+"
+                + configuration.strategy_flags());
         ProfilingRegion setup_region("setup");
         std::filesystem::create_directories(output_directory);
         Clock::time_point const setup_start = Clock::now();
@@ -1412,7 +1419,7 @@ void register_case(
         std::filesystem::path const& directory)
 {
     std::string const name = "TaylorGreen/" + selected.name() + "/N" + std::to_string(n) + "/"
-                             + selected.strategy_flags();
+                             + variant_name(selected) + "/" + selected.strategy_flags();
     benchmark::internal::Benchmark* const registered = benchmark::RegisterBenchmark(
             name.c_str(),
             [selected, n, strategy, directory](benchmark::State& state) {
@@ -1437,13 +1444,69 @@ void register_case(
     if (reference_run)
         registered->Iterations(1)->Repetitions(1);
 }
+void register_suite(
+        Configuration const& selected,
+        std::vector<int> const& sizes,
+        std::filesystem::path const& directory)
+{
+    if (reference_suite) {
+        int const strategy = selected.feec ? 0 : 3;
+        for (int n : sizes)
+            register_case(
+                    select_strategy(selected, strategy),
+                    n,
+                    strategy,
+                    directory / ("N" + std::to_string(n)));
+        return;
+    }
+    for (int strategy = 0; strategy < (selected.feec ? 2 : 7); ++strategy)
+        for (int n : sizes)
+            register_case(
+                    select_strategy(selected, strategy),
+                    n,
+                    strategy,
+                    directory / ("strategy-" + std::to_string(strategy + 1))
+                            / ("N" + std::to_string(n)));
+}
+
+// One Google Benchmark family per physics configuration. A filter can
+// select any discretization without changing the registered case names.
+void register_ci_suite(bool explicit_size)
+{
+    struct Basis
+    {
+        char const* name;
+        int order;
+    };
+    for (Basis const basis :
+         {Basis {"constant", 1},
+          Basis {"lagrange", 2},
+          Basis {"splines", 3},
+          Basis {"fourier", 1}}) {
+        Configuration selected = configuration;
+        selected.basis = basis.name;
+        selected.order = basis.order;
+        bool const baseline = selected.basis == "constant";
+        if (explicit_size && nodes == 128 && !baseline)
+            continue;
+        std::vector<int> sizes {explicit_size ? nodes : 64};
+        if (!explicit_size && baseline)
+            sizes.push_back(128);
+        for (bool feec : {false, true}) {
+            if (baseline && feec)
+                continue;
+            selected.feec = feec;
+            register_suite(selected, sizes, output_directory / variant_name(selected));
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
     try {
         int retained = 1;
-        bool explicit_size = false;
+        bool explicit_size = false, ci_suite = false;
         for (int i = 1; i < argc; ++i) {
             std::string const arg = argv[i];
             if (arg.starts_with("--benchmark_out=") || arg == "--benchmark_out")
@@ -1461,6 +1524,8 @@ int main(int argc, char** argv)
                 output_directory = arg.substr(13);
             else if (arg == "--validate")
                 verify = true;
+            else if (arg == "--ci-suite")
+                ci_suite = true;
             else if (arg == "--strategy-suite")
                 strategy_suite = true;
             else if (arg == "--reference-suite")
@@ -1482,6 +1547,9 @@ int main(int argc, char** argv)
                                  "Basis: --basis=constant|lagrange|splines|fourier --order=1 "
                                  "(also 2 for Lagrange, 3 for splines). --N selects one suite "
                                  "size.\n"
+                                 "--ci-suite registers all CI bases, orders and formulations for "
+                                 "the selected physics. Use --benchmark_filter to select cases, "
+                                 "or add --reference-suite for HD validation.\n"
                                  "Suites: --strategy-suite (seven strong or two FEEC strategies); "
                                  "--reference-suite (staged weighted strong or spectral FEEC "
                                  "at N=64,128).\n"
@@ -1515,6 +1583,13 @@ int main(int argc, char** argv)
             }
         }
         configuration.validate();
+        if (ci_suite
+            && (configuration.basis_selected || configuration.order_selected
+                || configuration.formulation_selected || configuration.strategy_flags() != "default"
+                || verify || (reference_run && !reference_suite)))
+            throw std::runtime_error(
+                    "--ci-suite selects discretizations and strategies automatically. Use "
+                    "--benchmark_filter or --reference-suite.");
         if (configuration.feec && configuration.basis != "constant"
             && (configuration.staged_laplacian || configuration.staged_codifferential
                 || configuration.staged_discrete_hodge_star
@@ -1562,31 +1637,22 @@ int main(int argc, char** argv)
         benchmark::AddCustomContext("configuration", configuration.name());
         benchmark::AddCustomContext("Re", "1600");
         benchmark::AddCustomContext("Pr", "0.71");
-        benchmark::
-                AddCustomContext("formulation", configuration.feec ? "feec" : "strong-formulation");
-        benchmark::AddCustomContext("basis", configuration.basis);
-        benchmark::AddCustomContext("order", std::to_string(configuration.order));
-        std::vector<int> const sizes
-                = explicit_size ? std::vector<int> {nodes} : std::vector<int> {64, 128};
-        if (strategy_suite) {
-            for (int strategy = 0; strategy < (configuration.feec ? 2 : 7); ++strategy)
-                for (int n : sizes)
-                    register_case(
-                            select_strategy(configuration, strategy),
-                            n,
-                            strategy,
-                            output_directory / ("strategy-" + std::to_string(strategy + 1))
-                                    / ("N" + std::to_string(n)));
-        } else if (reference_suite) {
-            int const strategy = configuration.feec ? 0 : 3;
-            for (int n : sizes)
-                register_case(
-                        select_strategy(configuration, strategy),
-                        n,
-                        strategy,
-                        output_directory / ("N" + std::to_string(n)));
-        } else
-            register_case(configuration, nodes, -1, output_directory);
+        if (ci_suite) {
+            register_ci_suite(explicit_size);
+        } else {
+            benchmark::AddCustomContext(
+                    "formulation",
+                    configuration.feec ? "feec" : "strong-formulation");
+            benchmark::AddCustomContext("basis", configuration.basis);
+            benchmark::AddCustomContext("order", std::to_string(configuration.order));
+            if (strategy_suite || reference_suite)
+                register_suite(
+                        configuration,
+                        explicit_size ? std::vector<int> {nodes} : std::vector<int> {64, 128},
+                        output_directory);
+            else
+                register_case(configuration, nodes, -1, output_directory);
+        }
         ConsoleReporter console;
         JsonReporter json;
         benchmark::RunSpecifiedBenchmarks(&console, benchmark_output_requested ? &json : nullptr);

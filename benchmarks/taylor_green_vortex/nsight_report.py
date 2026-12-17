@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-from ci_campaign import BASIS_FLAGS, MESH_SIZES, STRATEGIES, execute
+from ci_campaign import execute, suite_cases
 from nsys_report import (
     iteration_profiles,
     markdown,
@@ -155,14 +155,18 @@ def merge_hot_samples(plan, samples, detailed, selected):
 
 
 def case_specs():
-    for strategy, flags in enumerate(STRATEGIES, 1):
-        for n in MESH_SIZES:
-            yield (
-                f"TaylorGreen/N={n}/{'+'.join(flags) or 'default'}",
-                f"strategy-{strategy}/N{n}",
-                n,
-                flags,
-            )
+    for spec in suite_cases():
+        yield (
+            spec.nvtx,
+            spec.relative,
+            spec.n,
+            (
+                f"--basis={spec.basis}",
+                f"--order={spec.order}",
+                f"--{spec.formulation}",
+                *spec.flags,
+            ),
+        )
 
 
 def nvtx_filter(case):
@@ -269,7 +273,6 @@ def compute_command(
         f"--{transport}",
         f"--{coupling}",
         f"--N={n}",
-        *BASIS_FLAGS,
         *flags,
         "--no-snapshots",
         f"--output-dir={directory}",

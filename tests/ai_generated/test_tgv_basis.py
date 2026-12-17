@@ -13,7 +13,7 @@ import numpy as np
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "benchmarks/taylor_green_vortex")
 )
-from ci_campaign import basis_suite, validate_trajectory
+from ci_campaign import basis_suite, suite_cases, validate_trajectory
 
 binary = Path(sys.argv[1]).resolve()
 
@@ -27,6 +27,27 @@ with tempfile.TemporaryDirectory() as work:
             raise AssertionError((flags, result.stdout, result.stderr))
         return result.stdout
 
+    for reference, count in ((False, 41), (True, 8)):
+        flags = ["--ci-suite", "--benchmark_list_tests"]
+        if reference:
+            flags.append("--reference-suite")
+        names = run(*flags).splitlines()
+        expected = [
+            spec.benchmark_name("incompressible_ideal_hd") + "/manual_time"
+            for spec in suite_cases(reference)
+        ]
+        assert len(set(names)) == len(names) == count, names
+        assert set(names) == set(expected), (names, expected)
+        assert sum("/N128/" in name for name in names) == (1 if reference else 7)
+        assert all(
+            "/constant-1-strong-formulation/" in name
+            for name in names
+            if "/N128/" in name
+        )
+    filtered = run(
+        "--ci-suite", "--benchmark_list_tests", "--benchmark_filter=/splines-3-feec/"
+    )
+    assert filtered.count("/N64/") == 2, filtered
     for basis, order in (
         ("constant", 1),
         ("lagrange", 2),
@@ -92,6 +113,7 @@ with tempfile.TemporaryDirectory() as work:
     for coupling in ("--mhd", "--ehd"):
         run("--feec", "--basis=splines", "--order=3", "--N=8", coupling, "--validate")
     for flag in (
+        "--ci-suite --basis=splines",
         "--strong-formulation --feec",
         "--feec --basis=fourier --staged-laplacian",
         "--basis=unknown",

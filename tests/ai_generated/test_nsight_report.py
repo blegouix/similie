@@ -48,7 +48,7 @@ from nsys_report import (
     validate_iteration_setup,
 )
 
-CASE = "TaylorGreen/N=64/default"
+CASE = "TaylorGreen/N=64/constant-1-strong-formulation+default"
 SYMBOL = "_Zprobe_full_symbol"
 
 
@@ -953,7 +953,7 @@ class IterationAttribution(unittest.TestCase):
             self.assertIn(f"--kernel-id=::regex:^({SYMBOL})$:^(1|4|5)$", command)
             self.assertIn("--range-filter=::^(1)$", command)
             self.assertIn(
-                "--nvtx-include=regex:^TaylorGreen\\/N=64\\/default\\/iteration\\/solver$/",
+                "--nvtx-include=regex:^TaylorGreen\\/N=64\\/constant\\-1\\-strong\\-formulation\\+default\\/iteration\\/solver$/",
                 command,
             )
             self.assertIn("--launch-count=3", command)
@@ -1203,7 +1203,7 @@ class CombinedReport(unittest.TestCase):
                 "Detailed profiling skipped",
                 (output / "nsight/report.md").read_text(),
             )
-            self.assertEqual(summary.count("\n## "), 14)
+            self.assertEqual(summary.count("\n## "), 41)
             self.assertIn("\n\n\n## ", summary)
             for case, _, _, _ in case_specs():
                 self.assertIn(case.removeprefix("TaylorGreen/"), summary)
@@ -1448,15 +1448,15 @@ class CombinedReport(unittest.TestCase):
                 report.count(
                     "| Region | Kernel | GPU total (ms) | Calls | Mean kernel (µs) |"
                 ),
-                14,
+                41,
             )
             self.assertNotIn("NVTX (ms)", report)
-            self.assertEqual(report.count("|  | similie_probe |"), 14 * 4)
-            self.assertEqual(report.count("|  | Others |"), 14 * 4)
+            self.assertEqual(report.count("|  | similie_probe |"), 41 * 4)
+            self.assertEqual(report.count("|  | Others |"), 41 * 4)
             self.assertNotIn("similie_setup", report)
             self.assertEqual(
                 report.count("|  | void Kokkos::generic_kernel() (library_probe) |"),
-                14 * 3,
+                41 * 3,
             )
             for column in ("L1/TEX SOL (%)", "L2 SOL (%)", "DRAM SOL (%)"):
                 self.assertIn(column, report)
@@ -1499,7 +1499,7 @@ class CombinedReport(unittest.TestCase):
                 kernels[CASE + "/iteration/solver/A"]["rules"][0]["message"],
             )
             with (output / "nsight/report.csv").open() as source:
-                self.assertEqual(len(list(csv.DictReader(source))), 14 * 15)
+                self.assertEqual(len(list(csv.DictReader(source))), 41 * 15)
 
     def test_missing_compute_data_still_reports_systems_times(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1512,8 +1512,8 @@ class CombinedReport(unittest.TestCase):
             errors = write_combined_report(output)
             self.assertIn("Missing Nsight Compute diagnostics", errors)
             report = (output / "nsight/report.md").read_text()
-            self.assertEqual(report.count("| Region | Kernel | GPU total (ms) |"), 14)
-            self.assertEqual(report.count("No solver data"), 13)
+            self.assertEqual(report.count("| Region | Kernel | GPU total (ms) |"), 41)
+            self.assertEqual(report.count("No solver data"), 40)
             self.assertIn("Not sampled", report)
 
 
@@ -1531,7 +1531,7 @@ class WorkflowPublication(unittest.TestCase):
             directory = root / "results/nsight"
             directory.mkdir(parents=True)
             (directory / "report.md").write_text("x" * (2 * 1024 * 1024))
-            (directory / "summary.md").write_text("All fourteen cases\n")
+            (directory / "summary.md").write_text("All 41 cases\n")
             (directory / "summary.ansi").write_text("Colored compact summary\n")
             summary = root / "job-summary.md"
             result = subprocess.run(
@@ -1543,7 +1543,7 @@ class WorkflowPublication(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertEqual(summary.read_text(), "All fourteen cases\n")
+            self.assertEqual(summary.read_text(), "All 41 cases\n")
             self.assertEqual(result.stdout, "Colored compact summary\n")
 
     def test_cancellation_stops_the_compute_container(self):
@@ -1583,8 +1583,6 @@ class WorkflowPublication(unittest.TestCase):
                     FLUID="incompressible",
                     TRANSPORT="ideal",
                     COUPLING="hd",
-                    TGV_BASIS="fourier",
-                    TGV_FORMULATION="feec",
                 ),
                 start_new_session=True,
                 stdout=subprocess.PIPE,
@@ -1602,7 +1600,7 @@ class WorkflowPublication(unittest.TestCase):
                 self.assertEqual(child.returncode, 143)
                 self.assertEqual(
                     (root / "cleanup").read_text().strip(),
-                    "rm -f similie-tgv-123-2-incompressible-ideal-hd-fourier-feec-compute",
+                    "rm -f similie-tgv-123-2-incompressible-ideal-hd-compute",
                 )
             finally:
                 if child.poll() is None:
