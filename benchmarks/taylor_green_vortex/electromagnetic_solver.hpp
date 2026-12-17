@@ -206,7 +206,7 @@ public:
                                 * cos(z);
                 });
         if (magnetic()) {
-            m_dec.reduce_one_form(faces, m_e);
+            m_dec.project_one_form(faces, m_e, false);
             m_dec.derivative_one_form(m_e, m_b);
             Kokkos::parallel_for(
                     "magnetic_harmonic_coefficient",
@@ -256,8 +256,8 @@ public:
                 });
         if (coupling == Coupling::EHD)
             reconstruct_electrostatic();
-        m_dec.reconstruct_two_form(b, induction);
-        m_dec.reconstruct_one_form(d, displacement);
+        m_dec.reconstruct_two_form(b, induction, FormSampling::Vertex);
+        m_dec.reconstruct_one_form(d, displacement, FormSampling::Vertex);
         Field const ampere = m_ampere;
         if (magnetic()) {
             ProfilingRegion const equation_region("equation/ampere");
@@ -305,7 +305,7 @@ public:
         Kokkos::deep_copy(m_motional_edges, motion);
         if (coupling == Coupling::MHD) {
             Kokkos::deep_copy(j, ampere);
-            m_dec.reconstruct_one_form(j, current);
+            m_dec.reconstruct_one_form(j, current, FormSampling::Vertex);
             Field const current_value = current;
             Kokkos::parallel_for(
                     "mhd_ohm_law",
@@ -324,8 +324,12 @@ public:
                         for (int a = 0; a < 3; ++a)
                             work(a, i) = motion(a, i) + (resistive ? conduction[a] : 0.0);
                     });
-            m_dec.reduce_one_form(work, e);
+            m_dec.project_one_form(work, e);
         } else {
+            // E=D/epsilon is a linear map on the same edges. Retain all
+            // modes (including Nyquist) for Faraday and electric work.
+            m_dec.reconstruct_one_form(d, m_displacement_edges);
+            Field const edge_d = m_displacement_edges;
             Field const electric_values = electric_field;
             Kokkos::parallel_for(
                     "electric_ohm_law",
@@ -342,7 +346,7 @@ public:
                                                  ? model.permittivity * motion(a, i)
                                                  : 0);
                         sil::exterior::Form<std::array<double, 3>> const electric
-                                = model.electric_field({dn(0, i), dn(1, i), dn(2, i)});
+                                = model.electric_field({edge_d(0, i), edge_d(1, i), edge_d(2, i)});
                         sil::exterior::Form<std::array<double, 3>> const conduction
                                 = model.conduction_current(effective_displacement);
                         for (int a = 0; a < 3; ++a) {
@@ -352,10 +356,10 @@ public:
                         }
                     });
             m_dec.reduce_one_form(electric_values, e);
-            m_dec.reduce_one_form(work, j);
+            m_dec.project_one_form(work, j);
         }
-        m_dec.reconstruct_one_form(j, current);
-        m_dec.reconstruct_one_form(e, electric_field);
+        m_dec.reconstruct_one_form(j, current, FormSampling::Vertex);
+        m_dec.reconstruct_one_form(e, electric_field, FormSampling::Vertex);
         Field const jn = current, acceleration = force;
         Kokkos::parallel_for(
                 "lorentz_force",
@@ -417,6 +421,10 @@ public:
                 Kokkos::deep_copy(m_curl, 0.0);
         }
         ProfilingRegion assembly_region("shared-electromagnetic-assembly");
+        // Maxwell evolution combines like components on their native
+        // edges/faces. Use the same current cochain as charge continuity.
+        m_dec.reconstruct_one_form(j, m_motional_edges);
+        Field const edge_current = m_motional_edges;
         m_dec.reconstruct_one_form(ampere, m_current_edges);
         m_dec.reconstruct_two_form(m_curl, m_electric_edges);
         Field const rate = m_rate, div = m_work, curl = m_electric_edges,
@@ -433,7 +441,7 @@ public:
                             = model(sil::exterior::Form<double>(div(0, i)),
                                     {ampere_value(0, i), ampere_value(1, i), ampere_value(2, i)},
                                     {curl(0, i), curl(1, i), curl(2, i)},
-                                    {jn(0, i), jn(1, i), jn(2, i)});
+                                    {edge_current(0, i), edge_current(1, i), edge_current(2, i)});
                     rate(0, i) = coupling == Coupling::MHD
                                          ? 0
                                          : static_cast<double>(update.charge_density);

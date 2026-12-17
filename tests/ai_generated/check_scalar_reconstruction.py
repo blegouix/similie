@@ -94,8 +94,7 @@ def feec_matrices(n, method, order, mass_quadrature="gauss-legendre"):
             gradients = (np.sign(x) * (4 * b**2 - a**2) / 2) @ coefficients
             mass += w * (values.T @ values)
             stiffness += w * (gradients.T @ gradients)
-        lumped = np.ones(n)
-        lumped[[0, -1]] = 0.5
+        return np.eye(n), np.linalg.solve(mass, stiffness)
     else:
         degree = int(order)
         for start in range(0, n - 1, degree):
@@ -109,7 +108,9 @@ def feec_matrices(n, method, order, mass_quadrature="gauss-legendre"):
             else:
                 mass[span, span] += np.array([[2, 1], [1, 2]]) / 6
                 stiffness[span, span] += np.array([[1, -1], [-1, 1]])
-        if order == "2" and mass_quadrature == "gauss-legendre":
+        if method == "splines" or (
+            order == "2" and mass_quadrature == "gauss-legendre"
+        ):
             return np.eye(n), np.linalg.solve(mass, stiffness)
         lumped = mass.sum(axis=1)
     return mass / lumped[:, None], stiffness / lumped[:, None]

@@ -178,31 +178,27 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
                     inverse_y(exec, output);
                 }
             } else {
-                // SplineReferenceGradient already differentiates scalar coefficients.
-                // Pull the weak residual back through the interpolation solve.
+                // Solve in the constrained spline space, then sample the
+                // resulting scalar at the original physical vertices.
                 ddc::Chunk
                         dual(coefficients.domain(),
                              ddc::KokkosAllocator<double, typename Exec::memory_space>());
                 spline_gram(exec, evaluation_coefficients, dual.span_view());
-                ddc::ChunkSpan<
-                        double,
-                        typename Input::discrete_domain_type,
-                        Kokkos::layout_right,
-                        typename Exec::memory_space> const
-                        output(fields.output.data_handle(), samples.domain());
-                builder.adjoint(output, dual.span_cview());
+                spline_gram.solve_mass(exec, dual.span_view());
+                auto const solution = dual.span_cview();
                 ddc::parallel_for_each(
                         exec,
                         mesh,
                         KOKKOS_LAMBDA(Node node) {
-                            double mass = 1.;
-                            for (int d = 0; d < 2; ++d)
-                                mass *= feec::nodal_weight(
-                                        ddc::detail::array(node)[d]
-                                                - ddc::detail::array(mesh.front())[d],
-                                        ddc::detail::array(mesh.extents())[d] - 1,
-                                        false);
-                            fields.output.mem(node, ddc::DiscreteElement<Scalar>(0)) /= mass;
+                            ddc::Coordinate<
+                                    typename GridX::continuous_dimension_type,
+                                    typename GridY::continuous_dimension_type> const
+                                    point(node.template uid<GridX>()
+                                                  - mesh.front().template uid<GridX>(),
+                                          node.template uid<GridY>()
+                                                  - mesh.front().template uid<GridY>());
+                            fields.output.mem(node, ddc::DiscreteElement<Scalar>(0))
+                                    = evaluator.evaluator(point, solution);
                         });
             }
         } else if constexpr (Local)

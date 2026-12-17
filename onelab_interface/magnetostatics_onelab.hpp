@@ -1105,7 +1105,7 @@ public:
             return;
         }
         // Integrate cell by cell, even when a quadratic element straddles a
-        // material interface. Keep the two-point spline rule on each subcell.
+        // material interface. Products of cubic transverse factors reach degree six.
         auto const assemble = [&]<sil::exterior::QuadratureConcept Rule>(Rule const& rule) {
             m_gradients = decltype(m_gradients)("magnetic_gradients", cells, Rule::size, count, 2);
             m_measures = decltype(m_measures)("magnetic_measures", cells, Rule::size);
@@ -1133,7 +1133,9 @@ public:
             Kokkos::deep_copy(m_gradients, gradients);
             Kokkos::deep_copy(m_measures, measures);
         };
-        if (order == 2)
+        if (order == 3)
+            assemble(sil::exterior::GaussLegendreQuadrature<2, 4>());
+        else if (order == 2)
             assemble(sil::exterior::GaussLegendreQuadrature<2, 3>());
         else
             assemble(sil::exterior::GaussLegendreQuadrature<2, 2>());
@@ -1884,48 +1886,6 @@ double magnetic_induction_moment_from_potential_z(
     return apply_stencil(magnetic_induction_stencil<Index, PotentialCoboundary>(elem));
 }
 
-template <class Index, class NodeValueGetter>
-double magnetic_induction_moment_from_vector_potential_3d(
-        ddc::DiscreteElement<
-                magnetostatics_local::DDimX,
-                magnetostatics_local::DDimY,
-                magnetostatics_local::DDimZ> elem,
-        NodeValueGetter&& node_value)
-{
-    using namespace magnetostatics_local;
-    using VectorPotentialIndex = typename PotentialCoboundary3D::cochain_tag;
-
-    [[maybe_unused]] sil::tensor::TensorAccessor<VectorPotentialIndex> potential_accessor;
-    auto const potential_x = potential_accessor.template access_element<X>();
-    auto const potential_y = potential_accessor.template access_element<Y>();
-
-    double value = 0.0;
-    auto stencil = magnetic_induction_stencil<Index, PotentialCoboundary3D>(elem);
-    ddc::host_for_each(stencil.domain(), [&](auto stencil_elem) {
-        // The dense stencil domain extends past the mesh on upper faces.
-        if (stencil.mem(stencil_elem) == 0.)
-            return;
-        auto const potential_elem = ddc::DiscreteElement<DDimX, DDimY, DDimZ>(stencil_elem);
-        auto const potential_component = ddc::DiscreteElement<VectorPotentialIndex>(stencil_elem);
-        int component = 2;
-        if (potential_component == potential_x) {
-            component = 0;
-        } else if (potential_component == potential_y) {
-            component = 1;
-        }
-        value += stencil.mem(stencil_elem)
-                 * node_value(
-                         static_cast<std::size_t>(
-                                 ddc::DiscreteElement<DDimX>(potential_elem).uid()),
-                         static_cast<std::size_t>(
-                                 ddc::DiscreteElement<DDimY>(potential_elem).uid()),
-                         static_cast<std::size_t>(
-                                 ddc::DiscreteElement<DDimZ>(potential_elem).uid()),
-                         component);
-    });
-    return value;
-}
-
 template <
         class ReadNodePosition,
         class ReadMu,
@@ -2042,56 +2002,6 @@ void fill_post_process_fields_on_cell_domain(
                 magnetic_induction[1] -= value * sample.gradient[a][0];
             }
         }
-        std::array<double, 3> magnetic_field {0.0, 0.0, 0.0};
-        if (read_nonlinear_material(elem)) {
-            magnetic_field = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean()
-                                     .constitutive_field(
-                                             nonlinear_constitutive_law,
-                                             physics::magnetostatics::NonlinearMagneticState {
-                                                     sil::exterior::Form(magnetic_induction)},
-                                             elem);
-        } else {
-            magnetic_field
-                    = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean()
-                              .field(sil::exterior::Form(magnetic_induction), 1.0 / read_mu(elem));
-        }
-
-        write_cell_output(elem, magnetic_induction, magnetic_field);
-    });
-}
-
-template <
-        class ReadCellWidths,
-        class ReadMu,
-        class ReadNonlinearMaterial,
-        class NonlinearConstitutiveLaw,
-        class NodeValueGetter,
-        class WriteCellOutput>
-void fill_post_process_fields_on_cell_domain_3d(
-        ddc::DiscreteDomain<
-                magnetostatics_local::DDimX,
-                magnetostatics_local::DDimY,
-                magnetostatics_local::DDimZ> const& cell_domain,
-        ReadCellWidths&& read_cell_widths,
-        ReadMu&& read_mu,
-        ReadNonlinearMaterial&& read_nonlinear_material,
-        NonlinearConstitutiveLaw const& nonlinear_constitutive_law,
-        NodeValueGetter&& node_value,
-        WriteCellOutput&& write_cell_output)
-{
-    ddc::host_for_each(cell_domain, [&](auto elem) {
-        std::array<double, 3> const cell_widths = read_cell_widths(elem);
-
-        std::array<double, 3> const magnetic_induction {
-                magnetic_induction_moment_from_vector_potential_3d<X>(elem, node_value)
-                        / (cell_widths[1] * cell_widths[2]),
-                // Sample the positive-y face used for air-gap diagnostics.
-                magnetic_induction_moment_from_vector_potential_3d<
-                        Y>(elem + ddc::DiscreteVector<magnetostatics_local::DDimY>(1), node_value)
-                        / (cell_widths[0] * cell_widths[2]),
-                magnetic_induction_moment_from_vector_potential_3d<Z>(elem, node_value)
-                        / (cell_widths[0] * cell_widths[1]),
-        };
         std::array<double, 3> magnetic_field {0.0, 0.0, 0.0};
         if (read_nonlinear_material(elem)) {
             magnetic_field = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean()
@@ -3459,164 +3369,68 @@ Result run_on_hexahedral_grid(
 
     auto magnetic_vector_potential_host = Kokkos::
             create_mirror_view_and_copy(Kokkos::HostSpace(), magnetic_vector_potential_view);
-    if (!grid.cylindrical && basis_methods.radius() == 3)
-        sil::exterior::transform_edges(
-                magnetic_vector_potential_host,
-                x_coords_host,
-                y_coords_host,
-                z_coords_host,
-                false,
-                cuts,
-                basis_methods);
     std::vector<double> magnetic_vector_potential(3 * grid.ordered_nodes.size(), 0.0);
-    if (!grid.cylindrical)
-        for (std::size_t k = 0; k < grid.nz(); ++k) {
-            for (std::size_t j = 0; j < grid.ny(); ++j) {
-                for (std::size_t i = 0; i < grid.nx(); ++i) {
-                    std::size_t const solver_node_index = i + grid.nx() * (j + grid.ny() * k);
-                    std::size_t const grid_node_index = grid.node_index(i, j, k);
-                    for (int component = 0; component < 3; ++component) {
-                        magnetic_vector_potential
-                                [3 * grid_node_index + static_cast<std::size_t>(component)]
-                                = magnetic_vector_potential_host(
-                                        3 * solver_node_index + static_cast<std::size_t>(component),
-                                        0);
-                    }
-                }
-            }
-        }
-
     log_info(logger, "SimiLie starting magnetostatics post-processing");
 
-    auto const cell_domain = ddc::DiscreteDomain<
-            magnetostatics_local::DDimX,
-            magnetostatics_local::DDimY,
-            magnetostatics_local::DDimZ>(
-            ddc::DiscreteElement<
-                    magnetostatics_local::DDimX,
-                    magnetostatics_local::DDimY,
-                    magnetostatics_local::DDimZ>(0, 0, 0),
-            ddc::DiscreteVector<
-                    magnetostatics_local::DDimX,
-                    magnetostatics_local::DDimY,
-                    magnetostatics_local::DDimZ>(grid.ncell_x(), grid.ncell_y(), grid.ncell_z()));
+    // Reconstruct from the same edge coefficients and face coboundary used
+    // by the solve, including on unmapped Cartesian grids.
     std::vector<CellPostProcessFields> cell_outputs(result.num_cells);
     auto fill_cell_outputs = [&](auto const& nonlinear_constitutive_law) {
-        if (grid.cylindrical) {
-            using namespace magnetostatics_local;
-            auto const response
-                    = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean();
-            auto const fluxes
-                    = d(Kokkos::DefaultHostExecutionSpace(), magnetic_vector_potential_host);
-            std::vector<double> volume(result.num_cells);
-            std::map<std::size_t, std::array<double, 4>> potentials;
-            for (int q = 0; q < basis.size(); ++q) {
-                auto const point = basis.point(q);
-                auto const c = grid.cell_index(point.i, point.j, point.k);
-                auto const b = Faces {}(point, fluxes);
-                auto const h
-                        = cell_inputs_3d[c].nonlinear_material
-                                  ? response.constitutive_field(
-                                            nonlinear_constitutive_law,
-                                            physics::magnetostatics::NonlinearMagneticState {b},
-                                            ddc::DiscreteElement<
-                                                    DDimX,
-                                                    DDimY,
-                                                    DDimZ>(point.i, point.j, point.k))
-                                  : response.field(b, 1. / cell_inputs_3d[c].mu);
-                auto const physical = Edges {}(point, magnetic_vector_potential_host);
-                auto const u = basis.reference_point(q);
-                for (int n = 0; n < 8; ++n) {
-                    auto const tag = grid.ordered_nodes[grid.node_index(
-                                                                point.i + (n & 1),
-                                                                point.j + ((n >> 1) & 1),
-                                                                point.k + (n >> 2))]
-                                             .tag;
-                    double w = point.weight();
-                    for (int d = 0; d < 3; ++d)
-                        w *= n & (1 << d) ? u[d] : 1. - u[d];
-                    auto& sample = potentials[tag];
-                    for (int d = 0; d < 3; ++d)
-                        sample[d] += w * physical[d];
-                    sample[3] += w;
-                }
-                volume[c] += point.weight();
-                for (int d = 0; d < 3; ++d) {
-                    cell_outputs[c].magnetic_induction[d] += point.weight() * b[d];
-                    cell_outputs[c].magnetic_field[d] += point.weight() * h[d];
-                }
-            }
-            for (std::size_t c = 0; c < result.num_cells; ++c) {
-                auto& fields = cell_outputs[c];
-                for (int d = 0; d < 3; ++d) {
-                    fields.magnetic_induction[d] /= volume[c];
-                    fields.magnetic_field[d] /= volume[c];
-                }
-                fields = make_cell_post_process_fields(
-                        fields.magnetic_induction,
-                        fields.magnetic_field);
-            }
-            for (std::size_t i = 0; i < grid.ordered_nodes.size(); ++i) {
-                auto const& a = potentials.at(grid.ordered_nodes[i].tag);
+        using namespace magnetostatics_local;
+        auto const response = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean();
+        auto const fluxes = d(Kokkos::DefaultHostExecutionSpace(), magnetic_vector_potential_host);
+        std::vector<double> volume(result.num_cells);
+        std::map<std::size_t, std::array<double, 4>> potentials;
+        for (int q = 0; q < basis.size(); ++q) {
+            auto const point = basis.point(q);
+            auto const c = grid.cell_index(point.i, point.j, point.k);
+            auto const b = Faces {}(point, fluxes);
+            auto const h = cell_inputs_3d[c].nonlinear_material
+                                   ? response.constitutive_field(
+                                             nonlinear_constitutive_law,
+                                             physics::magnetostatics::NonlinearMagneticState {b},
+                                             ddc::DiscreteElement<
+                                                     DDimX,
+                                                     DDimY,
+                                                     DDimZ>(point.i, point.j, point.k))
+                                   : response.field(b, 1. / cell_inputs_3d[c].mu);
+            auto const physical = Edges {}(point, magnetic_vector_potential_host);
+            auto const u = basis.reference_point(q);
+            for (int n = 0; n < 8; ++n) {
+                auto const tag = grid.ordered_nodes[grid.node_index(
+                                                            point.i + (n & 1),
+                                                            point.j + ((n >> 1) & 1),
+                                                            point.k + (n >> 2))]
+                                         .tag;
+                double w = point.weight();
                 for (int d = 0; d < 3; ++d)
-                    magnetic_vector_potential[3 * i + d] = a[d] / a[3];
+                    w *= n & (1 << d) ? u[d] : 1. - u[d];
+                auto& sample = potentials[tag];
+                for (int d = 0; d < 3; ++d)
+                    sample[d] += w * physical[d];
+                sample[3] += w;
             }
-            return;
+            volume[c] += point.weight();
+            for (int d = 0; d < 3; ++d) {
+                cell_outputs[c].magnetic_induction[d] += point.weight() * b[d];
+                cell_outputs[c].magnetic_field[d] += point.weight() * h[d];
+            }
         }
-        auto node_value
-                = [&](std::size_t node_i, std::size_t node_j, std::size_t node_k, int component) {
-                      return magnetic_vector_potential
-                              [3 * grid.node_index(node_i, node_j, node_k)
-                               + static_cast<std::size_t>(component)];
-                  };
-        fill_post_process_fields_on_cell_domain_3d(
-                cell_domain,
-                [&](auto elem) {
-                    std::size_t const i = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimX>(elem).uid());
-                    std::size_t const j = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimY>(elem).uid());
-                    std::size_t const k = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimZ>(elem).uid());
-                    return std::array<double, 3> {
-                            grid.x_coords[i + 1] - grid.x_coords[i],
-                            grid.y_coords[j + 1] - grid.y_coords[j],
-                            grid.z_coords[k + 1] - grid.z_coords[k],
-                    };
-                },
-                [&](auto elem) {
-                    std::size_t const i = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimX>(elem).uid());
-                    std::size_t const j = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimY>(elem).uid());
-                    std::size_t const k = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimZ>(elem).uid());
-                    return cell_inputs_3d[grid.cell_index(i, j, k)].mu;
-                },
-                [&](auto elem) {
-                    std::size_t const i = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimX>(elem).uid());
-                    std::size_t const j = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimY>(elem).uid());
-                    std::size_t const k = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimZ>(elem).uid());
-                    return cell_inputs_3d[grid.cell_index(i, j, k)].nonlinear_material;
-                },
-                nonlinear_constitutive_law,
-                node_value,
-                [&](auto elem,
-                    std::array<double, 3> const& magnetic_induction,
-                    std::array<double, 3> const& magnetic_field) {
-                    std::size_t const i = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimX>(elem).uid());
-                    std::size_t const j = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimY>(elem).uid());
-                    std::size_t const k = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimZ>(elem).uid());
-                    std::size_t const cell_index = grid.cell_index(i, j, k);
-                    cell_outputs[cell_index]
-                            = make_cell_post_process_fields(magnetic_induction, magnetic_field);
-                });
+        for (std::size_t c = 0; c < result.num_cells; ++c) {
+            auto& fields = cell_outputs[c];
+            for (int d = 0; d < 3; ++d) {
+                fields.magnetic_induction[d] /= volume[c];
+                fields.magnetic_field[d] /= volume[c];
+            }
+            fields = make_cell_post_process_fields(
+                    fields.magnetic_induction,
+                    fields.magnetic_field);
+        }
+        for (std::size_t i = 0; i < grid.ordered_nodes.size(); ++i) {
+            auto const& a = potentials.at(grid.ordered_nodes[i].tag);
+            for (int d = 0; d < 3; ++d)
+                magnetic_vector_potential[3 * i + d] = a[d] / a[3];
+        }
     };
     if (inputs.use_nonlinear_magnetic_material) {
         auto const nonlinear_constitutive_law

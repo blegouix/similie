@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // AI-GENERATED
 
+#include <numbers>
+
 #include <gtest/gtest.h>
+#include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
 #include <similie/physics/coupled_fluid_electromagnetism.hpp>
 #include <similie/physics/electromagnetism/resistive_electromagnetism.hpp>
 #include <similie/physics/fluid/incompressible_navier_stokes.hpp>
@@ -186,6 +189,18 @@ TEST(NavierStokesFourier, TwoPointFluxIsSymmetricAndConsistent)
                 = model.flux(left, model.primitives(left), gradient, temperature_gradient, normal);
         Fluid::Flux const identical
                 = model.two_point_flux(left, left, gradient, temperature_gradient, normal);
+        auto const advective = model.two_point_flux(left, left, {}, {}, normal);
+        auto const dissipation = similie::physics::fluid::
+                diffusive_flux(model, left, gradient, temperature_gradient, normal);
+        EXPECT_NEAR(
+                physical.total_energy,
+                advective.total_energy + dissipation.total_energy,
+                1.e-14);
+        for (int a = 0; a < 3; ++a)
+            EXPECT_NEAR(
+                    physical.momentum[a],
+                    advective.momentum[a] + dissipation.momentum[a],
+                    1.e-14);
         EXPECT_NEAR(physical.mass, identical.mass, 1e-14);
         EXPECT_NEAR(physical.total_energy, identical.total_energy, 1e-14);
         Fluid::Flux const forward
@@ -199,4 +214,57 @@ TEST(NavierStokesFourier, TwoPointFluxIsSymmetricAndConsistent)
             EXPECT_DOUBLE_EQ(forward.momentum[a], backward.momentum[a]);
         }
     }
+}
+
+namespace {
+void check_transport_balance(int n, sil::basis_function::Reconstruction basis)
+{
+    Fluid const model(CaloricClosure(), .71, 0.);
+    sil::exterior::PeriodicVertexDerivative const derivative(n, 1., basis);
+    Kokkos::View<double* [6]> rates("conservation rates", n);
+    Kokkos::parallel_for(
+            "isobaric variable-density transport",
+            n,
+            KOKKOS_LAMBDA(int i) {
+                auto sample = [&](int j) {
+                    double const x = 2. * std::numbers::pi * j / n;
+                    double const rho = 2. + Kokkos::cos(x);
+                    double const u = Kokkos::sin(x), v = Kokkos::cos(2. * x);
+                    return Fluid::
+                            State {Scalar(rho),
+                                   {rho * v, 0., rho * u},
+                                   Scalar(2.5 + .5 * rho * (u * u + v * v))};
+                };
+                auto const div = similie::physics::fluid::
+                        transport_divergence(model, derivative, sample, i, 2);
+                auto const u = model.primitives(sample(i)).velocity;
+                rates(i, 0) = div.mass;
+                rates(i, 1) = div.total_energy;
+                double kinetic = 0.;
+                for (int a = 0; a < 3; ++a) {
+                    rates(i, 2 + a) = div.momentum[a];
+                    kinetic += u[a] * (div.momentum[a] - .5 * u[a] * div.mass);
+                }
+                rates(i, 5) = kinetic;
+            });
+    auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), rates);
+    for (int a = 0; a < 6; ++a) {
+        double sum = 0.;
+        for (int i = 0; i < n; ++i)
+            sum += host(i, a);
+        EXPECT_NEAR(sum, 0., 1.e-12);
+    }
+}
+} // namespace
+
+TEST(NavierStokesFourier, PeriodicTransportConservesMassMomentumAndEnergy)
+{
+    using sil::basis_function::Reconstruction;
+    for (int n : {11, 12})
+        for (auto basis :
+             {Reconstruction::Constant,
+              Reconstruction::Lagrange2,
+              Reconstruction::Spline3,
+              Reconstruction::Fourier})
+            check_transport_balance(n, basis);
 }

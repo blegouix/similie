@@ -73,16 +73,20 @@ struct PeriodicFormTransfer::Workspace
     std::unique_ptr<basis_function::detail::PeriodicFilter> fourier;
     Kokkos::View<PeriodicFormSymbol*> weights;
     Kokkos::View<double*> buffer;
-    basis_function::detail::PeriodicStencil mean, inverse, projection, observation;
+    basis_function::detail::PeriodicStencil mean, inverse, projection, observation, half_step;
     Workspace(int size, basis_function::Reconstruction basis) : n(size)
     {
+        buffer = Kokkos::View<double*>("form transfer workspace", n * n * n);
+        if (basis == basis_function::Reconstruction::Constant)
+            return;
         if (basis != basis_function::Reconstruction::Fourier) {
             TransferRows const rows = transfer_rows(basis);
-            buffer = Kokkos::View<double*>("form transfer workspace", n * n * n);
+
             mean = {n, rows.mean, rows.collocation};
             inverse = {n, rows.collocation, rows.mean};
             projection = {n, rows.projection, rows.collocation};
             observation = {n, rows.observation, rows.mean};
+            half_step = {n, rows.observation, rows.collocation};
             return;
         }
         fourier = std::make_unique<basis_function::detail::PeriodicFilter>(n);
@@ -98,8 +102,80 @@ PeriodicFormTransfer::PeriodicFormTransfer(int n, basis_function::Reconstruction
 {
     if (n < 2)
         throw std::invalid_argument("Invalid periodic line size");
-    if (basis != basis_function::Reconstruction::Constant)
-        m_workspace = std::make_shared<Workspace>(n, basis);
+    m_workspace = std::make_shared<Workspace>(n, basis);
+}
+
+PeriodicVertexDerivative::PeriodicVertexDerivative(
+        int n,
+        double h,
+        basis_function::Reconstruction basis)
+    : m_n(n)
+{
+    if (n < 2 || !(h > 0.))
+        throw std::invalid_argument("Invalid periodic derivative mesh");
+    std::vector<double> row((n - 1) / 2);
+    if (basis == basis_function::Reconstruction::Fourier) {
+        // Real trigonometric differentiation, with zero Nyquist derivative.
+        for (int j = 1; j <= int(row.size()); ++j) {
+            double const a = std::numbers::pi * j / n;
+            row[j - 1] = (j % 2 ? 1. : -1.) * 2. * std::numbers::pi / (n * h)
+                         * (n % 2 ? 1. / std::sin(a) : 1. / std::tan(a));
+        }
+    } else {
+        TransferRows const rows = transfer_rows(basis);
+        basis_function::detail::PeriodicStencil const observation(n, rows.observation, rows.mean);
+        auto const weights
+                = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), observation.weights);
+        std::vector<double> centered(n);
+        centered[0] = 1.;
+        for (int j = 1; j <= weights.extent_int(0); ++j) {
+            centered[0] -= 2. * weights(j - 1);
+            centered[j] += weights(j - 1);
+            centered[n - j] += weights(j - 1);
+        }
+        // Averaging the two incident differences gives a central
+        // difference. Convolve it with the vertex observation weights.
+        for (int j = 1; j <= int(row.size()); ++j)
+            row[j - 1] = (centered[j - 1] - centered[j + 1]) / h;
+        while (!row.empty() && row.back() == 0.)
+            row.pop_back();
+    }
+    m_weights = Kokkos::View<double*>("vertex derivative", row.size());
+    auto host = Kokkos::create_mirror_view(m_weights);
+    for (std::size_t j = 0; j < row.size(); ++j)
+        host(j) = row[j];
+    Kokkos::deep_copy(m_weights, host);
+}
+
+void PeriodicFormTransfer::shift(double const* input, double* output, int axis, bool forward) const
+{
+    Workspace& w = *m_workspace;
+    int const n = w.n, step = axis == 0 ? n * n : axis == 1 ? n : 1;
+    auto const buffer = w.buffer;
+    Kokkos::parallel_for(
+            "periodic half step",
+            n * n * n,
+            KOKKOS_LAMBDA(int i) {
+                int const x = i / step % n;
+                int const delta = forward ? (x == n - 1 ? 1 - n : 1) : (x == 0 ? n - 1 : -1);
+                buffer(i) = .5 * (input[i] + input[i + delta * step]);
+            });
+    if (w.fourier) {
+        auto const weights = w.weights;
+        w.fourier->apply(
+                buffer.data(),
+                output,
+                1,
+                KOKKOS_LAMBDA(std::array<int, 3> const& k) {
+                    return weights(k[axis]).vertex_observation;
+                });
+    } else {
+        Kokkos::parallel_for(
+                "sample periodic trace",
+                n * n * n,
+                KOKKOS_LAMBDA(int i) { output[i] = buffer(i); });
+        w.half_step.apply(output, buffer.data(), n, axis, 1);
+    }
 }
 
 void PeriodicFormTransfer::apply(

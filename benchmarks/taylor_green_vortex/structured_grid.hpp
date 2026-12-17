@@ -14,6 +14,7 @@
 #include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
 #include <similie/exterior/exterior.hpp>
 #include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
+#include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 #include <similie/feec/periodic_hodge.hpp>
 #include <similie/tensor/periodic_extrapolation_rule.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
@@ -153,6 +154,10 @@ public:
     void negative_reduced_codifferential(Field const& output, int component)
     {
         reduce_one_form();
+        negative_codifferential(output, component);
+    }
+    void negative_codifferential(Field const& output, int component)
+    {
         hodge.mass<Vector>(m_oneform.data());
         (*m_codifferential)(
                 sil::exterior::Cochain(scalar(output, component)),
@@ -568,6 +573,36 @@ public:
                                     = storage(0, 3 * (component * count + i) + direction);
                 });
     }
+    void face_traces(
+            Field const& state,
+            Field const& gradient,
+            int axis,
+            Field const& face,
+            Field const& strain) const
+    {
+        for (int c = 0; c < state.extent_int(0); ++c)
+            transfer.shift(state.data() + c * cells, face.data() + c * cells, axis, true);
+        for (int c = 0; c < gradient.extent_int(0); ++c) {
+            int const direction = c % 3;
+            if (direction == axis)
+                Kokkos::deep_copy(
+                        Kokkos::subview(strain, c, Kokkos::ALL),
+                        Kokkos::subview(gradient, c, Kokkos::ALL));
+            else {
+                double* const dest = strain.data() + c * cells;
+                transfer.shift(gradient.data() + c * cells, dest, direction, false);
+                transfer.shift(dest, dest, axis, true);
+            }
+        }
+    }
+
+    void to_vertices(Field const& gradient) const
+    {
+        for (int c = 0; c < gradient.extent_int(0); ++c) {
+            double* const data = gradient.data() + c * cells;
+            transfer.shift(data, data, c % 3, false);
+        }
+    }
     void negative_face_codifferential(
             Field const& flux,
             int component,
@@ -617,7 +652,10 @@ public:
                 cells,
                 KOKKOS_LAMBDA(int i) { output(out_component, i) *= -1; });
     }
-    void reconstructed_derivative_one_form(Field const& velocity, Field const& output)
+    void vertex_velocity_diagnostics(
+            Field const& velocity,
+            Field const& output,
+            Field const& divergence)
     {
         Field const placed = m_pointwise;
         Kokkos::parallel_for(
@@ -626,8 +664,13 @@ public:
                 KOKKOS_LAMBDA(int i, int component) {
                     placed(0, 3 * i + component) = velocity(component, i);
                 });
-        reduce_one_form();
         VectorTensor const cochain = vector(m_oneform);
+        sil::exterior::VertexFormProjectionField const
+                project(position(), sil::tensor::PeriodicExtrapolationRule {});
+        project(Kokkos::DefaultExecutionSpace(),
+                sil::exterior::Cochain(cochain),
+                sil::exterior::Form(vector(placed)));
+        transfer.transfer<Vector>(cochain, true, true);
         TwoFormTensor const rotation = twoform(m_twoform),
                             reconstructed = twoform(m_face_pointwise);
         sil::exterior::deriv<sil::tensor::Covariant<CurlDirection>, Vector>(
@@ -635,7 +678,13 @@ public:
                 sil::exterior::Cochain(rotation),
                 sil::exterior::Cochain(cochain),
                 sil::tensor::PeriodicExtrapolationRule {});
-        reconstruct(sil::exterior::Form(reconstructed), sil::exterior::Cochain(rotation));
+        sil::exterior::VertexFormReconstructionField const
+                observe(position(), sil::tensor::PeriodicExtrapolationRule {});
+        observe(Kokkos::DefaultExecutionSpace(),
+                sil::exterior::Form(reconstructed),
+                sil::exterior::Cochain(rotation));
+        transfer.transfer<TwoForm>(reconstructed, false, true);
+        negative_codifferential(divergence, 0);
         ddc::DiscreteDomain<GridX, GridY, GridZ, sil::tensor::Covariant<VolumeDirection>> const
                 axial_domain(
                         m_domain,

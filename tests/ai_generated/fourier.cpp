@@ -128,6 +128,70 @@ void check_line()
 
 // Closed-form unit-cell Gram entries provide an independent reference
 // for the assembled spectrum, including wrapped supports and Nyquist.
+void check_periodic_traces(int n, Reconstruction method)
+{
+    using namespace sil::exterior;
+    int const count = n * n * n;
+    double const h = 2. * std::numbers::pi / n;
+    PeriodicFormTransfer const transfer(n, method);
+    PeriodicVertexDerivative const derivative(n, h, method);
+    Kokkos::View<double*> data("nodal", count), values("samples", count);
+    auto host = Kokkos::create_mirror(data), result = Kokkos::create_mirror(values);
+    for (int axis = 0; axis < 3; ++axis) {
+        int const step = axis == 0 ? n * n : axis == 1 ? n : 1;
+        for (int k = 1; k <= n / 2; ++k) {
+            double const a = k * h;
+            for (int i = 0; i < count; ++i)
+                host(i) = std::cos(a * (i / step % n));
+            Kokkos::deep_copy(data, host);
+            auto const symbol = PeriodicFormSymbol::evaluate(method, a);
+            double const scale = std::cos(.5 * a) * symbol.vertex_observation;
+            for (bool forward : {true, false}) {
+                transfer.shift(data.data(), values.data(), axis, forward);
+                Kokkos::deep_copy(result, values);
+                for (int j = 0; j < n; ++j)
+                    EXPECT_NEAR(
+                            result(j * step),
+                            scale * std::cos(a * (j + (forward ? .5 : -.5))),
+                            1.e-12);
+            }
+            Kokkos::parallel_for(
+                    "vertex flux derivative",
+                    count,
+                    KOKKOS_LAMBDA(int i) {
+                        double sum = 0.;
+                        derivative.pairs(i, axis, [&](int left, int right, double w) {
+                            sum += .5 * w * (data(right) - data(left));
+                        });
+                        values(i) = sum;
+                    });
+            Kokkos::deep_copy(result, values);
+            for (int j = 0; j < n; ++j)
+                EXPECT_NEAR(
+                        result(j * step),
+                        -std::sin(a * j) * std::sin(a) * symbol.vertex_observation
+                                / (h * symbol.mean),
+                        1.e-11);
+        }
+    }
+}
+
+TEST(PeriodicStencil, HalfCellTracesAndSkewVertexDerivative)
+{
+    for (int n : {7, 8})
+        for (Reconstruction method :
+             {Reconstruction::Constant,
+              Reconstruction::Lagrange1,
+              Reconstruction::Lagrange2,
+              Reconstruction::Spline1,
+              Reconstruction::Spline3,
+              Reconstruction::Fourier}) {
+            SCOPED_TRACE(n);
+            SCOPED_TRACE(int(method));
+            check_periodic_traces(n, method);
+        }
+}
+
 TEST(PeriodicStencil, PolynomialHodgeAndTransfers)
 {
     for (int n : {7, 8, 64}) {

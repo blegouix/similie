@@ -110,6 +110,35 @@ TEST(OnelabIntegration, SpatialSurfaceAndMiddleCurrentSection)
     check_diagnostics(grid, 4.0, 4);
 }
 
+TEST(OnelabIntegration, CubicMagneticStiffnessIntegratesTransverseDegreeSix)
+{
+    using namespace magnetostatics::detail::magnetostatics_local;
+    using Curve = similie::physics::magnetostatics::InterpolatedNonlinearBHCurve<4>;
+    using Equations = similie::physics::HamiltonEquations<
+            similie::physics::magnetostatics::NonlinearMagnetostaticsHamiltonian<Curve>>;
+    std::array<double, 4> const samples {0., 1., 2., 3.};
+    Equations const equations {
+            similie::physics::magnetostatics::NonlinearMagnetostaticsHamiltonian<Curve>(
+                    Curve(samples, samples))};
+    Kokkos::View<double*, Kokkos::HostSpace> x("knots", 4);
+    for (int i = 0; i < 4; ++i)
+        x(i) = i / 3.;
+    MagnetostaticsOperator2D<Kokkos::HostSpace, Equations, PotentialCoboundary2D> const
+            op(equations,
+               x,
+               x,
+               similie::solvers::Criterion::MomentsTemporalDerivative,
+               3,
+               sil::exterior::Formulation::FEEC);
+    Kokkos::View<double**, Kokkos::HostSpace> a("controls", 16, 1), result("residual", 16, 1);
+    // One clamped cubic span. The (1,1) control gives f(x) f(y),
+    // f(t)=3t(1-t)^2. For H=B its energy pairing is 2 int f² int (f')².
+    a(5, 0) = 1.;
+    op.apply(Kokkos::DefaultHostExecutionSpace(), a, result);
+    Kokkos::fence();
+    EXPECT_NEAR(result(5, 0), 2. * (3. / 35.) * (6. / 5.), 1.e-12);
+}
+
 TEST(OnelabIntegration, NonlinearMagneticJacobianOnNonuniformGrid)
 {
     using namespace magnetostatics::detail::magnetostatics_local;

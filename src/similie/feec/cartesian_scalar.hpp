@@ -11,6 +11,8 @@
 #include <similie/basis_function/lagrange.hpp>
 #include <similie/exterior/quadrature/quadrature.hpp>
 
+#include "spline_mass.hpp"
+
 namespace sil::feec {
 
 // Nodal quadrature for the diagonal scalar mass in reference coordinates.
@@ -71,6 +73,7 @@ class SplineGradientGram
 {
     using Bands = Kokkos::View<double** [2], Space>;
     Bands m_x, m_y;
+    SplineMassInverse<Space> m_inverse_x, m_inverse_y;
 
     template <class Basis>
     static Bands assemble(double spacing)
@@ -109,10 +112,23 @@ public:
     SplineGradientGram() = default;
 
     template <class BX, class BY>
-    SplineGradientGram(ddc::DiscreteDomain<BX, BY> const&, std::array<double, 2> const& spacing)
+    SplineGradientGram(
+            ddc::DiscreteDomain<BX, BY> const& domain,
+            std::array<double, 2> const& spacing)
         : m_x(assemble<BX>(spacing[0]))
         , m_y(assemble<BY>(spacing[1]))
+        , m_inverse_x(ddc::DiscreteDomain<BX>(domain), m_x)
+        , m_inverse_y(ddc::DiscreteDomain<BY>(domain), m_y)
     {
+    }
+
+    template <class Exec, class BX, class BY, class Layout>
+    void solve_mass(
+            Exec const& exec,
+            ddc::ChunkSpan<double, ddc::DiscreteDomain<BX, BY>, Layout, Space> const& field) const
+    {
+        m_inverse_x.template solve<BX>(exec, field);
+        m_inverse_y.template solve<BY>(exec, field);
     }
 
     template <class Exec, class BX, class BY, class Layout, class Output>

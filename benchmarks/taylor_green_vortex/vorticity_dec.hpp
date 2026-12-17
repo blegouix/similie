@@ -175,6 +175,28 @@ public:
         unpack(m_one, cochain);
     }
 
+    // Project a vertex source through the same map as the interior product.
+    // In FEEC the load is the transpose of observation followed by G1^-1.
+    void project_one_form(Field const& values, Field const& cochain, bool load = true)
+    {
+        pack(values, m_physical_one);
+        sil::exterior::Form<VectorTensor> const physical(tensor<Vector>(m_physical_one));
+        sil::exterior::Cochain<VectorTensor> const reduced(tensor<Vector>(m_one));
+        sil::exterior::VertexFormProjectionField const
+                project(m_grid.geometry(), sil::tensor::PeriodicExtrapolationRule {});
+        project(Kokkos::DefaultExecutionSpace(), reduced, physical);
+        project_vertex_load(m_one, load);
+        unpack(m_one, cochain);
+    }
+
+    void project_vertex_load(Field const& field, bool load)
+    {
+        bool const weak = load && m_grid.configuration.feec;
+        m_grid.transfer.transfer<Vector>(tensor<Vector>(field), !weak, true);
+        if (weak)
+            m_grid.hodge.mass<Vector>(field.data(), true);
+    }
+
     void reduce_two_form(Field const& values, Field const& cochain, bool project_vertices = false)
     {
         pack(values, m_axial);
@@ -336,12 +358,7 @@ public:
                 sil::exterior::Cochain(tensor<Vector>(m_two_output)),
                 sil::exterior::Cochain(tensor<Vector>(m_one)),
                 sil::exterior::Cochain(tensor<TwoForm>(m_two)));
-        if (m_grid.hodge) {
-            m_grid.transfer.transfer<
-                    Vector>(tensor<Vector>(m_two_output), !m_grid.configuration.feec, true);
-            if (m_grid.configuration.feec)
-                m_grid.hodge.mass<Vector>(m_two_output.data(), true);
-        }
+        project_vertex_load(m_two_output, true);
         unpack(m_two_output, output);
     }
     void codifferential(Field const& two_cochain, Field const& one_cochain)

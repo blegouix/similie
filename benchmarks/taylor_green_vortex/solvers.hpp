@@ -18,27 +18,29 @@
 #include "vorticity_dec.hpp"
 
 namespace taylor_green_vortex {
-/** Assemble the library fluid flux with reduction and codifferential.
- * Face gradients are reconstructed exterior derivatives, with arithmetic
- * tangential placement on the uniform grid. NavierStokesFourier supplies the
- * two-point flux, constitutive laws, and conservation rates.
+/** Pair symmetric transport fluxes with the skew vertex derivative.
+ * Stress and heat conduction use collocated face traces followed by
+ * reduction and the discrete codifferential.
  * \important This operator and documentation is fully AI-generated.
  */
 class CompressibleSolver
 {
     StructuredGrid& m_dec;
     CompressiblePhysics const m_physics;
-    Field m_primitive, m_gradient, m_temperature_gradient, m_flux, m_divergence;
+    sil::exterior::PeriodicVertexDerivative const m_derivative;
+    Field m_primitive, m_gradient, m_temperature_gradient, m_flux, m_divergence, m_face_gradient;
 
 public:
     explicit CompressibleSolver(StructuredGrid& dec)
         : m_dec(dec)
         , m_physics(Reference::model())
+        , m_derivative(dec.n, dec.h, StructuredGrid::basis_method(dec.configuration))
         , m_primitive("primitive", 5, dec.cells)
         , m_gradient("gradient", 9, dec.cells)
         , m_temperature_gradient("temperature_gradient", 3, dec.cells)
         , m_flux("flux", 5, dec.cells)
         , m_divergence("flux_divergence", 5, dec.cells)
+        , m_face_gradient("collocated_velocity_gradient", 9, dec.cells)
     {
     }
     void primitives(Field const& state)
@@ -66,39 +68,37 @@ public:
         m_dec.velocity_gradient(m_primitive, m_gradient, 1);
         m_dec.gradient(m_primitive, m_temperature_gradient, 4);
         Kokkos::deep_copy(result, 0.0);
-        Field const gradient = m_gradient, normal = m_temperature_gradient, flux = m_flux,
-                    divergence = m_divergence;
-        int const n = m_dec.n;
+        Field const gradient = m_face_gradient, normal = m_temperature_gradient, flux = m_flux,
+                    divergence = m_divergence, face = m_primitive;
+        auto const derivative = m_derivative;
         CompressiblePhysics const physics = m_physics;
         for (int axis = 0; axis < 3; ++axis) {
             ProfilingRegion const axis_region("flux");
+            m_dec.face_traces(state, m_gradient, axis, face, gradient);
             Kokkos::parallel_for(
                     "navier_stokes_face_flux",
                     m_dec.cells,
                     KOKKOS_LAMBDA(int i) {
-                        int const j = StructuredGrid::neighbor(i, axis, 1, n);
-                        CompressiblePhysics::State const left = Reference::state(state, i),
-                                                         right = Reference::state(state, j);
                         CompressiblePhysics::VelocityGradient strain {};
                         for (int a = 0; a < 3; ++a)
                             for (int b = 0; b < 3; ++b)
                                 strain[a][b] = gradient(3 * a + b, i);
-                        sil::exterior::Form<std::array<double, 3>> const
-                                temperature_gradient {normal(0, i), normal(1, i), normal(2, i)};
-                        CompressiblePhysics::Flux const values = physics.two_point_flux(
-                                left,
-                                right,
+                        // Only the normal component enters isotropic Fourier conduction.
+                        sil::exterior::Form<std::array<double, 3>> temperature_gradient {};
+                        temperature_gradient[axis] = normal(axis, i);
+                        auto const values = similie::physics::fluid::diffusive_flux(
+                                physics,
+                                Reference::state(face, i),
                                 strain,
                                 temperature_gradient,
                                 axis);
-                        flux(0, i) = values.mass;
                         for (int a = 0; a < 3; ++a)
                             flux(a + 1, i) = values.momentum[a];
                         flux(4, i) = values.total_energy;
                     });
             std::array<char const*, 5> const
                     equations {"mass", "momentum-x", "momentum-y", "momentum-z", "total-energy"};
-            for (int c = 0; c < 5; ++c) {
+            for (int c = 1; c < 5; ++c) {
                 ProfilingRegion const equation_region(std::string("equation/") + equations[c]);
                 m_dec.negative_face_codifferential(flux, c, divergence, c, axis);
             }
@@ -107,10 +107,17 @@ public:
                     "navier_stokes_conservation_laws",
                     m_dec.cells,
                     KOKKOS_LAMBDA(int i) {
-                        CompressiblePhysics::State const rate = physics(
-                                {CompressiblePhysics::Scalar(divergence(0, i)),
-                                 {divergence(1, i), divergence(2, i), divergence(3, i)},
-                                 CompressiblePhysics::Scalar(divergence(4, i))});
+                        auto total = similie::physics::fluid::transport_divergence(
+                                physics,
+                                derivative,
+                                [&](int j) { return Reference::state(state, j); },
+                                i,
+                                axis);
+                        for (int a = 0; a < 3; ++a)
+                            total.momentum[a] += divergence(a + 1, i);
+                        total.total_energy = CompressiblePhysics::Scalar(
+                                total.total_energy + divergence(4, i));
+                        CompressiblePhysics::State const rate = physics(total);
                         result(0, i) += rate.density;
                         for (int a = 0; a < 3; ++a)
                             result(a + 1, i) += rate.momentum[a];
@@ -158,8 +165,9 @@ public:
 };
 
 /** Bernoulli pressure from the native scalar Hodge Laplacian.
- * With F=u cross omega+nu Delta u+force/rho, solve delta d Pi=delta R(F),
- * where R reduces the reconstructed force to one-cochains. This is a diagnostic
+ * Use the same transport and external force cochain F as the vorticity
+ * update. The viscous term drops out since delta delta W = 0. Solve
+ * delta d Pi = delta F. This is a diagnostic
  * solve; velocity remains delta B plus its harmonic component. The warm-start
  * library Krylov solve retains the previous potential, then pressure is
  * p=rho(Pi-|u|^2/2), shifted to the requested mean.
@@ -172,42 +180,9 @@ class PressureReconstruction
     ScalarPoissonOperator m_poisson;
     PoissonSolver m_solver;
     similie::physics::fluid::IncompressibleNavierStokes const m_physics;
-    Field m_vorticity, m_lap, m_phi, m_r, m_rhs, m_solution, m_pressure_acceleration, m_cochain,
-            m_curl, m_form_diffusion, m_divergence;
+    Field m_phi, m_r, m_rhs, m_solution;
 
 public:
-    // NVCC requires methods enclosing extended device lambdas to be public.
-    void unprojected_rhs(
-            Field const& velocity,
-            Field const& result,
-            Field const& supplied_vorticity = Field())
-    {
-        if (supplied_vorticity.data())
-            Kokkos::deep_copy(m_vorticity, supplied_vorticity);
-        else
-            m_dec.reconstructed_derivative_one_form(velocity, m_vorticity);
-        m_forms.reduce_one_form(velocity, m_cochain);
-        m_forms.derivative_one_form(m_cochain, m_curl);
-        m_forms.codifferential(m_curl, m_form_diffusion);
-        m_forms.reconstruct_one_form(m_form_diffusion, m_lap);
-        m_forms.negative_codifferential_one_form(m_cochain, m_divergence);
-        m_dec.gradient(m_divergence, m_form_diffusion);
-        KokkosBlas::axpby(1.0, m_form_diffusion, -1.0, m_lap);
-        Field const rotation = m_vorticity, lap = m_lap;
-        similie::physics::fluid::IncompressibleNavierStokes const physics = m_physics;
-        Kokkos::parallel_for(
-                "incompressible_momentum",
-                m_dec.cells,
-                KOKKOS_LAMBDA(int i) {
-                    sil::exterior::Form<std::array<double, 3>> const rate = physics.momentum_rate(
-                            {velocity(0, i), velocity(1, i), velocity(2, i)},
-                            {rotation(0, i), rotation(1, i), rotation(2, i)},
-                            {},
-                            {lap(0, i), lap(1, i), lap(2, i)});
-                    for (int a = 0; a < 3; ++a)
-                        result(a, i) = rate[a];
-                });
-    }
     void recover_pressure(Field const& velocity, Field const& output, double mean_pressure)
     {
         Field const potential = m_phi;
@@ -241,17 +216,10 @@ public:
         , m_poisson(dec)
         , m_solver(dec.n, 1, dec.h)
         , m_physics(1.0, Reference::viscosity)
-        , m_vorticity("velocity_exterior_derivative", 3, dec.cells)
-        , m_lap("velocity_laplacian", 3, dec.cells)
         , m_phi("bernoulli_potential", 1, dec.cells)
         , m_r("pressure_codifferential", 1, dec.cells)
         , m_rhs("pressure_poisson_rhs", dec.cells, 1)
         , m_solution("pressure_poisson_solution", dec.cells, 1)
-        , m_pressure_acceleration("pressure_reconstruction_acceleration", 3, dec.cells)
-        , m_cochain("pressure_velocity_cochain", 3, dec.cells)
-        , m_curl("pressure_velocity_coboundary", 3, dec.cells)
-        , m_form_diffusion("pressure_velocity_diffusion", 3, dec.cells)
-        , m_divergence("pressure_velocity_divergence", 1, dec.cells)
         , pressure("pressure", 1, dec.cells)
     {
         Kokkos::deep_copy(pressure, 0.0);
@@ -260,23 +228,11 @@ public:
     void compute_pressure(
             Field const& velocity,
             Field const& output,
-            double mean_pressure = 0.0,
-            Field const& supplied_vorticity = Field(),
-            Field const& acceleration = Field())
+            double mean_pressure,
+            Field const& force_cochain)
     {
         ProfilingRegion const region("pressure/reconstruction");
-        unprojected_rhs(velocity, m_pressure_acceleration, supplied_vorticity);
-        if (acceleration.data()) {
-            Field const rate = m_pressure_acceleration;
-            Kokkos::parallel_for(
-                    "pressure_external_force",
-                    m_dec.cells,
-                    KOKKOS_LAMBDA(int i) {
-                        for (int a = 0; a < 3; ++a)
-                            rate(a, i) += acceleration(a, i);
-                    });
-        }
-        m_dec.negative_reduced_codifferential(m_pressure_acceleration, m_r);
+        m_forms.negative_codifferential_one_form(force_cochain, m_r);
         Field const source = m_rhs, divergence = m_r;
         Kokkos::parallel_for(
                 "pressure_poisson_rhs",
@@ -536,7 +492,7 @@ public:
         reconstruct_velocity_form(
                 output,
                 time_derivative ? mean_rate : mean_velocity,
-                time_derivative && m_grid.hodge ? FormSampling::Mean : FormSampling::Midpoint);
+                time_derivative ? FormSampling::Mean : FormSampling::Vertex);
         Kokkos::fence("vector_potential_reconstruction");
         reconstruction_seconds
                 += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -575,6 +531,18 @@ public:
         reconstruct_velocity(rhs, m_transport, true);
         KokkosBlas::dot(Kokkos::subview(rate, 0, Kokkos::ALL), m_transport, m_lap);
     }
+    void assemble_transport(Field const& state, Field const& acceleration)
+    {
+        m_dec.interior_product(m_one, state, m_transport_one, mean_velocity);
+        // Scale contiguous storage as one vector to avoid a kernel per column block.
+        Kokkos::View<double*, Field::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> const
+                transport_one(m_transport_one.data(), m_transport_one.size());
+        KokkosBlas::scal(transport_one, -1.0, transport_one);
+        if (acceleration.data()) {
+            m_dec.project_one_form(acceleration, m_transport);
+            KokkosBlas::axpby(1.0, m_transport, 1.0, m_transport_one);
+        }
+    }
     void rhs(
             Field const& state,
             Field const& result,
@@ -585,17 +553,9 @@ public:
         ProfilingRegion const region("equations/incompressible-vorticity");
         if (!velocity_reconstructed)
             reconstruct_velocity(state, velocity);
-        m_dec.reconstruct_two_form(state, vorticity);
+        m_dec.reconstruct_two_form(state, vorticity, FormSampling::Vertex);
         similie::physics::fluid::IncompressibleNavierStokes const physics = m_physics;
-        m_dec.interior_product(m_one, state, m_transport_one, mean_velocity);
-        // Scale contiguous storage as one vector to avoid a kernel per column block.
-        Kokkos::View<double*, Field::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> const
-                transport_one(m_transport_one.data(), m_transport_one.size());
-        KokkosBlas::scal(transport_one, -1.0, transport_one);
-        if (acceleration.data()) {
-            m_dec.reduce_one_form(acceleration, m_transport);
-            KokkosBlas::axpby(1.0, m_transport, 1.0, m_transport_one);
-        }
+        assemble_transport(state, acceleration);
         m_dec.derivative_one_form(m_transport_one, result);
         m_dec.positive_laplacian(state, m_lap);
         m_dec.reconstruct_two_form(result, m_transport);
@@ -616,7 +576,7 @@ public:
                 });
         m_dec.reduce_two_form(m_transport, result);
         if (reconstruct_pressure) {
-            m_pressure.compute_pressure(velocity, pressure, 0.0, vorticity, acceleration);
+            m_pressure.compute_pressure(velocity, pressure, 0.0, m_transport_one);
             monitor_constraints(state);
         }
     }
@@ -627,8 +587,9 @@ public:
             Field const& acceleration = Field())
     {
         reconstruct_velocity(state, velocity);
-        m_dec.reconstruct_two_form(state, vorticity);
-        m_pressure.compute_pressure(velocity, output, mean_pressure, vorticity, acceleration);
+        m_dec.reconstruct_two_form(state, vorticity, FormSampling::Vertex);
+        assemble_transport(state, acceleration);
+        m_pressure.compute_pressure(velocity, output, mean_pressure, m_transport_one);
     }
     void divergence(Field const& output)
     {

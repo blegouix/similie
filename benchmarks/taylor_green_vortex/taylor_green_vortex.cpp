@@ -137,8 +137,8 @@ public:
     Physics const kind;
     int const components;
     Field state, initial, stage, rhs, velocity, gradient, vorticity, density, pressure, temperature,
-            heat_flux, velocity_divergence, velocity_rate, vector_potential, speed_squared,
-            vorticity_squared, kinetic_rate, stress, stress_contraction, cfl_speed;
+            heat_flux, velocity_divergence, vector_potential, speed_squared, vorticity_squared,
+            kinetic_rate, stress, stress_contraction, cfl_speed;
     std::unique_ptr<IncompressibleSolver> incompressible;
     std::unique_ptr<CompressibleSolver> compressible;
     std::unique_ptr<ElectromagneticSolver> electromagnetic;
@@ -161,7 +161,6 @@ public:
         , temperature("temperature", 1, dec.cells)
         , heat_flux("heat_flux", 3, dec.cells)
         , velocity_divergence("velocity_divergence", 1, dec.cells)
-        , velocity_rate("reconstructed_velocity_rate", 3, dec.cells)
         , vector_potential("export_vector_potential", 3, dec.cells)
         , speed_squared("speed_squared", 1, dec.cells)
         , vorticity_squared("vorticity_squared", 1, dec.cells)
@@ -410,15 +409,12 @@ public:
             incompressible->divergence(velocity_divergence);
             // Differentiate the linear elliptic reconstruction to obtain du/dt
             // from dW/dt; u dot dW/dt is not the kinetic-energy derivative.
-            if (dec.hodge)
-                incompressible->monitor_quadratic_forms(
-                        state,
-                        rhs,
-                        speed_squared,
-                        vorticity_squared,
-                        kinetic_rate);
-            else
-                incompressible->reconstruct_velocity(rhs, velocity_rate, true);
+            incompressible->monitor_quadratic_forms(
+                    state,
+                    rhs,
+                    speed_squared,
+                    vorticity_squared,
+                    kinetic_rate);
         }
         Field const q = state, u = velocity, rho = density, p = pressure, t = temperature,
                     g = gradient, w = vorticity;
@@ -437,15 +433,16 @@ public:
         if (gas)
             gas_velocity(q, u);
         dec.velocity_gradient(u, g);
+        dec.to_vertices(g);
         if (gas) {
-            dec.reconstructed_derivative_one_form(u, w);
-            dec.negative_reduced_codifferential(u, velocity_divergence);
+            dec.vertex_velocity_diagnostics(u, w, velocity_divergence);
         }
         Field const div_field = velocity_divergence;
         CompressiblePhysics const physical_model = Reference::model();
         if (gas) {
             Field const heat = heat_flux;
             dec.gradient(t, heat);
+            dec.to_vertices(heat);
             Kokkos::parallel_for(
                     "fourier_heat_flux",
                     dec.cells,
@@ -460,7 +457,7 @@ public:
             Kokkos::deep_copy(heat_flux, 0.0);
         Field const speed2 = speed_squared, omega2 = vorticity_squared, rate = kinetic_rate,
                     stress_values = stress, viscous_work = stress_contraction;
-        if (gas || !dec.hodge) {
+        if (gas) {
             KokkosBlas::dot(Kokkos::subview(speed2, 0, Kokkos::ALL), u, u);
             KokkosBlas::dot(Kokkos::subview(omega2, 0, Kokkos::ALL), w, w);
         }
@@ -469,8 +466,7 @@ public:
                     dot(Kokkos::subview(rate, 0, Kokkos::ALL),
                         u,
                         Kokkos::subview(rhs, std::pair<int, int>(1, 4), Kokkos::ALL));
-        else if (!dec.hodge)
-            KokkosBlas::dot(Kokkos::subview(rate, 0, Kokkos::ALL), u, velocity_rate);
+
         Kokkos::parallel_for(
                 "constitutive_viscous_stress",
                 dec.cells,
@@ -1032,13 +1028,17 @@ void validate()
                 uniform_pressure,
                 Reference::reference_pressure,
                 gradient_force);
+        double const projection
+                = std::cos(h / 2)
+                  * (configuration.feec ? transfer.vertex_observation / (mean * mass.edge)
+                                        : transfer.vertex_projection);
         Kokkos::parallel_reduce(
                 "manufactured_pressure",
                 simulation.dec.cells,
                 KOKKOS_LAMBDA(int i, double& sum) {
                     double const x = -std::numbers::pi + (i / (n * n)) * h;
                     double const expected = Reference::reference_pressure
-                                            - mean * h / (2 * sin(h / 2)) * cos(x - h / 2);
+                                            - projection * h / (2 * sin(h / 2)) * cos(x);
                     double const difference = uniform_pressure(0, i) - expected;
                     sum += difference * difference;
                 },

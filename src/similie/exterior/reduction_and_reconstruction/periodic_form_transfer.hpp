@@ -20,6 +20,30 @@ struct PeriodicFormSymbol
     static PeriodicFormSymbol evaluate(basis_function::Reconstruction basis, double angle);
 };
 
+// The vertex derivative is the reconstructed coboundary. Its row is
+// skew-symmetric, so symmetric two-point fluxes cancel pairwise on a
+// periodic grid. The weights include the factor two of flux differencing.
+class PeriodicVertexDerivative
+{
+    int m_n;
+    Kokkos::View<double*> m_weights;
+
+public:
+    PeriodicVertexDerivative(int n, double h, basis_function::Reconstruction basis);
+
+    template <class Action>
+    KOKKOS_FUNCTION void pairs(int i, int axis, Action const& action) const
+    {
+        int const step = axis == 0 ? m_n * m_n : axis == 1 ? m_n : 1;
+        int const x = i / step % m_n;
+        for (int j = 1; j <= m_weights.extent_int(0); ++j) {
+            int const left = i + (x < j ? m_n - j : -j) * step;
+            int const right = i + (x + j >= m_n ? j - m_n : j) * step;
+            action(left, right, m_weights(j - 1));
+        }
+    }
+};
+
 class PeriodicFormTransfer
 {
     struct Workspace;
@@ -27,6 +51,11 @@ class PeriodicFormTransfer
 
 public:
     PeriodicFormTransfer(int n, basis_function::Reconstruction basis);
+
+    // Shift a scalar sample by half a cell in one direction. For a
+    // component of a gradient, shift back along its own direction before
+    // shifting to a different face. The input and output may coincide.
+    void shift(double const* input, double* output, int axis, bool forward) const;
 
     // NVCC requires public access to the enclosing function of device lambdas.
     void apply(
