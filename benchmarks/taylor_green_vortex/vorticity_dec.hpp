@@ -5,10 +5,13 @@
 #pragma once
 
 #include <cmath>
+#include <tuple>
 
 #include <similie/exterior/interior_product/staged_vertex_form_composition.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 #include <similie/tensor/periodic_extrapolation_rule.hpp>
+
+#include <KokkosBlas1_scal.hpp>
 
 #include "structured_grid.hpp"
 
@@ -33,38 +36,31 @@ using ThreeFormTensor = sil::tensor::Tensor<
 class VorticityDEC
 {
     StructuredGrid& m_grid;
-    using TwoCodifferential = sil::exterior::StagedOperator<
-            sil::exterior::Codifferential<
-                    MetricIndex,
+    template <int K>
+    using FormIndex = std::tuple_element_t<K, std::tuple<Scalar, Vector, TwoForm, ThreeForm>>;
+    template <int K>
+    using Axis = std::tuple_element_t<
+            K,
+            std::tuple<
+                    Vector,
                     sil::tensor::Covariant<CurlDirection>,
-                    TwoForm,
-                    sil::exterior::Cochain<TwoFormTensor>,
-                    MetricTensor,
-                    PositionTensor>,
-            typename sil::exterior::Codifferential<
-                    MetricIndex,
-                    sil::tensor::Covariant<CurlDirection>,
-                    TwoForm,
-                    sil::exterior::Cochain<TwoFormTensor>,
-                    MetricTensor,
-                    PositionTensor>::staged_storage_type::
-                    template rebind<Kokkos::DefaultExecutionSpace>>;
-    using OneCodifferential = sil::exterior::StagedOperator<
-            sil::exterior::Codifferential<
-                    MetricIndex,
-                    Vector,
-                    Vector,
-                    sil::exterior::Cochain<VectorTensor>,
-                    MetricTensor,
-                    PositionTensor>,
-            typename sil::exterior::Codifferential<
-                    MetricIndex,
-                    Vector,
-                    Vector,
-                    sil::exterior::Cochain<VectorTensor>,
-                    MetricTensor,
-                    PositionTensor>::staged_storage_type::
-                    template rebind<Kokkos::DefaultExecutionSpace>>;
+                    sil::tensor::Covariant<VolumeDirection>>>;
+    template <int K, class Tensor>
+    using Geometric = sil::exterior::Codifferential<
+            MetricIndex,
+            Axis<K - 1>,
+            FormIndex<K>,
+            sil::exterior::Cochain<Tensor>,
+            MetricTensor,
+            PositionTensor>;
+    template <int K, class Tensor>
+    using Staged = sil::exterior::StagedOperator<
+            Geometric<K, Tensor>,
+            typename Geometric<K, Tensor>::staged_storage_type::template rebind<
+                    Kokkos::DefaultExecutionSpace>>;
+    using OneCodifferential = Staged<1, VectorTensor>;
+    using TwoCodifferential = Staged<2, TwoFormTensor>;
+    using ThreeCodifferential = Staged<3, ThreeFormTensor>;
     using InverseMetric = sil::tensor::relabelize_indices_of_t<
             MetricTensor,
             ddc::to_type_seq_t<typename MetricTensor::accessor_t::natural_domain_t>,
@@ -85,14 +81,15 @@ class VorticityDEC
     std::unique_ptr<LaplacianOperator<sil::exterior::Cochain<TwoFormTensor>>> m_laplacian;
     std::unique_ptr<TwoCodifferential> m_codifferential;
     std::unique_ptr<OneCodifferential> m_one_codifferential;
+    std::unique_ptr<ThreeCodifferential> m_three_codifferential;
 
-    template <class Index>
+    template <class Index, class Storage>
     sil::tensor::Tensor<
             double,
             ddc::DiscreteDomain<GridX, GridY, GridZ, Index>,
             Kokkos::layout_right,
             Field::memory_space>
-    tensor(Field const& storage) const
+    tensor(Storage const& storage) const
     {
         [[maybe_unused]] sil::tensor::TensorAccessor<Index> accessor;
         ddc::DiscreteDomain<GridX, GridY, GridZ, Index> const
@@ -152,6 +149,13 @@ public:
                 grid.euclidean_metric(),
                 grid.geometry(),
                 sil::tensor::PeriodicExtrapolationRule {});
+        if (grid.configuration.feec && grid.configuration.fluid == Physics::Incompressible)
+            m_three_codifferential = std::make_unique<ThreeCodifferential>(
+                    Kokkos::DefaultExecutionSpace(),
+                    sil::exterior::Cochain(tensor<ThreeForm>(m_three)),
+                    grid.euclidean_metric(),
+                    grid.geometry(),
+                    sil::tensor::PeriodicExtrapolationRule {});
         InverseMetric const inverse_metric = sil::tensor::relabelize_indices_of<
                 ddc::to_type_seq_t<typename MetricTensor::accessor_t::natural_domain_t>,
                 sil::tensor::upper_t<
@@ -321,6 +325,54 @@ public:
                 });
         unpack(m_axial, output);
     }
+    // In coordinates scaled by cell measure, incidence is D/h and its
+    // Euclidean transpose is h times the geometric codifferential.
+    template <int K, class Block>
+    void derivative(Block const& input, Block const& output)
+    {
+        sil::exterior::deriv<Axis<K>, FormIndex<K>>(
+                Kokkos::DefaultExecutionSpace(),
+                sil::exterior::Cochain(tensor<FormIndex<K + 1>>(output)),
+                sil::exterior::Cochain(tensor<FormIndex<K>>(input)),
+                sil::tensor::PeriodicExtrapolationRule {});
+        KokkosBlas::scal(output, 1. / m_grid.h, output);
+    }
+
+    template <int K, class Block>
+    void transpose(Block const& input, Block const& output)
+    {
+        auto const source = sil::exterior::Cochain(tensor<FormIndex<K + 1>>(input));
+        auto const target = sil::exterior::Cochain(tensor<FormIndex<K>>(output));
+        if constexpr (K == 0)
+            (*m_one_codifferential)(target, source);
+        else if constexpr (K == 1)
+            (*m_codifferential)(target, source);
+        else
+            (*m_three_codifferential)(target, source);
+        KokkosBlas::scal(output, m_grid.h, output);
+    }
+
+    template <int K, class Block>
+    void mass(Block const& field) const
+    {
+        m_grid.hodge.mass<FormIndex<K>>(field.data());
+    }
+
+    template <int K, class Block>
+    void inverse_mass(Block const& field) const
+    {
+        m_grid.hodge.mass<FormIndex<K>>(field.data(), true);
+    }
+
+    void pressure_load(Field const& force, Field const& output)
+    {
+        pack(force, m_one);
+        mass<1>(m_one);
+        (*m_one_codifferential)(
+                sil::exterior::Cochain(m_grid.scalar(output)),
+                sil::exterior::Cochain(tensor<Vector>(m_one)));
+    }
+
     void derivative_one_form(Field const& one_cochain, Field const& two_cochain)
     {
         pack(one_cochain, m_one);

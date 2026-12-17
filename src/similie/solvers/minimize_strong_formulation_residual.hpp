@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -195,6 +196,24 @@ inline bool env_flag_enabled(char const* name)
 {
     char const* const value = std::getenv(name);
     return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+inline void require_convergence(
+        StrongFormulationSolverDiagnostics const& diagnostics,
+        double tolerance,
+        char const* stage)
+{
+    if (diagnostics.converged && std::isfinite(diagnostics.final_residual_l2)
+        && std::isfinite(diagnostics.final_relative_residual)
+        && diagnostics.final_relative_residual <= tolerance)
+        return;
+
+    std::ostringstream message;
+    message << "SimiLie " << stage << " solve did not converge after " << diagnostics.iterations
+            << " iterations, converged=" << diagnostics.converged
+            << ", true relative residual=" << diagnostics.final_relative_residual
+            << ", tolerance=" << tolerance;
+    throw std::runtime_error(message.str());
 }
 
 inline bool env_value_equals(char const* name, char const* expected)
@@ -1224,6 +1243,11 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
         diagnostics.initial_residual_l2 = 0.0;
         return diagnostics;
     }
+    bool const strict = env_flag_enabled("SIMILIE_REQUIRE_CONVERGENCE");
+    if (strict
+        && (!std::isfinite(diagnostics.rhs_norm_l2)
+            || !std::isfinite(diagnostics.initial_residual_l2)))
+        throw std::runtime_error("Nonfinite initial linear residual or right-hand side");
     if (diagnostics.initial_residual_l2 <= settings.relative_tolerance * diagnostics.rhs_norm_l2) {
         diagnostics.final_relative_residual
                 = diagnostics.initial_residual_l2 / diagnostics.rhs_norm_l2;
@@ -1234,8 +1258,12 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
         std::cout << "SimiLie linear solve stage: building solver factory" << std::endl;
     }
     auto const solver_factory_start = std::chrono::steady_clock::now();
+    // Leave room for drift between the Krylov recurrence and the independently
+    // evaluated residual. Acceptance still uses the configured tolerance.
+    double const stopping_tolerance
+            = strict ? 0.5 * settings.relative_tolerance : settings.relative_tolerance;
     auto residual_criterion = gko::stop::ResidualNorm<double>::build()
-                                      .with_reduction_factor(settings.relative_tolerance)
+                                      .with_reduction_factor(stopping_tolerance)
                                       .with_baseline(gko::stop::mode::rhs_norm)
                                       .on(gko_exec);
     auto iterations_criterion
@@ -1458,7 +1486,8 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
     diagnostics.converged = convergence_logger->has_converged();
     auto residual_norm_dense = dynamic_cast<gko::matrix::Dense<double> const*>(
             convergence_logger->get_residual_norm());
-    bool const check_final_residual = method == KrylovMethod::Minres
+    bool const log_true_residual = env_flag_enabled("SIMILIE_TRUE_RESIDUAL_DIAGNOSTICS");
+    bool const check_final_residual = strict || log_true_residual || method == KrylovMethod::Minres
                                       || method == KrylovMethod::Bicgstab
                                       || method == KrylovMethod::Gcr || method == KrylovMethod::Idr;
     if (residual_norm_dense != nullptr && !check_final_residual) {
@@ -1484,25 +1513,12 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
             = diagnostics.rhs_norm_l2 == 0.0
                       ? 0.0
                       : diagnostics.final_residual_l2 / diagnostics.rhs_norm_l2;
-    if (env_flag_enabled("SIMILIE_TRUE_RESIDUAL_DIAGNOSTICS")) {
-        using memory_space = typename SolutionViewType::memory_space;
-        Kokkos::View<double**, memory_space>
-                applied("similie_true_residual_applied", rhs.extent(0), rhs.extent(1));
-        Kokkos::View<double**, memory_space>
-                true_residual("similie_true_residual", rhs.extent(0), rhs.extent(1));
-        auto solution_gko_for_residual = to_gko_dense(gko_exec, solution);
-        auto applied_gko_for_residual = to_gko_dense(gko_exec, applied);
-        system_matrix->apply(solution_gko_for_residual.dense, applied_gko_for_residual.dense);
-        gko_exec->synchronize();
-        copy_back_from_gko_dense_bridge(applied, applied_gko_for_residual);
-        copy(exec_space, true_residual, rhs);
-        axpy_inplace(exec_space, true_residual, -1.0, applied);
-        double const true_residual_l2 = residual_norm_l2(exec_space, true_residual);
-        double const true_relative_residual
-                = diagnostics.rhs_norm_l2 == 0.0 ? 0.0 : true_residual_l2 / diagnostics.rhs_norm_l2;
-        std::cout << "SimiLie true residual diagnostics: residual_l2=" << true_residual_l2
-                  << " relative_residual=" << true_relative_residual << '\n';
-    }
+    if (log_true_residual)
+        std::cout << "SimiLie true residual diagnostics: residual_l2="
+                  << diagnostics.final_residual_l2
+                  << " relative_residual=" << diagnostics.final_relative_residual << '\n';
+    if (strict)
+        require_convergence(diagnostics, settings.relative_tolerance, "linear");
     return diagnostics;
 }
 
@@ -1809,6 +1825,12 @@ StrongFormulationSolverDiagnostics minimize_strong_formulation_residual(
                 = diagnostics.initial_residual_l2 == 0.0
                           ? 0.0
                           : diagnostics.final_residual_l2 / diagnostics.initial_residual_l2;
+        // The last permitted Newton update may itself reach the tolerance.
+        diagnostics.converged
+                = std::isfinite(diagnostics.final_relative_residual)
+                  && diagnostics.final_relative_residual <= settings.relative_tolerance;
+        if (detail::env_flag_enabled("SIMILIE_REQUIRE_CONVERGENCE"))
+            detail::require_convergence(diagnostics, settings.relative_tolerance, "nonlinear");
         return diagnostics;
     }
 }

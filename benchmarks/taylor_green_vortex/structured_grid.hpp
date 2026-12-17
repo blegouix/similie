@@ -197,7 +197,7 @@ public:
     // DEC stencil and a basis correction. Otherwise apply the fused operator.
     bool fused_laplacian() const
     {
-        return hodge
+        return !configuration.feec && hodge
                && !(configuration.staged_laplacian || configuration.staged_codifferential
                     || configuration.staged_discrete_hodge_star
                     || configuration.weighted_levi_civita_discrete_hodge_star
@@ -301,7 +301,7 @@ public:
                     sil::exterior::Form(twoform(m_face_pointwise)),
                     geometry);
         }
-        if (!fused_laplacian())
+        if (!configuration.feec && !fused_laplacian())
             m_laplacian = make_scalar_laplacian(
                     configuration,
                     sil::exterior::Cochain(scalar(m_scalar)),
@@ -634,6 +634,15 @@ public:
 
     void laplacian(Field const& input, int component, Field const& output, int out_component)
     {
+        if (configuration.feec) {
+            sil::exterior::deriv<Vector, Scalar>(
+                    Kokkos::DefaultExecutionSpace(),
+                    sil::exterior::Cochain(vector(m_oneform)),
+                    sil::exterior::Cochain(scalar(input, component)),
+                    sil::tensor::PeriodicExtrapolationRule {});
+            negative_codifferential(output, out_component);
+            return;
+        }
         if (fused_laplacian())
             hodge.positive_laplacian(
                     input.data() + component * cells,

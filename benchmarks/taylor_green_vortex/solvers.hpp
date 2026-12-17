@@ -5,8 +5,10 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 
+#include <similie/feec/mixed_hodge.hpp>
 #include <similie/physics/fluid/incompressible_navier_stokes.hpp>
 #include <similie/solvers/minimize_strong_formulation_residual.hpp>
 
@@ -134,23 +136,36 @@ class ScalarPoissonOperator
 {
     StructuredGrid& m_grid;
     Field m_input, m_output;
+    std::optional<sil::feec::MixedHodgeSystem<0, 3, VorticityDEC, Field::memory_space>> m_mixed;
 
 public:
     static constexpr bool IS_LINEAR = true, IS_SYMMETRIC = true;
-    explicit ScalarPoissonOperator(StructuredGrid& grid)
+    ScalarPoissonOperator(StructuredGrid& grid, VorticityDEC& forms, bool active = true)
         : m_grid(grid)
-        , m_input("scalar_poisson_input", 1, grid.cells)
-        , m_output("scalar_poisson_output", 1, grid.cells)
     {
+        if (grid.configuration.feec && active)
+            m_mixed.emplace(forms, grid.cells, 0, 3 * grid.cells);
+        else if (active) {
+            m_input = Field("scalar_poisson_input", 1, grid.cells);
+            m_output = Field("scalar_poisson_output", 1, grid.cells);
+        }
+    }
+    auto const& mixed_system() const
+    {
+        return m_mixed;
     }
     std::size_t size() const
     {
-        return m_grid.cells;
+        return m_mixed ? m_mixed->size() : m_grid.cells;
     }
     template <class Input, class Output>
     void apply(Kokkos::DefaultExecutionSpace const& exec, Input const& source, Output const& target)
             const
     {
+        if (m_mixed) {
+            m_mixed->apply(exec, source, target);
+            return;
+        }
         Field const input = m_input, output = m_output;
         Kokkos::parallel_for(
                 "unpack_scalar_poisson",
@@ -213,13 +228,13 @@ public:
     PressureReconstruction(StructuredGrid& dec, VorticityDEC& forms)
         : m_dec(dec)
         , m_forms(forms)
-        , m_poisson(dec)
+        , m_poisson(dec, forms)
         , m_solver(dec.n, 1, dec.h)
         , m_physics(1.0, Reference::viscosity)
         , m_phi("bernoulli_potential", 1, dec.cells)
         , m_r("pressure_codifferential", 1, dec.cells)
-        , m_rhs("pressure_poisson_rhs", dec.cells, 1)
-        , m_solution("pressure_poisson_solution", dec.cells, 1)
+        , m_rhs("pressure_poisson_rhs", m_poisson.size(), 1)
+        , m_solution("pressure_poisson_solution", m_poisson.size(), 1)
         , pressure("pressure", 1, dec.cells)
     {
         Kokkos::deep_copy(pressure, 0.0);
@@ -232,13 +247,19 @@ public:
             Field const& force_cochain)
     {
         ProfilingRegion const region("pressure/reconstruction");
-        m_forms.negative_codifferential_one_form(force_cochain, m_r);
-        Field const source = m_rhs, divergence = m_r;
-        Kokkos::parallel_for(
-                "pressure_poisson_rhs",
-                m_dec.cells,
-                KOKKOS_LAMBDA(int i) { source(i, 0) = -divergence(0, i); });
-        similie::solvers::StrongFormulationSolverSettings const settings = m_solver.settings();
+        Field const source = m_rhs;
+        if (m_dec.configuration.feec)
+            m_forms.pressure_load(force_cochain, source);
+        else {
+            m_forms.negative_codifferential_one_form(force_cochain, m_r);
+            Field const divergence = m_r;
+            Kokkos::parallel_for(
+                    "pressure_poisson_rhs",
+                    m_dec.cells,
+                    KOKKOS_LAMBDA(int i) { source(i, 0) = -divergence(0, i); });
+        }
+        similie::solvers::StrongFormulationSolverSettings const settings
+                = m_solver.settings(m_poisson.mixed_system(), m_dec.hodge);
         similie::solvers::StrongFormulationSolverDiagnostics const diagnostics
                 = profiled_poisson_solve(
                         "pressure",
@@ -280,25 +301,37 @@ class VorticityPoissonOperator
     VorticityDEC& m_dec;
     int const m_cells;
     Field m_input, m_output;
+    std::optional<sil::feec::MixedHodgeSystem<2, 3, VorticityDEC, Field::memory_space>> m_mixed;
 
 public:
-    static constexpr bool IS_LINEAR = true;
-    static constexpr bool IS_SYMMETRIC = true;
-    VorticityPoissonOperator(VorticityDEC& dec, int cells)
+    static constexpr bool IS_LINEAR = true, IS_SYMMETRIC = true;
+    VorticityPoissonOperator(VorticityDEC& dec, StructuredGrid const& grid)
         : m_dec(dec)
-        , m_cells(cells)
-        , m_input("poisson_input", 3, cells)
-        , m_output("poisson_output", 3, cells)
+        , m_cells(grid.cells)
     {
+        if (grid.configuration.feec)
+            m_mixed.emplace(dec, 3 * m_cells, 3 * m_cells, m_cells);
+        else {
+            m_input = Field("poisson_input", 3, m_cells);
+            m_output = Field("poisson_output", 3, m_cells);
+        }
+    }
+    auto const& mixed_system() const
+    {
+        return m_mixed;
     }
     std::size_t size() const
     {
-        return 3 * std::size_t(m_cells);
+        return m_mixed ? m_mixed->size() : 3 * std::size_t(m_cells);
     }
     template <class Input, class Output>
     void apply(Kokkos::DefaultExecutionSpace const& exec, Input const& source, Output const& target)
             const
     {
+        if (m_mixed) {
+            m_mixed->apply(exec, source, target);
+            return;
+        }
         Field const input = m_input, output = m_output;
         int const cells = m_cells;
         Kokkos::parallel_for(
@@ -345,7 +378,7 @@ public:
     IncompressibleSolver(StructuredGrid& grid, VorticityDEC& forms)
         : m_grid(grid)
         , m_dec(forms)
-        , m_poisson(m_dec, grid.cells)
+        , m_poisson(m_dec, grid)
         , m_solver(grid.n, 3, grid.h)
         , m_pressure(grid, m_dec)
         , m_physics(1, Reference::viscosity)
@@ -354,9 +387,9 @@ public:
         , m_transport("vorticity_transport", 3, grid.cells)
         , m_transport_one("transport_cochain", 3, grid.cells)
         , m_lap("vorticity_hodge_laplacian", 3, grid.cells)
-        , m_poisson_rhs("vector_poisson_rhs", 3 * grid.cells, 1)
-        , m_poisson_solution("vector_poisson_solution", 3 * grid.cells, 1)
-        , m_derivative_poisson_solution("vector_poisson_derivative_solution", 3 * grid.cells, 1)
+        , m_poisson_rhs("vector_poisson_rhs", m_poisson.size(), 1)
+        , m_poisson_solution("vector_poisson_solution", m_poisson.size(), 1)
+        , m_derivative_poisson_solution("vector_poisson_derivative_solution", m_poisson.size(), 1)
         , m_check("curl_check", 3, grid.cells)
         , velocity("reconstructed_velocity", 3, grid.cells)
         , vorticity("reconstructed_vorticity", 3, grid.cells)
@@ -397,6 +430,7 @@ public:
         // Remove only roundoff-sized harmonic means; a nonzero physical mean
         // vorticity is incompatible with a periodic vector potential.
         Field const rhs = m_poisson_rhs;
+        bool const mixed = m_grid.configuration.feec;
         int const cells = m_grid.cells;
         for (int c = 0; c < 3; ++c) {
             double sum, norm;
@@ -416,9 +450,14 @@ public:
             Kokkos::parallel_for(
                     "mean_zero_vorticity_rhs",
                     cells,
-                    KOKKOS_LAMBDA(int i) { rhs(c * cells + i, 0) = state(c, i) - mean; });
+                    KOKKOS_LAMBDA(int i) {
+                        rhs(mixed ? 3 * i + c : c * cells + i, 0) = state(c, i) - mean;
+                    });
         }
-        similie::solvers::StrongFormulationSolverSettings const settings = m_solver.settings();
+        if (mixed)
+            m_dec.mass<2>(rhs);
+        similie::solvers::StrongFormulationSolverSettings const settings
+                = m_solver.settings(m_poisson.mixed_system(), m_grid.hodge);
         // Monitor solves of dW/dt must not overwrite the state potential history.
         Field const solution = time_derivative ? m_derivative_poisson_solution : m_poisson_solution;
         similie::solvers::StrongFormulationSolverDiagnostics const diagnostics
@@ -440,7 +479,7 @@ public:
                 cells,
                 KOKKOS_LAMBDA(int i) {
                     for (int c = 0; c < 3; ++c)
-                        potential(c, i) = solution(c * cells + i, 0);
+                        potential(c, i) = solution(mixed ? 3 * i + c : c * cells + i, 0);
                 });
         // Fix the remaining harmonic vector-potential freedom explicitly.
         for (int c = 0; c < 3; ++c) {
@@ -456,11 +495,25 @@ public:
                     cells,
                     KOKKOS_LAMBDA(int i) {
                         potential(c, i) -= mean;
-                        solution(c * cells + i, 0) = potential(c, i);
+                        solution(mixed ? 3 * i + c : c * cells + i, 0) = potential(c, i);
                     });
         }
         // Check the actual DEC residual, independently of the Krylov logger.
-        m_dec.positive_laplacian(m_potential, m_check);
+        if (mixed) {
+            // The lower unknown is h delta B. For closed vorticity the
+            // Coulomb constraint gives dB=0, so dU must reproduce W.
+            Field const edges = m_one;
+            double const h = m_grid.h;
+            Kokkos::parallel_for(
+                    "mixed velocity flux",
+                    cells,
+                    KOKKOS_LAMBDA(int i) {
+                        for (int c = 0; c < 3; ++c)
+                            edges(c, i) = solution(3 * cells + 3 * i + c, 0) / h;
+                    });
+            m_dec.derivative_one_form(m_one, m_check);
+        } else
+            m_dec.positive_laplacian(m_potential, m_check);
         Field const check = m_check;
         double residual_norm, rhs_norm;
         Kokkos::parallel_reduce(
@@ -468,7 +521,8 @@ public:
                 cells,
                 KOKKOS_LAMBDA(int i, double& sum) {
                     for (int c = 0; c < 3; ++c) {
-                        double const difference = check(c, i) - rhs(c * cells + i, 0);
+                        double const difference
+                                = check(c, i) - (mixed ? state(c, i) : rhs(c * cells + i, 0));
                         sum += difference * difference;
                     }
                 },
@@ -478,7 +532,7 @@ public:
                 cells,
                 KOKKOS_LAMBDA(int i, double& sum) {
                     for (int c = 0; c < 3; ++c) {
-                        double const value = rhs(c * cells + i, 0);
+                        double const value = mixed ? state(c, i) : rhs(c * cells + i, 0);
                         sum += value * value;
                     }
                 },
@@ -488,7 +542,8 @@ public:
         if (!std::isfinite(last_relative_residual)
             || last_relative_residual > 10 * settings.relative_tolerance)
             throw std::runtime_error("Vector-potential true DEC residual is too large");
-        m_dec.codifferential(m_potential, m_one);
+        if (!mixed)
+            m_dec.codifferential(m_potential, m_one);
         reconstruct_velocity_form(
                 output,
                 time_derivative ? mean_rate : mean_velocity,
@@ -557,7 +612,13 @@ public:
         similie::physics::fluid::IncompressibleNavierStokes const physics = m_physics;
         assemble_transport(state, acceleration);
         m_dec.derivative_one_form(m_transport_one, result);
-        m_dec.positive_laplacian(state, m_lap);
+        if (m_grid.configuration.feec) {
+            // W = dU is closed, hence its viscous flux is delta W and
+            // only d(delta W) contributes. Keep the flux as a one-cochain.
+            m_dec.codifferential(state, m_transport);
+            m_dec.derivative_one_form(m_transport, m_lap);
+        } else
+            m_dec.positive_laplacian(state, m_lap);
         m_dec.reconstruct_two_form(result, m_transport);
         m_dec.reconstruct_two_form(m_lap, m_check);
         Field const lap = m_check, curl = m_transport;

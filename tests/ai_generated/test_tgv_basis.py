@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # AI-GENERATED
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -19,9 +20,9 @@ binary = Path(sys.argv[1]).resolve()
 
 with tempfile.TemporaryDirectory() as work:
 
-    def run(*flags, valid=True):
+    def run(*flags, valid=True, env=None):
         result = subprocess.run(
-            [binary, *flags], cwd=work, capture_output=True, text=True
+            [binary, *flags], cwd=work, env=env, capture_output=True, text=True
         )
         if (result.returncode == 0) != valid:
             raise AssertionError((flags, result.stdout, result.stderr))
@@ -107,7 +108,9 @@ with tempfile.TemporaryDirectory() as work:
             record, hdf = validate_trajectory(path, "incompressible_ideal_hd", 8)
             assert (record["basis"], record["order"]) == (basis, order)
             assert record["formulation"] == formulation
-            if basis != "constant":
+            if formulation == "feec":
+                assert record["laplacian"] == "mixed"
+            elif basis != "constant":
                 assert record["laplacian"] == (
                     "spectral" if basis == "fourier" else "line-stencil"
                 )
@@ -140,7 +143,13 @@ with tempfile.TemporaryDirectory() as work:
                     record, hdf = validate_trajectory(
                         path, "incompressible_ideal_hd", 8
                     )
-                    assert record["laplacian"] in ("direct", "staged")
+                    assert record["laplacian"] == (
+                        "mixed"
+                        if formulation == "feec"
+                        else "staged"
+                        if strategy == "--staged-laplacian"
+                        else "direct"
+                    )
                     with h5py.File(hdf) as data:
                         np.testing.assert_allclose(
                             data["final_state"][:],
@@ -148,6 +157,30 @@ with tempfile.TemporaryDirectory() as work:
                             atol=1e-10,
                             rtol=1e-10,
                         )
+        if basis == "splines":
+            # The preconditioner changes only the Krylov iteration.
+            for method in ("identity", "mass", "graph", "lumped-graph", "triangular"):
+                directory = Path(work) / basis / method
+                run(
+                    *flags,
+                    "--feec",
+                    "--N=8",
+                    "--monitor",
+                    "--no-snapshots",
+                    f"--output-dir={directory}",
+                    "--benchmark_min_time=5x",
+                    env=os.environ
+                    | {
+                        "SIMILIE_FEEC_PRECONDITIONER": method,
+                        "SIMILIE_CHEBYSHEV_ITERATIONS": "4",
+                    },
+                )
+                (path,) = directory.glob("*.performance.json")
+                _, hdf = validate_trajectory(path, "incompressible_ideal_hd", 8)
+                with h5py.File(hdf) as data:
+                    np.testing.assert_allclose(
+                        data["final_state"][:], states["feec"], atol=1e-10, rtol=1e-10
+                    )
         same = np.allclose(
             states["strong-formulation"], states["feec"], atol=1e-10, rtol=1e-10
         )
@@ -169,6 +202,37 @@ with tempfile.TemporaryDirectory() as work:
         run(f"--basis={basis}", "--feec", "--N=8", "--validate")
     for coupling in ("--mhd", "--ehd"):
         run("--feec", "--basis=splines", "--order=3", "--N=8", coupling, "--validate")
+    # EHD exercises scalar electrostatics and vector-potential reconstruction
+    # in the same time step. Validation also checks the pressure solve.
+    ehd = ["--feec", "--basis=splines", "--order=3", "--N=8", "--ehd"]
+    trajectories = []
+    for method in ("graph", "hybrid"):
+        directory = Path(work) / "ehd" / method
+        env = os.environ | {"SIMILIE_FEEC_PRECONDITIONER": method}
+        env.pop("SIMILIE_SOLVER", None)
+        if method == "hybrid":
+            run(*ehd, "--validate", env=env)
+        run(
+            *ehd,
+            "--no-snapshots",
+            f"--output-dir={directory}",
+            "--benchmark_min_time=5x",
+            env=env,
+        )
+        (path,) = directory.glob("*.performance.json")
+        record, hdf = validate_trajectory(path, "incompressible_ideal_ehd", 8)
+        assert record["electric_poisson_iterations"] > 0
+        assert record["reconstruction_iterations"] > 0
+        with h5py.File(hdf) as data:
+            trajectories.append(
+                (
+                    record["final_time"],
+                    data["final_state"][:],
+                    data["final_electromagnetic_state"][:],
+                )
+            )
+    for graph, hybrid in zip(*trajectories):
+        np.testing.assert_allclose(graph, hybrid, atol=1e-10, rtol=1e-10)
     for flag in (
         "--ci-suite --basis=splines",
         "--strong-formulation --feec",

@@ -1328,7 +1328,8 @@ double run_trajectory(benchmark::State* benchmark_state)
                     << (configuration.feec ? "feec" : "strong-formulation") << "\",\"basis\":\""
                     << configuration.basis << "\",\"order\":" << configuration.order
                     << ",\"laplacian\":\""
-                    << (simulation.dec.fused_laplacian()
+                    << (configuration.feec ? "mixed"
+                        : simulation.dec.fused_laplacian()
                                 ? (configuration.basis == "fourier" ? "spectral" : "line-stencil")
                         : configuration.staged_laplacian ? "staged"
                                                          : "direct")

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // AI-GENERATED
 
+#include <limits>
+
 #include <gtest/gtest.h>
 #include <similie/solvers/minimize_strong_formulation_residual.hpp>
 
@@ -158,5 +160,44 @@ TEST(SolverInitialGuess, DenseUpdatesPreserveStridedColumns)
             for (int col = 0; col < columns; ++col)
                 EXPECT_DOUBLE_EQ(result(row, col + 1), 5. * host(row, col));
         }
+    }
+}
+
+TEST(SolverInitialGuess, RejectsUnconvergedAndNonfiniteDiagnostics)
+{
+    using similie::solvers::detail::require_convergence;
+    similie::solvers::StrongFormulationSolverDiagnostics result;
+    result.iterations = 100000;
+    result.final_relative_residual = 0.0177995;
+    EXPECT_THROW(require_convergence(result, 1.e-8, "linear"), std::runtime_error);
+    result.final_relative_residual = 1.e-8;
+    EXPECT_NO_THROW(require_convergence(result, 1.e-8, "linear"));
+    result.converged = false;
+    EXPECT_THROW(require_convergence(result, 1.e-8, "linear"), std::runtime_error);
+    result.converged = true;
+    result.final_relative_residual = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(require_convergence(result, 1.e-8, "nonlinear"), std::runtime_error);
+}
+
+TEST(SolverInitialGuess, IterationLimitFailsStrictSolve)
+{
+    Kokkos::View<double**> rhs("rhs", 8, 1), solution("solution", 8, 1);
+    Kokkos::deep_copy(rhs, 1.);
+    auto options = settings(false);
+    options.max_iterations = 1;
+    auto solve = [&]() {
+        return similie::solvers::minimize_strong_formulation_residual(
+                Kokkos::DefaultExecutionSpace(),
+                DiagonalOperator {},
+                rhs,
+                solution,
+                options);
+    };
+    if (similie::solvers::detail::env_flag_enabled("SIMILIE_REQUIRE_CONVERGENCE")) {
+        EXPECT_THROW(solve(), std::runtime_error);
+        Kokkos::deep_copy(rhs, std::numeric_limits<double>::infinity());
+        EXPECT_THROW(solve(), std::runtime_error);
+    } else {
+        EXPECT_GT(solve().final_relative_residual, options.relative_tolerance);
     }
 }

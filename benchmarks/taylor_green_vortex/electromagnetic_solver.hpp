@@ -95,7 +95,10 @@ public:
                 KOKKOS_LAMBDA(int i) {
                     source(i, 0) = (charge(0, i) - mean) / ElectromagneticReference::permittivity;
                 });
-        similie::solvers::StrongFormulationSolverSettings const settings = m_solver.settings();
+        if (m_configuration.feec)
+            m_dec.mass<0>(source);
+        similie::solvers::StrongFormulationSolverSettings const settings
+                = m_solver.settings(m_poisson.mixed_system(), m_grid.hodge);
         similie::solvers::StrongFormulationSolverDiagnostics const result = profiled_poisson_solve(
                 "electric-potential",
                 Kokkos::DefaultExecutionSpace(),
@@ -126,7 +129,19 @@ public:
                     phi(0, i) -= shift;
                     solution(i, 0) = phi(0, i);
                 });
-        potential_displacement();
+        if (m_configuration.feec) {
+            Field const displacement_cochain = m_d;
+            int const cells = m_grid.cells;
+            double const scale = -m_grid.h * ElectromagneticReference::permittivity;
+            Kokkos::parallel_for(
+                    "mixed electric flux",
+                    cells,
+                    KOKKOS_LAMBDA(int i) {
+                        for (int c = 0; c < 3; ++c)
+                            displacement_cochain(c, i) = scale * solution(cells + 3 * i + c, 0);
+                    });
+        } else
+            potential_displacement();
     }
 
     // State slots: charge, D(one-cochain)[3], B(two-cochain)[3]. Inactive slots stay zero.
@@ -137,7 +152,7 @@ public:
     ElectromagneticSolver(StructuredGrid& grid, VorticityDEC& forms)
         : m_grid(grid)
         , m_dec(forms)
-        , m_poisson(grid)
+        , m_poisson(grid, forms, grid.configuration.coupling == Coupling::EHD)
         , m_solver(grid.n, 1, grid.h)
         , m_configuration(grid.configuration)
         , m_initial("initial_em", 7, grid.cells)
@@ -157,8 +172,8 @@ public:
         , m_motional_edges("motional_edges", 3, grid.cells)
         , m_displacement_edges("displacement_edges", 3, grid.cells)
         , m_magnetic_faces("magnetic_faces", 3, grid.cells)
-        , m_poisson_rhs("electric_poisson_rhs", grid.cells, 1)
-        , m_poisson_solution("electric_poisson_solution", grid.cells, 1)
+        , m_poisson_rhs("electric_poisson_rhs", m_poisson.size(), 1)
+        , m_poisson_solution("electric_poisson_solution", m_poisson.size(), 1)
         , state("em_state", 7, grid.cells)
         , induction("induction", 3, grid.cells)
         , displacement("displacement", 3, grid.cells)

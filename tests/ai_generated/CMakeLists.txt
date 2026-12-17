@@ -25,3 +25,7 @@ endif()
 add_executable(unit_tests_fourier fourier.cpp ../main.cpp)
 target_link_libraries(unit_tests_fourier PRIVATE GTest::gtest sil::sil)
 gtest_discover_tests(unit_tests_fourier DISCOVERY_MODE PRE_TEST)
+
+add_executable(unit_tests_mixed_hodge mixed_hodge.cpp ../main.cpp)
+target_link_libraries(unit_tests_mixed_hodge PRIVATE GTest::gtest sil::feec)
+gtest_discover_tests(unit_tests_mixed_hodge DISCOVERY_MODE PRE_TEST)

@@ -238,6 +238,13 @@ EOF
     | sed -u '/^Info[[:space:]]*: SimiLie -[[:space:]]*$/d' \
     | tee "${log_file}"
 
+# Gmsh can exit successfully after an ONELAB client error. Require a
+# completed solve in this invocation before reading any existing output.
+if ! grep -q 'SimiLie solver diagnostics:' "${log_file}"; then
+    echo "Missing SimiLie inductor solver diagnostics" >&2
+    exit 1
+fi
+
 actual_result_file="${result_file}"
 if [[ ! -f "${actual_result_file}" ]]; then
     if [[ -f "${default_result_file}" ]]; then
