@@ -5,6 +5,7 @@
 #include <numbers>
 
 #include <similie/basis_function/periodic_filter.hpp>
+#include <similie/basis_function/periodic_stencil.hpp>
 
 #include "periodic_form_transfer.hpp"
 
@@ -13,48 +14,79 @@ namespace sil::exterior {
 // edge centres, integrate the interpolant over [-1/2,1/2]. For vertex
 // input integrate over [0,1]. VertexFormProjection and its transpose
 // already supply the half-step shift and cos(angle/2), factored out here.
-PeriodicFormSymbol PeriodicFormSymbol::evaluate(basis_function::Reconstruction basis, double angle)
+namespace {
+struct TransferRows
+{
+    std::vector<double> mean, collocation, projection, observation;
+};
+
+TransferRows transfer_rows(basis_function::Reconstruction basis)
 {
     using Method = basis_function::Reconstruction;
-    double const c = std::cos(angle);
     switch (basis) {
     case Method::Constant:
-        return {1., 1., 1.};
+        return {{1.}, {1.}, {1.}, {1.}};
     case Method::Lagrange1:
     case Method::Spline1:
-        return {(3. + c) / 4., 1., 1.};
+        return {{.75, .25}, {1.}, {1.}, {1.}};
     case Method::Lagrange2:
-        // Centred quadratic mean [1,22,1]/24. Average the two possible
-        // quadratic traces at a half step to preserve reflection symmetry.
-        return {(11. + c) / 12., (7. - c) / 6., (5. - c) / 4.};
-    case Method::Spline3: {
-        // Divide by the periodic cubic collocation symbol [1,4,1]/6.
-        // Integrating a cardinal cubic over one centred cell gives the
-        // quartic weights [1,76,230,76,1]/384.
-        double const collocation = (2. + c) / 3.;
-        return {(230. + 152. * c + 2. * std::cos(2. * angle)) / (384. * collocation),
-                (5. + c) / (6. * collocation),
-                (11. + c) / (12. * collocation)};
+        // Average the two quadratic half-step traces for reflection symmetry.
+        return {{11. / 12., 1. / 12.}, {1.}, {7. / 6., -1. / 6.}, {1.25, -.25}};
+    case Method::Spline3:
+        // The cubic collocation row is [1,4,1]/6. Integrating a cardinal
+        // cubic over a centred cell gives [1,76,230,76,1]/384.
+        return {{230. / 384., 152. / 384., 2. / 384.},
+                {2. / 3., 1. / 3.},
+                {5. / 6., 1. / 6.},
+                {11. / 12., 1. / 12.}};
+    default:
+        throw std::invalid_argument("Unknown periodic polynomial basis");
     }
-    case Method::Fourier: {
+}
+} // namespace
+
+PeriodicFormSymbol PeriodicFormSymbol::evaluate(basis_function::Reconstruction basis, double angle)
+{
+    if (basis == basis_function::Reconstruction::Fourier) {
         double const x = .5 * angle;
         double const mean = x == 0. ? 1. : std::sin(x) / x;
         // The real Nyquist mode vanishes after the half-cell shift.
         double const shift = std::abs(angle) >= std::numbers::pi ? 0. : 1. / std::cos(x);
         return {mean, shift * mean, shift};
     }
-    }
-    throw std::invalid_argument("Unknown periodic basis");
+    TransferRows const rows = transfer_rows(basis);
+    auto evaluate = [angle](std::vector<double> const& row) {
+        double value = 0.;
+        for (std::size_t j = 0; j < row.size(); ++j)
+            value += row[j] * std::cos(j * angle);
+        return value;
+    };
+    double const scale = evaluate(rows.collocation);
+    return {evaluate(rows.mean) / scale,
+            evaluate(rows.projection) / scale,
+            evaluate(rows.observation) / scale};
 }
 
-struct PeriodicFormTransfer::Workspace : basis_function::detail::PeriodicFilter
+struct PeriodicFormTransfer::Workspace
 {
+    int n;
+    std::unique_ptr<basis_function::detail::PeriodicFilter> fourier;
     Kokkos::View<PeriodicFormSymbol*> weights;
-
-    Workspace(int size, basis_function::Reconstruction basis)
-        : PeriodicFilter(size)
-        , weights("periodic form symbols", n)
+    Kokkos::View<double*> buffer;
+    basis_function::detail::PeriodicStencil mean, inverse, projection, observation;
+    Workspace(int size, basis_function::Reconstruction basis) : n(size)
     {
+        if (basis != basis_function::Reconstruction::Fourier) {
+            TransferRows const rows = transfer_rows(basis);
+            buffer = Kokkos::View<double*>("form transfer workspace", n * n * n);
+            mean = {n, rows.mean, rows.collocation};
+            inverse = {n, rows.collocation, rows.mean};
+            projection = {n, rows.projection, rows.collocation};
+            observation = {n, rows.observation, rows.mean};
+            return;
+        }
+        fourier = std::make_unique<basis_function::detail::PeriodicFilter>(n);
+        weights = Kokkos::View<PeriodicFormSymbol*>("periodic form symbols", n);
         auto host = Kokkos::create_mirror_view(weights);
         for (int i = 0; i < n; ++i)
             host(i) = PeriodicFormSymbol::
@@ -80,14 +112,22 @@ void PeriodicFormTransfer::apply(
         bool vertices) const
 {
     Workspace& w = *m_workspace;
-    int const cells = w.mesh.size();
+    int const cells = w.n * w.n * w.n;
     if (size % (components * cells))
         throw std::invalid_argument("Periodic form extent mismatch");
     auto const weights = w.weights;
     auto const integrated = axes;
     for (std::size_t start = 0; start < size; start += components * cells) {
         double* const field = data + start + component;
-        w.apply(
+        if (!w.fourier) {
+            auto const& row = vertices ? (reduce ? w.projection : w.observation)
+                                       : (reduce ? w.mean : w.inverse);
+            for (int d = 0; d < 3; ++d)
+                if (axes[d])
+                    row.apply(field, w.buffer.data(), w.n, d, components);
+            continue;
+        }
+        w.fourier->apply(
                 field,
                 field,
                 components,

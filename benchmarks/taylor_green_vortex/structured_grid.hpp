@@ -10,6 +10,8 @@
 
 #include <ddc/ddc.hpp>
 
+#include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
+#include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
 #include <similie/exterior/exterior.hpp>
 #include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
 #include <similie/feec/periodic_hodge.hpp>
@@ -184,7 +186,19 @@ public:
         return Method::Constant;
     }
     sil::exterior::PeriodicFormTransfer const transfer;
-    sil::feec::PeriodicHodge const hodge;
+    sil::exterior::PeriodicHodge const hodge;
+
+    // Explicit geometry strategies factor the Laplacian into the selected
+    // DEC stencil and a basis correction. Otherwise apply the fused operator.
+    bool fused_laplacian() const
+    {
+        return hodge
+               && !(configuration.staged_laplacian || configuration.staged_codifferential
+                    || configuration.staged_discrete_hodge_star
+                    || configuration.weighted_levi_civita_discrete_hodge_star
+                    || configuration.staged_weighted_levi_civita_discrete_hodge_star
+                    || configuration.levi_civita_continuous_hodge_star);
+    }
     Configuration const configuration;
     int const n, cells;
     double const h;
@@ -217,11 +231,14 @@ public:
         , m_gradient_cochains("velocity_gradient_cochains", 1, 9 * nodes * nodes * nodes)
         , m_gradient_coefficients("velocity_gradient_coefficients", 1, 9 * nodes * nodes * nodes)
         , transfer(nodes, basis_method(selected))
-        , hodge(selected.feec
-                        ? sil::feec::PeriodicHodge(
-                                  2 * std::numbers::pi / nodes,
-                                  sil::feec::periodic_mass_spectrum(nodes, basis_method(selected)))
-                        : sil::feec::PeriodicHodge())
+        , hodge(selected.feec ? sil::feec::periodic_feec_hodge(
+                                        2 * std::numbers::pi / nodes,
+                                        nodes,
+                                        basis_method(selected))
+                              : sil::exterior::periodic_strong_hodge(
+                                        2 * std::numbers::pi / nodes,
+                                        nodes,
+                                        basis_method(selected)))
         , configuration(selected)
         , n(nodes)
         , cells(nodes * nodes * nodes)
@@ -279,7 +296,7 @@ public:
                     sil::exterior::Form(twoform(m_face_pointwise)),
                     geometry);
         }
-        if (!hodge)
+        if (!fused_laplacian())
             m_laplacian = make_scalar_laplacian(
                     configuration,
                     sil::exterior::Cochain(scalar(m_scalar)),
@@ -582,14 +599,18 @@ public:
 
     void laplacian(Field const& input, int component, Field const& output, int out_component)
     {
-        if (hodge)
+        if (fused_laplacian())
             hodge.positive_laplacian(
                     input.data() + component * cells,
                     output.data() + out_component * cells);
-        else
+        else {
             m_laplacian
                     ->apply(sil::exterior::Cochain(scalar(output, out_component)),
                             sil::exterior::Cochain(scalar(input, component)));
+            hodge.correct_laplacian(
+                    input.data() + component * cells,
+                    output.data() + out_component * cells);
+        }
         // exterior uses the positive Hodge Laplacian; viscosity uses its negative.
         Kokkos::parallel_for(
                 "hodge_laplacian_to_diffusion",

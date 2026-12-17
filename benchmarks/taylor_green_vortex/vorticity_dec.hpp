@@ -337,8 +337,10 @@ public:
                 sil::exterior::Cochain(tensor<Vector>(m_one)),
                 sil::exterior::Cochain(tensor<TwoForm>(m_two)));
         if (m_grid.hodge) {
-            m_grid.transfer.transfer<Vector>(tensor<Vector>(m_two_output), false, true);
-            m_grid.hodge.mass<Vector>(m_two_output.data(), true);
+            m_grid.transfer.transfer<
+                    Vector>(tensor<Vector>(m_two_output), !m_grid.configuration.feec, true);
+            if (m_grid.configuration.feec)
+                m_grid.hodge.mass<Vector>(m_two_output.data(), true);
         }
         unpack(m_two_output, output);
     }
@@ -354,7 +356,7 @@ public:
     }
     void positive_laplacian(Field const& input, Field const& output)
     {
-        if (m_grid.hodge) {
+        if (m_grid.fused_laplacian()) {
             for (int c = 0; c < 3; ++c)
                 m_grid.hodge.positive_laplacian(
                         input.data() + c * m_grid.cells,
@@ -374,6 +376,8 @@ public:
         m_laplacian
                 ->apply(sil::exterior::Cochain(tensor<TwoForm>(m_two_output)),
                         sil::exterior::Cochain(tensor<TwoForm>(m_two)));
+        for (int c = 0; c < 3; ++c)
+            m_grid.hodge.correct_laplacian(m_two.data() + c, m_two_output.data() + c, 3);
         unpack(m_two_output, output);
     }
     void negative_codifferential_one_form(Field const& one_cochain, Field const& output)

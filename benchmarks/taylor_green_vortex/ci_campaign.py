@@ -72,8 +72,8 @@ STRATEGIES = (
         "--diagonal-reconstruction",
     ),
 )
-# The periodic FEEC Laplacian is diagonal in Fourier space. Only the
-# general and diagonal geometry maps remain distinct for this suite.
+# Keep the FEEC campaign on the fused Laplacian and compare
+# general and diagonal transfers. Explicit stencil flags also work in FEEC.
 FEEC_STRATEGIES = ((), ("--diagonal-reduction", "--diagonal-reconstruction"))
 VARIANTS = tuple(
     (basis, formulation)
@@ -203,31 +203,24 @@ def initial_energy(n, basis, order, formulation="strong-formulation"):
     a = np.pi / n
     c = np.cos(2 * a)
     projection = np.cos(a)
-    mean = 1.0
-    if basis == "fourier":
-        projection = mean = np.sinc(1 / n)
-    elif basis == "lagrange" and order == 2:
-        projection *= (7 - c) / 6
-        mean = (11 + c) / 12
-    elif basis == "splines" and order == 3:
-        projection *= (5 + c) / (2 * (2 + c))
-        mean = (230 + 152 * c + 2 * np.cos(4 * a)) / (128 * (2 + c))
-    elif basis in ("lagrange", "splines"):
-        mean = (3 + c) / 4
-    amplitude = np.sinc(1 / n) * projection**2
-    if formulation != "feec":
-        return 0.125 * (amplitude / mean) ** 2
-
     # The potential contributes one edge/nodal ratio via the
     # codifferential. The energy pairing contributes edge * nodal**2,
-    # leaving just the cube of the one-dimensional edge mass.
+    # leaving just the cube of the one-dimensional edge factor.
     edge = 1.0
     if basis == "fourier":
-        edge = 1 / mean**2
+        projection = np.sinc(1 / n)
+        edge = 1 / projection ** (2 if formulation == "feec" else 1)
     elif basis == "lagrange" and order == 2:
-        edge = (7 - c) / 6
+        projection *= (7 - c) / 6
+        if formulation == "feec":
+            edge = (7 - c) / 6
     elif basis == "splines" and order == 3:
-        edge = (66 + 52 * c + 2 * np.cos(4 * a)) / (120 * ((2 + c) / 3) ** 2)
+        projection *= (5 + c) / (2 * (2 + c))
+        if formulation == "feec":
+            edge = (66 + 52 * c + 2 * np.cos(4 * a)) / (120 * ((2 + c) / 3) ** 2)
+        else:
+            edge = 0.75 * (3 + c) / (2 + c)
+    amplitude = np.sinc(1 / n) * projection**2
     return 0.125 * amplitude**2 * edge**3
 
 

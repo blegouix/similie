@@ -9,15 +9,13 @@
 #include <vector>
 
 #include <similie/basis_function/periodic_form_basis.hpp>
+#include <similie/exterior/discrete_hodge_star/periodic_hodge_symbol.hpp>
 
 #include "galerkin.hpp"
 
 namespace sil::feec {
 
-struct PeriodicMass
-{
-    double nodal, edge;
-};
+using PeriodicMass = exterior::PeriodicHodgeSymbol;
 
 // A translated test/trial pair contributes to the same diagonal of
 // the global Gram matrix. Assemble one row by relative displacement.
@@ -43,28 +41,17 @@ std::vector<double> periodic_gram_row(Rule const& rule, Lines const& lines, bool
     return row;
 }
 
-// Pair opposite diagonals in the cosine transform of a symmetric row.
-inline double periodic_symbol(std::vector<double> const& row, double angle)
-{
-    double result = 0.;
-    for (std::size_t i = 0; i < row.size(); ++i)
-        result += row[i] * std::cos(angle * i);
-    return result;
-}
-
-inline std::vector<PeriodicMass> periodic_mass_spectrum(
+inline exterior::PeriodicHodgeRows periodic_mass_rows(
         int cells,
         basis_function::Reconstruction method)
 {
     if (cells < 2)
         throw std::invalid_argument("Invalid periodic line size");
-    std::vector<PeriodicMass> mass(cells);
-    int patches = 0;
+    exterior::PeriodicHodgeRows rows;
     basis_function::visit_periodic_form_basis(
             cells,
             method,
             [&](auto const& rule, auto const& trace, auto const& lines) {
-                ++patches;
                 std::vector<double> const nodal = periodic_gram_row(rule, lines, false);
                 std::vector<double> const edge = periodic_gram_row(rule, lines, true);
                 // Both degrees use the same change of coordinates: integrating
@@ -76,23 +63,23 @@ inline std::vector<PeriodicMass> periodic_mass_spectrum(
                     for (int j = 0; j < trace.count(false); ++j)
                         collocation[std::abs(i - j)]
                                 += trace.value(i, false) * trace.value(j, false);
-                for (int k = 0; k <= cells / 2; ++k) {
-                    double const angle = std::numbers::pi * (2. * k / cells);
-                    double const scale = periodic_symbol(collocation, angle);
-                    if (!(scale > 0.))
-                        throw std::invalid_argument("Singular periodic collocation");
-                    mass[k].nodal += periodic_symbol(nodal, angle) / scale;
-                    mass[k].edge += periodic_symbol(edge, angle) / scale;
-                }
+                // Sum equally weighted patches in both numerator and denominator.
+                auto add = [](std::vector<double>& target, std::vector<double> const& row) {
+                    target.resize(row.size());
+                    for (std::size_t i = 0; i < row.size(); ++i)
+                        target[i] += row[i];
+                };
+                add(rows.nodal, nodal);
+                add(rows.edge, edge);
+                add(rows.collocation, collocation);
             });
-    for (int k = 0; k <= cells / 2; ++k) {
-        mass[k].nodal /= patches;
-        mass[k].edge /= patches;
-        if (!(mass[k].nodal > 0. && mass[k].edge > 0.))
-            throw std::invalid_argument("Invalid periodic mass");
-    }
-    for (int k = cells / 2 + 1; k < cells; ++k)
-        mass[k] = mass[cells - k];
-    return mass;
+    return rows;
+}
+
+inline std::vector<PeriodicMass> periodic_mass_spectrum(
+        int cells,
+        basis_function::Reconstruction method)
+{
+    return periodic_mass_rows(cells, method).spectrum(cells);
 }
 } // namespace sil::feec

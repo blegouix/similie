@@ -3,8 +3,11 @@
 // AI-GENERATED
 
 #include <gtest/gtest.h>
+#include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
 #include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
-#include <similie/feec/periodic_mass.hpp>
+#include <similie/feec/periodic_hodge.hpp>
+#include <similie/tensor/metric.hpp>
+#include <similie/tensor/tensor_indices/character.hpp>
 
 namespace {
 using namespace sil::basis_function;
@@ -125,6 +128,99 @@ void check_line()
 
 // Closed-form unit-cell Gram entries provide an independent reference
 // for the assembled spectrum, including wrapped supports and Nyquist.
+TEST(PeriodicStencil, PolynomialHodgeAndTransfers)
+{
+    for (int n : {7, 8, 64}) {
+        int const cells = n * n * n;
+        Kokkos::View<double*> data("input", cells), output("laplacian", cells);
+        auto input = Kokkos::create_mirror(data);
+        auto actual = Kokkos::create_mirror(output);
+        double const angle = 2. * std::numbers::pi * (n / 2) / n;
+        for (int i = 0; i < cells; ++i)
+            input(i) = std::cos(angle * (i / (n * n) + i / n % n + i % n));
+        auto check = [&](auto const& field, double expected) {
+            Kokkos::deep_copy(actual, field);
+            double error = 0.;
+            for (int i = 0; i < cells; ++i)
+                error = std::max(error, std::abs(actual(i) - expected * input(i)));
+            EXPECT_LT(error, 2.e-11);
+        };
+        for (Reconstruction method :
+             {Reconstruction::Lagrange1,
+              Reconstruction::Lagrange2,
+              Reconstruction::Spline1,
+              Reconstruction::Spline3}) {
+            SCOPED_TRACE(n);
+            SCOPED_TRACE(int(method));
+            sil::exterior::PeriodicFormTransfer const transfer(n, method);
+            auto const symbol = sil::exterior::PeriodicFormSymbol::evaluate(method, angle);
+            for (bool vertices : {false, true}) {
+                Kokkos::deep_copy(data, input);
+                transfer.apply(data.data(), cells, 1, 0, {true, true, false}, true, vertices);
+                double const factor = vertices ? symbol.vertex_projection : symbol.mean;
+                check(data, factor * factor);
+                transfer.apply(data.data(), cells, 1, 0, {true, true, false}, false, vertices);
+                check(data,
+                      vertices ? std::pow(factor * symbol.vertex_observation / symbol.mean, 2)
+                               : 1.);
+            }
+            for (bool weak : {false, true}) {
+                SCOPED_TRACE(weak);
+                auto const hodge = weak ? sil::feec::periodic_feec_hodge(1., n, method)
+                                        : sil::exterior::periodic_strong_hodge(1., n, method);
+                auto const mass = hodge.symbol(n / 2);
+                Kokkos::deep_copy(data, input);
+                hodge.positive_laplacian(data.data(), output.data());
+                check(output, 6. * (1. - std::cos(angle)) * mass.edge / mass.nodal);
+                hodge.mass<sil::tensor::Covariant<sil::tensor::ScalarIndex>>(data.data());
+                check(data, std::pow(mass.nodal, 3));
+                hodge.mass<sil::tensor::Covariant<sil::tensor::ScalarIndex>>(data.data(), true);
+                check(data, 1.);
+            }
+        }
+    }
+}
+
+TEST(PeriodicStrong, DualCellAndMidpointSpectra)
+{
+    using sil::exterior::periodic_strong_spectrum;
+    EXPECT_THROW(periodic_strong_spectrum(1, Reconstruction::Constant), std::invalid_argument);
+    for (int n : {7, 8, 32}) {
+        auto const constant = periodic_strong_spectrum(n, Reconstruction::Constant);
+        auto const linear = periodic_strong_spectrum(n, Reconstruction::Lagrange1);
+        auto const spline = periodic_strong_spectrum(n, Reconstruction::Spline1);
+        auto const quadratic = periodic_strong_spectrum(n, Reconstruction::Lagrange2);
+        auto const cubic = periodic_strong_spectrum(n, Reconstruction::Spline3);
+        auto const fourier = periodic_strong_spectrum(n, Reconstruction::Fourier);
+        auto const mass = sil::feec::periodic_mass_spectrum(n, Reconstruction::Fourier);
+        for (int k = 0; k < n; ++k) {
+            SCOPED_TRACE(n);
+            SCOPED_TRACE(k);
+            double const a = 2. * std::numbers::pi * std::min(k, n - k) / n;
+            double const c = std::cos(a);
+            EXPECT_EQ(constant[k].edge, 1.);
+            EXPECT_EQ(constant[k].nodal, 1.);
+            for (auto const& line : {linear[k], spline[k]}) {
+                EXPECT_NEAR(line.nodal, (3. + c) / 4., 1.e-12);
+                EXPECT_NEAR(line.edge, 1., 1.e-12);
+            }
+            EXPECT_NEAR(quadratic[k].nodal, (10. + 3. * c - c * c) / 12., 1.e-12);
+            EXPECT_NEAR(quadratic[k].edge, 1., 1.e-12);
+            EXPECT_NEAR(
+                    cubic[k].nodal,
+                    (230. + 152. * c + 2. * std::cos(2. * a)) / (128. * (2. + c)),
+                    1.e-12);
+            EXPECT_NEAR(cubic[k].edge, .75 * (3. + c) / (2. + c), 1.e-12);
+            double const mean = k ? 2. * std::sin(.5 * a) / a : 1.;
+            EXPECT_NEAR(fourier[k].nodal, mean, 1.e-12);
+            EXPECT_NEAR(fourier[k].edge, 1. / mean, 1.e-12);
+            double const ratio = fourier[k].edge / fourier[k].nodal;
+            EXPECT_NEAR(ratio, mass[k].edge / mass[k].nodal, 1.e-12);
+            EXPECT_NEAR(4. * std::pow(std::sin(.5 * a), 2) * ratio, a * a, 1.e-12);
+        }
+    }
+}
+
 TEST(PeriodicFEEC, NodalAndEdgeSpectra)
 {
     for (int n : {7, 8, 32}) {

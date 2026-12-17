@@ -27,6 +27,27 @@ with tempfile.TemporaryDirectory() as work:
             raise AssertionError((flags, result.stdout, result.stderr))
         return result.stdout
 
+    # On an odd grid there is no real Nyquist mode. Fourier projection
+    # then agrees with the inverse-mass-weighted transpose of observation,
+    # including in the nonlinear vertex product.
+    odd = []
+    for formulation in ("strong-formulation", "feec"):
+        directory = Path(work) / "odd" / formulation
+        run(
+            "--basis=fourier",
+            f"--{formulation}",
+            "--N=9",
+            "--no-snapshots",
+            f"--output-dir={directory}",
+            "--benchmark_min_time=5x",
+        )
+        (path,) = directory.glob("*.performance.json")
+        record, hdf = validate_trajectory(path, "incompressible_ideal_hd", 9)
+        with h5py.File(hdf) as data:
+            odd.append((record["final_time"], data["final_state"][:]))
+    for strong, weak in zip(*odd):
+        np.testing.assert_allclose(strong, weak, atol=1e-10, rtol=1e-10)
+
     for reference, count in ((False, 41), (True, 8)):
         flags = ["--ci-suite", "--benchmark_list_tests"]
         if reference:
@@ -82,6 +103,10 @@ with tempfile.TemporaryDirectory() as work:
             record, hdf = validate_trajectory(path, "incompressible_ideal_hd", 8)
             assert (record["basis"], record["order"]) == (basis, order)
             assert record["formulation"] == formulation
+            if basis != "constant":
+                assert record["laplacian"] == (
+                    "spectral" if basis == "fourier" else "line-stencil"
+                )
             with h5py.File(hdf) as data:
                 states[formulation] = data["final_state"][:]
                 if formulation == "feec":
@@ -91,6 +116,34 @@ with tempfile.TemporaryDirectory() as work:
                     np.testing.assert_allclose(
                         monitors[:, 3], monitors[:, 5], atol=1e-10, rtol=0
                     )
+            if basis == "splines":
+                for strategy in (
+                    "--staged-weighted-levi-civita-discrete-hodge-star",
+                    "--staged-laplacian",
+                ):
+                    staged = directory / strategy
+                    run(
+                        *flags,
+                        f"--{formulation}",
+                        strategy,
+                        "--N=8",
+                        "--monitor",
+                        "--no-snapshots",
+                        f"--output-dir={staged}",
+                        "--benchmark_min_time=5x",
+                    )
+                    (path,) = staged.glob("*.performance.json")
+                    record, hdf = validate_trajectory(
+                        path, "incompressible_ideal_hd", 8
+                    )
+                    assert record["laplacian"] in ("direct", "staged")
+                    with h5py.File(hdf) as data:
+                        np.testing.assert_allclose(
+                            data["final_state"][:],
+                            states[formulation],
+                            atol=1e-10,
+                            rtol=1e-10,
+                        )
         same = np.allclose(
             states["strong-formulation"], states["feec"], atol=1e-10, rtol=1e-10
         )
@@ -115,7 +168,6 @@ with tempfile.TemporaryDirectory() as work:
     for flag in (
         "--ci-suite --basis=splines",
         "--strong-formulation --feec",
-        "--feec --basis=fourier --staged-laplacian",
         "--basis=unknown",
         "--order=0",
         "--basis=lagrange --order=3",

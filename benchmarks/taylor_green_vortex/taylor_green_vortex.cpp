@@ -889,16 +889,14 @@ void validate()
     double const symbol = 2 * std::sin(simulation.dec.h / 2) / simulation.dec.h;
     auto const transfer = sil::exterior::PeriodicFormSymbol::
             evaluate(StructuredGrid::basis_method(configuration), simulation.dec.h);
-    sil::feec::PeriodicMass const mass = simulation.dec.hodge.symbol(1);
+    sil::exterior::PeriodicHodgeSymbol const mass = simulation.dec.hodge.symbol(1);
     double const ratio = mass.edge / mass.nodal;
     double const projection_norm
             = std::pow(std::cos(simulation.dec.h / 2) * transfer.vertex_projection, 4) * ratio
               * ratio;
     double const mean = transfer.mean;
-    double const velocity_norm
-            = configuration.feec ? mass.nodal * mass.nodal * mass.edge : 1. / (mean * mean);
-    double const curl_norm
-            = configuration.feec ? mass.nodal * mass.edge * mass.edge : std::pow(mean, -4);
+    double const velocity_norm = mass.nodal * mass.nodal * mass.edge;
+    double const curl_norm = mass.nodal * mass.edge * mass.edge;
     double const expected = physics == Physics::Incompressible
                                     ? 0.125 * symbol * symbol * projection_norm * velocity_norm
                                     : 0.125;
@@ -1330,7 +1328,8 @@ double run_trajectory(benchmark::State* benchmark_state)
                     << (configuration.feec ? "feec" : "strong-formulation") << "\",\"basis\":\""
                     << configuration.basis << "\",\"order\":" << configuration.order
                     << ",\"laplacian\":\""
-                    << (simulation.dec.hodge             ? "spectral"
+                    << (simulation.dec.fused_laplacian()
+                                ? (configuration.basis == "fourier" ? "spectral" : "line-stencil")
                         : configuration.staged_laplacian ? "staged"
                                                          : "direct")
                     << "\",\"staging\":\"" << configuration.staging_name() << "\",\"operators\":\""
@@ -1551,7 +1550,7 @@ int main(int argc, char** argv)
                                  "the selected physics. Use --benchmark_filter to select cases, "
                                  "or add --reference-suite for HD validation.\n"
                                  "Suites: --strategy-suite (seven strong or two FEEC strategies); "
-                                 "--reference-suite (staged weighted strong or spectral FEEC "
+                                 "--reference-suite (staged weighted strong or fused FEEC "
                                  "at N=64,128).\n"
                                  "Staging: --staged-laplacian --staged-codifferential "
                                  "--staged-discrete-hodge-star "
@@ -1590,15 +1589,6 @@ int main(int argc, char** argv)
             throw std::runtime_error(
                     "--ci-suite selects discretizations and strategies automatically. Use "
                     "--benchmark_filter or --reference-suite.");
-        if (configuration.feec && configuration.basis != "constant"
-            && (configuration.staged_laplacian || configuration.staged_codifferential
-                || configuration.staged_discrete_hodge_star
-                || configuration.weighted_levi_civita_discrete_hodge_star
-                || configuration.staged_weighted_levi_civita_discrete_hodge_star
-                || configuration.levi_civita_continuous_hodge_star))
-            throw std::runtime_error(
-                    "The spectral FEEC Laplacian does not use geometric Hodge or Laplacian "
-                    "strategy flags");
         if (reference_run && (configuration.coupling != Coupling::HD || verify))
             throw std::runtime_error(
                     "--reference requires HD and cannot be combined with --validate");
