@@ -1262,10 +1262,11 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
     // evaluated residual. Acceptance still uses the configured tolerance.
     double const stopping_tolerance
             = strict ? 0.5 * settings.relative_tolerance : settings.relative_tolerance;
-    auto residual_criterion = gko::stop::ResidualNorm<double>::build()
-                                      .with_reduction_factor(stopping_tolerance)
-                                      .with_baseline(gko::stop::mode::rhs_norm)
-                                      .on(gko_exec);
+    std::shared_ptr<gko::stop::CriterionFactory const> residual_criterion
+            = gko::stop::ResidualNorm<double>::build()
+                      .with_reduction_factor(stopping_tolerance)
+                      .with_baseline(gko::stop::mode::rhs_norm)
+                      .on(gko_exec);
     auto iterations_criterion
             = gko::stop::Iteration::build().with_max_iters(settings.max_iterations).on(gko_exec);
     std::unique_ptr<gko::LinOpFactory> solver_factory;
@@ -1340,9 +1341,7 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
     } else {
         solver_factory = gko::solver::Cg<double>::build()
                                  .with_generated_preconditioner(preconditioner)
-                                 .with_criteria(
-                                         std::move(residual_criterion),
-                                         std::move(iterations_criterion))
+                                 .with_criteria(residual_criterion, std::move(iterations_criterion))
                                  .on(gko_exec);
     }
     auto const solver_factory_end = std::chrono::steady_clock::now();
@@ -1503,11 +1502,45 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
         Kokkos::View<double**, memory_space>
                 residual("similie_final_residual", rhs.extent(0), rhs.extent(1));
         auto residual_gko = to_gko_dense(gko_exec, residual);
-        system_matrix->apply(solution_gko.dense, residual_gko.dense);
-        gko_exec->synchronize();
-        copy_back_from_gko_dense_bridge(residual, residual_gko);
-        axpy_inplace(exec_space, residual, -1.0, rhs);
-        diagnostics.final_residual_l2 = residual_norm_l2(exec_space, residual);
+        auto true_residual = [&] {
+            system_matrix->apply(solution_gko.dense, residual_gko.dense);
+            gko_exec->synchronize();
+            copy_back_from_gko_dense_bridge(residual, residual_gko);
+            axpy_inplace(exec_space, residual, -1.0, rhs);
+            return residual_norm_l2(exec_space, residual);
+        };
+        diagnostics.final_residual_l2 = true_residual();
+        // CG's recursive residual can drift away from b-Ax on ill-conditioned
+        // systems. Restart once from x to rebuild it, keeping the original
+        // operator, preconditioner, RHS normalization and iteration budget.
+        if (strict && method == KrylovMethod::Cg && diagnostics.converged
+            && diagnostics.iterations < settings.max_iterations
+            && std::isfinite(diagnostics.final_residual_l2)
+            && diagnostics.final_residual_l2
+                       > settings.relative_tolerance * diagnostics.rhs_norm_l2) {
+            auto const start = std::chrono::steady_clock::now();
+            auto remaining
+                    = gko::stop::Iteration::build()
+                              .with_max_iters(settings.max_iterations - diagnostics.iterations)
+                              .on(gko_exec);
+            solver = gko::solver::Cg<double>::build()
+                             .with_generated_preconditioner(preconditioner)
+                             .with_criteria(residual_criterion, std::move(remaining))
+                             .on(gko_exec)
+                             ->generate(system_matrix);
+            auto const restart_log = std::shared_ptr<gko::log::Convergence<double>>(
+                    gko::log::Convergence<double>::create().release());
+            solver->add_logger(restart_log);
+            solver->apply(rhs_gko.dense, solution_gko.dense);
+            gko_exec->synchronize();
+            copy_back_from_gko_dense_bridge(solution, solution_gko);
+            diagnostics.duration
+                    += std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+                               .count();
+            diagnostics.iterations += static_cast<unsigned int>(restart_log->get_num_iterations());
+            diagnostics.converged = restart_log->has_converged();
+            diagnostics.final_residual_l2 = true_residual();
+        }
     }
     diagnostics.final_relative_residual
             = diagnostics.rhs_norm_l2 == 0.0
