@@ -252,7 +252,7 @@ public:
                 });
     }
     // Reconstruct geometry-dependent fields, then evaluate exchange and all EM rates.
-    void evaluate(Field const& velocity)
+    void evaluate(Field const& velocity, IncompressibleSolver const* fluid)
     {
         ProfilingRegion const region("electromagnetic/evaluate");
         std::chrono::steady_clock::time_point const started = std::chrono::steady_clock::now();
@@ -288,59 +288,71 @@ public:
             Kokkos::deep_copy(ampere, 0.0);
         Field const j = m_j, e = m_e, motion = m_motional, work = m_edges;
         Field const bn = induction, dn = displacement;
-        // Evaluate sector laws on reconstructed coefficient fields.
-        Kokkos::parallel_for(
-                "electromagnetic_transport",
-                m_grid.cells,
-                KOKKOS_LAMBDA(int i) {
-                    sil::exterior::Form<std::array<double, 3>> const
-                            u {velocity(0, i), velocity(1, i), velocity(2, i)};
-                    sil::exterior::Form<std::array<double, 3>> const
-                            magnetic {bn(0, i), bn(1, i), bn(2, i)};
-                    similie::physics::magnetodynamics::Magnetodynamics const magnetic_model(
-                            ElectromagneticReference::permeability);
-                    similie::physics::electromagnetism::Electromagnetism const maxwell_model(
-                            ElectromagneticReference::permittivity,
-                            ElectromagneticReference::permeability);
-                    similie::physics::electrodynamics::Electrodynamics const electric_model(
-                            ElectromagneticReference::permittivity);
-                    sil::exterior::Form<std::array<double, 3>> const motional
-                            = coupling == Coupling::MHD
-                                      ? magnetic_model.ohm_electric_field(u, magnetic, {})
-                                      : maxwell_model.rest_frame_electric_field(u, {}, magnetic);
-                    sil::exterior::Form<std::array<double, 3>> const advected
-                            = electric_model
-                                      .current(sil::exterior::Form<double>(charge(0, i)), u, {});
-                    for (int a = 0; a < 3; ++a) {
-                        motion(a, i) = motional[a];
-                        work(a, i) = advected[a];
-                    }
-                });
-        // Material laws receive pointwise fields; reduce only their results.
-        Kokkos::deep_copy(m_motional_edges, motion);
         if (coupling == Coupling::MHD) {
+            // B_t = -L_u B - d(eta J). The ideal electric field is i_u B.
+            // Compressible velocity comes from primitive variables at vertices.
+            if (!fluid)
+                m_dec.project_one_form(velocity, work, false);
+            m_dec.lie_derivative_closed(
+                    fluid ? fluid->velocity_cochain() : work,
+                    b,
+                    m_curl,
+                    e,
+                    fluid ? fluid->mean_velocity : std::array<double, 3> {});
             Kokkos::deep_copy(j, ampere);
-            m_dec.reconstruct_one_form(j, current, FormSampling::Vertex);
-            Field const current_value = current;
+            if (resistive) {
+                // Evaluate the material law on reconstructed forms and use
+                // the same resistive one-cochain for work and Faraday.
+                m_dec.reconstruct_one_form(j, motion);
+                Kokkos::parallel_for(
+                        "mhd_resistive_field",
+                        m_grid.cells,
+                        KOKKOS_LAMBDA(int i) {
+                            similie::physics::magnetodynamics::ResistiveMagnetodynamics const
+                                    model(ElectromagneticReference::permeability,
+                                          ElectromagneticReference::magnetic_resistivity);
+                            sil::exterior::Form<std::array<double, 3>> const conduction
+                                    = model.ohm_electric_field(
+                                            {},
+                                            {},
+                                            {motion(0, i), motion(1, i), motion(2, i)});
+                            for (int a = 0; a < 3; ++a)
+                                motion(a, i) = conduction[a];
+                        });
+                m_dec.reduce_one_form(motion, work);
+                KokkosBlas::axpby(1., work, 1., e);
+                m_dec.derivative_one_form(work, m_motional_edges);
+                KokkosBlas::axpby(1., m_motional_edges, 1., m_curl);
+            }
+        } else {
+            // Evaluate sector laws on reconstructed coefficient fields.
             Kokkos::parallel_for(
-                    "mhd_ohm_law",
+                    "electromagnetic_transport",
                     m_grid.cells,
                     KOKKOS_LAMBDA(int i) {
-                        similie::physics::magnetodynamics::ResistiveMagnetodynamics const
-                                model(ElectromagneticReference::permeability,
-                                      ElectromagneticReference::magnetic_resistivity);
-                        sil::exterior::Form<std::array<double, 3>> const conduction
-                                = model.ohm_electric_field(
-                                        {},
-                                        {},
-                                        {current_value(0, i),
-                                         current_value(1, i),
-                                         current_value(2, i)});
-                        for (int a = 0; a < 3; ++a)
-                            work(a, i) = motion(a, i) + (resistive ? conduction[a] : 0.0);
+                        sil::exterior::Form<std::array<double, 3>> const
+                                u {velocity(0, i), velocity(1, i), velocity(2, i)};
+                        sil::exterior::Form<std::array<double, 3>> const
+                                magnetic {bn(0, i), bn(1, i), bn(2, i)};
+                        similie::physics::electromagnetism::Electromagnetism const maxwell_model(
+                                ElectromagneticReference::permittivity,
+                                ElectromagneticReference::permeability);
+                        similie::physics::electrodynamics::Electrodynamics const electric_model(
+                                ElectromagneticReference::permittivity);
+                        sil::exterior::Form<std::array<double, 3>> const motional
+                                = maxwell_model.rest_frame_electric_field(u, {}, magnetic);
+                        sil::exterior::Form<std::array<double, 3>> const advected
+                                = electric_model.current(
+                                        sil::exterior::Form<double>(charge(0, i)),
+                                        u,
+                                        {});
+                        for (int a = 0; a < 3; ++a) {
+                            motion(a, i) = motional[a];
+                            work(a, i) = advected[a];
+                        }
                     });
-            m_dec.project_one_form(work, e);
-        } else {
+            // Material laws receive pointwise fields; reduce only their results.
+            Kokkos::deep_copy(m_motional_edges, motion);
             // E=D/epsilon is a linear map on the same edges. Retain all
             // modes (including Nyquist) for Faraday and electric work.
             m_dec.reconstruct_one_form(d, m_displacement_edges);
@@ -430,9 +442,11 @@ public:
         }
         {
             ProfilingRegion const equation_region("equation/faraday");
-            if (magnetic())
+            // Full Maxwell evolves D independently. Its electric field
+            // cannot be inferred from transport of the magnetic flux.
+            if (coupling == Coupling::FMHD)
                 m_dec.derivative_one_form(e, m_curl);
-            else
+            else if (coupling == Coupling::EHD)
                 Kokkos::deep_copy(m_curl, 0.0);
         }
         ProfilingRegion assembly_region("shared-electromagnetic-assembly");

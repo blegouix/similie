@@ -313,7 +313,8 @@ public:
                 sil::exterior::Cochain(vector(m_oneform)),
                 sil::exterior::Cochain(metric()),
                 geometry,
-                sil::tensor::PeriodicExtrapolationRule {});
+                sil::tensor::PeriodicExtrapolationRule {},
+                sil::exterior::StencilVariation::TranslationInvariant);
     }
     // An extended device lambda must also be enclosed by an addressable function.
     void initialize_geometry()

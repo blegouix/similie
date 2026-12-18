@@ -28,9 +28,8 @@ with tempfile.TemporaryDirectory() as work:
             raise AssertionError((flags, result.stdout, result.stderr))
         return result.stdout
 
-    # On an odd grid there is no real Nyquist mode. Fourier projection
-    # then agrees with the inverse-mass-weighted transpose of observation,
-    # including in the nonlinear vertex product.
+    # On an odd grid there is no real Nyquist mode. The two Fourier
+    # codifferentials coincide, as does the projected nonlinear product.
     odd = []
     for formulation in ("strong-formulation", "feec"):
         directory = Path(work) / "odd" / formulation
@@ -48,6 +47,32 @@ with tempfile.TemporaryDirectory() as work:
             odd.append((record["final_time"], data["final_state"][:]))
     for strong, weak in zip(*odd):
         np.testing.assert_allclose(strong, weak, atol=1e-10, rtol=1e-10)
+
+    # Export at every reference target must preserve the state, the
+    # monitored RHS used by stage zero and the elliptic reconstruction.
+    histories = []
+    for snapshots in (True, False):
+        directory = Path(work) / f"reference-{snapshots}"
+        run(
+            "--basis=splines",
+            "--order=3",
+            "--feec",
+            "--N=8",
+            "--reference",
+            "--reference-final-time=0.07",
+            f"--output-dir={directory}",
+            *([] if snapshots else ["--no-snapshots"]),
+        )
+        (path,) = directory.glob("*.h5")
+        with h5py.File(path) as data:
+            histories.append((data["final_state"][:], data["monitors"][:, :6]))
+            if snapshots:
+                for index, time in enumerate((0, 0.033, 0.066, 0.07)):
+                    group = data[f"snapshot_{index}"]
+                    np.testing.assert_allclose(group["time"][()], time)
+                    assert np.isfinite(group["pressure"][:]).all()
+    for exported, unexported in zip(*histories):
+        np.testing.assert_allclose(exported, unexported, atol=1e-10, rtol=1e-10)
 
     for reference, count in ((False, 26), (True, 8)):
         flags = ["--ci-suite", "--benchmark_list_tests"]
@@ -73,6 +98,19 @@ with tempfile.TemporaryDirectory() as work:
         "--ci-suite", "--benchmark_list_tests", "--benchmark_filter=/splines-3-feec/"
     )
     assert filtered.count("/N64/") == filtered.count("/N128/") == 1, filtered
+    # Independent periodic mode calculation at N=8 after five SSPRK3 steps.
+    # Invert the linear DEC symbols mode by mode, evaluate the product at
+    # the integration points and apply the transpose and inverse Gram.
+    # Check kinetic energy and its negative derivative, including the
+    # projection error in the strong discrete Hodge pairing.
+    histories_at_five = {
+        ("lagrange", "strong-formulation"): (0.10344186469505, 0.001423306374177),
+        ("lagrange", "feec"): (0.12015079052517, 0.000524081383913),
+        ("splines", "strong-formulation"): (0.11453876501765, 0.001114657755788),
+        ("splines", "feec"): (0.12362667229940, 0.000540508062331),
+        ("fourier", "strong-formulation"): (0.11391080740625, 0.002255095978738),
+        ("fourier", "feec"): (0.12440477931327, 0.000542359528789),
+    }
     for basis, order in (
         ("constant", 1),
         ("lagrange", 2),
@@ -116,8 +154,15 @@ with tempfile.TemporaryDirectory() as work:
                 )
             with h5py.File(hdf) as data:
                 states[formulation] = data["final_state"][:]
+                if basis != "constant":
+                    np.testing.assert_allclose(
+                        data["monitors"][-1, [1, 3]],
+                        histories_at_five[basis, formulation],
+                        atol=1e-10,
+                        rtol=0,
+                    )
                 if formulation == "feec":
-                    # The weak interior product does no work. In periodic
+                    # The integrated interior product does no work. In periodic
                     # unforced flow only viscosity dissipates kinetic energy.
                     monitors = data["monitors"][:]
                     np.testing.assert_allclose(
@@ -184,7 +229,9 @@ with tempfile.TemporaryDirectory() as work:
         same = np.allclose(
             states["strong-formulation"], states["feec"], atol=1e-10, rtol=1e-10
         )
-        assert same == (basis == "constant"), basis
+        # Fourier projection now includes the real Nyquist pair in both
+        # formulations. Their mass ratios in the codifferential agree.
+        assert same == (basis in ("constant", "fourier")), basis
         cases = run(
             *flags, "--feec", "--N=64", "--strategy-suite", "--benchmark_list_tests"
         )
@@ -200,6 +247,28 @@ with tempfile.TemporaryDirectory() as work:
             run(*flags, "--feec", "--N=8", "--fmhd", "--resistive", "--validate")
     for basis in ("lagrange", "splines"):
         run(f"--basis={basis}", "--feec", "--N=8", "--validate")
+    # Both velocity representations drive magnetic Lie transport. Resistive
+    # runs also check closure and power exchange with the additional d(eta J).
+    for fluid in ("--incompressible", "--compressible"):
+        run(
+            "--basis=lagrange",
+            "--order=2",
+            "--N=8",
+            fluid,
+            "--mhd",
+            "--resistive",
+            "--validate",
+        )
+        run(
+            "--feec",
+            "--basis=splines",
+            "--order=3",
+            "--N=8",
+            fluid,
+            "--mhd",
+            "--resistive",
+            "--validate",
+        )
     for coupling in ("--mhd", "--ehd"):
         run("--feec", "--basis=splines", "--order=3", "--N=8", coupling, "--validate")
     # EHD exercises scalar electrostatics and vector-potential reconstruction

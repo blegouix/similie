@@ -577,7 +577,7 @@ def validate_reference_comparisons(
 
 
 def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
-    """Compare against periodic cell averages centered at the simulation nodes."""
+    """Compare pointwise norms at common nodes, retaining the historical cell-average diagnostic."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -633,13 +633,23 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
             weight = min(0.5, stride / 2 - offset) - max(-0.5, -stride / 2 - offset)
             averaged += weight * np.roll(filtered, offset, axis=axis)
         filtered = averaged / stride
-    expected = filtered[::stride, ::stride]
+    cell_average = filtered[::stride, ::stride]
+    # The workshop reader and the exported vertex fields both sample
+    # [-pi, pi) at integer grid indices. Match those coordinates exactly.
+    expected = reference[::stride, ::stride]
     difference = simulation - expected
     metrics = {
         "source": REFERENCE_URL,
         "file": REFERENCE_SLICE,
         "time": 8,
         "plane": "x/L=-pi",
+        "reference_sampling": "coincident periodic nodes",
+        "cell_average_relative_l2_error": float(
+            np.linalg.norm(simulation - cell_average) / np.linalg.norm(cell_average)
+        ),
+        "cell_average_max_absolute_error": float(
+            np.max(np.abs(simulation - cell_average))
+        ),
         "reference_filter": {
             "method": "periodic centered cell average (piecewise bilinear reference)",
             "width": float(2 * np.pi / n),
@@ -655,7 +665,7 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
         "rms_absolute_error": float(np.sqrt(np.mean(difference**2))),
     }
     if tolerance is not None:
-        metrics["passed"] = metrics["relative_l2_error"] <= tolerance
+        metrics["passed"] = metrics["relative_l2_error"] < tolerance
     np.savetxt(
         hdf.with_suffix(".vorticity-comparison.csv"),
         np.column_stack(
@@ -665,10 +675,11 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
                 simulation.ravel(),
                 expected.ravel(),
                 difference.ravel(),
+                cell_average.ravel(),
             )
         ),
         delimiter=",",
-        header="y,z,simulation_vorticity_norm,filtered_reference_vorticity_norm,error",
+        header="y,z,simulation_vorticity_norm,reference_vorticity_norm,error,filtered_reference_vorticity_norm",
         comments="",
     )
     hdf.with_suffix(".vorticity-comparison.json").write_text(
@@ -677,7 +688,7 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
     figure, axes = plt.subplots(1, 3, figsize=(15, 4), constrained_layout=True)
     maximum = max(float(expected.max()), float(simulation.max()))
     for axis, grid, norm, label in (
-        (axes[0], coordinates, expected, f"UCL 512³, cell-filtered to N={n}"),
+        (axes[0], coordinates, expected, f"UCL 512³, sampled at N={n}"),
         (axes[1], coordinates, simulation, f"SimiLie N={n}"),
     ):
         image = axis.pcolormesh(
@@ -710,7 +721,7 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
     figure.savefig(hdf.with_suffix(".vorticity-comparison.png"), dpi=160)
     plt.close(figure)
     print(
-        f"Vorticity slice comparison {hdf.stem}: relative_L2_error={metrics['relative_l2_error']:.6g}, max_absolute_error={metrics['max_absolute_error']:.6g}"
+        f"Vorticity slice comparison {hdf.stem}: relative_L2_error={metrics['relative_l2_error']:.6g}, historical_cell_average_L2_error={metrics['cell_average_relative_l2_error']:.6g}, max_absolute_error={metrics['max_absolute_error']:.6g}"
     )
     return metrics
 
@@ -776,8 +787,12 @@ def write_report(output, phase, entries, error=None):
         for path in sorted(output.glob("*/N*/*.vorticity-comparison.json")):
             metric = json.loads(path.read_text())
             lines.append(
-                f"| {path.parent.parent.name} | {path.parent.name[1:]} | vorticity norm at t=8, x/L=-pi | {metric['relative_l2_error']:.3%} | {metric['max_absolute_error']:.6g} |"
+                f"| {path.parent.parent.name} | {path.parent.name[1:]} | nodal vorticity norm at t=8, x/L=-pi | {metric['relative_l2_error']:.3%} | {metric['max_absolute_error']:.6g} |"
             )
+            if "cell_average_relative_l2_error" in metric:
+                lines.append(
+                    f"| {path.parent.parent.name} | {path.parent.name[1:]} | vorticity vs cell-averaged reference (historical, diagnostic only) | {metric['cell_average_relative_l2_error']:.3%} | {metric['cell_average_max_absolute_error']:.6g} |"
+                )
     if error:
         lines.extend(("", f"**FAILED:** {error}"))
     (output / "report.md").write_text("\n".join(lines) + "\n")

@@ -172,7 +172,8 @@ class SelectedLaplacian final : public LaplacianOperator<Tensor>
                     metric,
                     position,
                     sil::tensor::PeriodicExtrapolationRule {},
-                    sil::tensor::PeriodicExtrapolationRule {});
+                    sil::tensor::PeriodicExtrapolationRule {},
+                    sil::exterior::StencilVariation::TranslationInvariant);
         else
             return Operation(Kokkos::DefaultExecutionSpace(), output, input, metric, position);
     }

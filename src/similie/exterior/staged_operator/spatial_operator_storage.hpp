@@ -50,7 +50,8 @@ public:
             Tensor const& input,
             Metric const& metric,
             Position const& position,
-            Rules const& rules = {})
+            Rules const& rules = {},
+            StencilVariation variation = StencilVariation::Spatial)
     {
         LinearSpatialOperatorStorage result;
         result.m_stencils = cache_stencils<
@@ -58,7 +59,7 @@ public:
                 Index,
                 Source,
                 Target,
-                Radius>(exec, input, Operator::geometry(exec, metric, position), rules);
+                Radius>(exec, input, Operator::geometry(exec, metric, position), variation, rules);
         return result;
     }
 
@@ -86,7 +87,8 @@ public:
             Metric const& metric,
             Position const& position,
             Primal const& primal = {},
-            Dual const& dual = {})
+            Dual const& dual = {},
+            StencilVariation variation = StencilVariation::Spatial)
     {
         if constexpr (EqualDomains) {
             if (input.non_indices_domain() != output.non_indices_domain())
@@ -94,12 +96,13 @@ public:
                         "Staged operator requires equal input/output spatial domains");
         }
         LinearSpatialOperatorStorage result;
-        result.m_stencils = cache_stencils<
-                Operator,
-                Index,
-                Source,
-                Target,
-                Radius>(exec, input, Operator::geometry(exec, metric, position), primal, dual);
+        result.m_stencils = cache_stencils<Operator, Index, Source, Target, Radius>(
+                exec,
+                input,
+                Operator::geometry(exec, metric, position),
+                variation,
+                primal,
+                dual);
         return result;
     }
 

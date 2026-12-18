@@ -7,7 +7,9 @@
 #include <cmath>
 #include <tuple>
 
+#include <similie/exterior/interior_product/periodic_form_composition.hpp>
 #include <similie/exterior/interior_product/staged_vertex_form_composition.hpp>
+#include <similie/exterior/lie_derivative/lie_derivative.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 #include <similie/tensor/periodic_extrapolation_rule.hpp>
 
@@ -77,6 +79,19 @@ class VorticityDEC
                     Field::memory_space,
                     InverseMetric>>;
     std::unique_ptr<StagedInteriorProduct> m_interior_product;
+    using IntegratedProduct = sil::exterior::PeriodicFormComposition<Vector, TwoForm, Vector>;
+    std::unique_ptr<IntegratedProduct> m_integrated_product;
+    sil::exterior::PeriodicHodge m_projection_mass;
+
+    InverseMetric inverse_metric() const
+    {
+        return sil::tensor::relabelize_indices_of<
+                ddc::to_type_seq_t<typename MetricTensor::accessor_t::natural_domain_t>,
+                sil::tensor::upper_t<
+                        ddc::to_type_seq_t<typename MetricTensor::accessor_t::natural_domain_t>>>(
+                m_grid.euclidean_metric());
+    }
+
     Field m_one, m_two, m_two_output, m_physical_one, m_physical_two, m_three, m_axial;
     std::unique_ptr<LaplacianOperator<sil::exterior::Cochain<TwoFormTensor>>> m_laplacian;
     std::unique_ptr<TwoCodifferential> m_codifferential;
@@ -142,32 +157,49 @@ public:
                 sil::exterior::Cochain(tensor<TwoForm>(m_two)),
                 grid.euclidean_metric(),
                 grid.geometry(),
-                sil::tensor::PeriodicExtrapolationRule {});
+                sil::tensor::PeriodicExtrapolationRule {},
+                sil::exterior::StencilVariation::TranslationInvariant);
         m_one_codifferential = std::make_unique<OneCodifferential>(
                 Kokkos::DefaultExecutionSpace(),
                 sil::exterior::Cochain(tensor<Vector>(m_one)),
                 grid.euclidean_metric(),
                 grid.geometry(),
-                sil::tensor::PeriodicExtrapolationRule {});
+                sil::tensor::PeriodicExtrapolationRule {},
+                sil::exterior::StencilVariation::TranslationInvariant);
         if (grid.configuration.feec && grid.configuration.fluid == Physics::Incompressible)
             m_three_codifferential = std::make_unique<ThreeCodifferential>(
                     Kokkos::DefaultExecutionSpace(),
                     sil::exterior::Cochain(tensor<ThreeForm>(m_three)),
                     grid.euclidean_metric(),
                     grid.geometry(),
-                    sil::tensor::PeriodicExtrapolationRule {});
-        InverseMetric const inverse_metric = sil::tensor::relabelize_indices_of<
-                ddc::to_type_seq_t<typename MetricTensor::accessor_t::natural_domain_t>,
-                sil::tensor::upper_t<
-                        ddc::to_type_seq_t<typename MetricTensor::accessor_t::natural_domain_t>>>(
-                grid.euclidean_metric());
-        m_interior_product = std::make_unique<StagedInteriorProduct>(
-                Kokkos::DefaultExecutionSpace(),
-                sil::exterior::Cochain(tensor<Vector>(m_two_output)),
-                sil::exterior::Cochain(tensor<Vector>(m_one)),
-                sil::exterior::Cochain(tensor<TwoForm>(m_two)),
-                grid.geometry(),
-                inverse_metric);
+                    sil::tensor::PeriodicExtrapolationRule {},
+                    sil::exterior::StencilVariation::TranslationInvariant);
+        auto const method = grid.basis_method(grid.configuration);
+        // The product need not belong to the reconstruction space. Project
+        // it there before taking its cochains. The Gram matrix belongs to
+        // this projection, independently of the Hodge used by delta.
+        if (!grid.configuration.feec && method != sil::basis_function::Reconstruction::Constant)
+            m_projection_mass = sil::feec::periodic_feec_hodge(grid.h, grid.n, method);
+        if (method == sil::basis_function::Reconstruction::Fourier)
+            m_integrated_product = std::make_unique<IntegratedProduct>(
+                    grid.n,
+                    grid.h,
+                    method,
+                    sil::exterior::PeriodicTrapezoidQuadrature<2> {});
+        else if (method != sil::basis_function::Reconstruction::Constant)
+            m_integrated_product = std::make_unique<IntegratedProduct>(
+                    grid.n,
+                    grid.h,
+                    method,
+                    sil::exterior::GaussLegendreQuadrature<1, 2> {});
+        else
+            m_interior_product = std::make_unique<StagedInteriorProduct>(
+                    Kokkos::DefaultExecutionSpace(),
+                    sil::exterior::Cochain(tensor<Vector>(m_two_output)),
+                    sil::exterior::Cochain(tensor<Vector>(m_one)),
+                    sil::exterior::Cochain(tensor<TwoForm>(m_two)),
+                    grid.geometry(),
+                    inverse_metric());
         Kokkos::fence("vorticity_hodge_setup_complete");
     }
     void reduce_one_form(Field const& coefficients, Field const& cochain)
@@ -179,7 +211,7 @@ public:
         unpack(m_one, cochain);
     }
 
-    // Project a vertex source through the same map as the interior product.
+    // Reduce a source supplied as vertex samples.
     // In FEEC the load is the transpose of observation followed by G1^-1.
     void project_one_form(Field const& values, Field const& cochain, bool load = true)
     {
@@ -383,6 +415,24 @@ public:
                 sil::tensor::PeriodicExtrapolationRule {});
         unpack(m_two, two_cochain);
     }
+    // Vorticity and magnetic induction are closed two-cochains. Keep
+    // the one-cochain for the pressure equation or electric work.
+    void lie_derivative_closed(
+            Field const& velocity,
+            Field const& input,
+            Field const& output,
+            Field const& contraction,
+            std::array<double, 3> const& harmonic)
+    {
+        sil::exterior::LieDerivative const transport {
+                [this](Field const& result, Field const& flux) {
+                    derivative_one_form(flux, result);
+                },
+                [this, &harmonic](Field const& flux, Field const& u, Field const& form) {
+                    interior_product(u, form, flux, harmonic);
+                }};
+        transport.closed(output, velocity, input, contraction);
+    }
     void interior_product(
             Field const& velocity_cochain,
             Field const& two_cochain,
@@ -400,17 +450,24 @@ public:
                     for (int a = 0; a < 3; ++a)
                         one(0, 3 * i + a) += h * harmonic[a];
                 });
-        // The vertex product tests against the same observation used
-        // for velocity. Its transpose followed by G1^-1 is the weak load.
-        if (m_grid.hodge) {
-            m_grid.transfer.transfer<Vector>(tensor<Vector>(m_one), false, true);
-            m_grid.transfer.transfer<TwoForm>(tensor<TwoForm>(m_two), false, true);
+        if (m_integrated_product) {
+            (*m_integrated_product)(
+                    sil::exterior::
+                            InteriorProduct<sil::tensor::Contravariant<CurlDirection>, TwoForm> {},
+                    sil::exterior::Cochain(tensor<Vector>(m_two_output)),
+                    sil::exterior::Cochain(tensor<Vector>(m_one)),
+                    sil::exterior::Cochain(tensor<TwoForm>(m_two)),
+                    inverse_metric(),
+                    m_grid.configuration.feec ? m_grid.hodge : m_projection_mass,
+                    sil::exterior::Form(tensor<Vector>(m_physical_one)),
+                    sil::exterior::Form(tensor<TwoForm>(m_physical_two)),
+                    sil::exterior::Form(tensor<Vector>(m_axial)));
+        } else {
+            (*m_interior_product)(
+                    sil::exterior::Cochain(tensor<Vector>(m_two_output)),
+                    sil::exterior::Cochain(tensor<Vector>(m_one)),
+                    sil::exterior::Cochain(tensor<TwoForm>(m_two)));
         }
-        (*m_interior_product)(
-                sil::exterior::Cochain(tensor<Vector>(m_two_output)),
-                sil::exterior::Cochain(tensor<Vector>(m_one)),
-                sil::exterior::Cochain(tensor<TwoForm>(m_two)));
-        project_vertex_load(m_two_output, true);
         unpack(m_two_output, output);
     }
     void codifferential(Field const& two_cochain, Field const& one_cochain)

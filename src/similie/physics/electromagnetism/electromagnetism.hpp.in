@@ -8,6 +8,7 @@
 #include <cmath>
 
 #include <similie/exterior/form.hpp>
+#include <similie/exterior/interior_product/cartesian_interior_product.hpp>
 #include <similie/physics/concepts.hpp>
 #include <similie/physics/coupling/electric_coupling_physics.hpp>
 #include <similie/physics/coupling/magnetic_coupling_physics.hpp>
@@ -43,9 +44,7 @@ public:
     }
     KOKKOS_FUNCTION static Vector cross(Vector const& left, Vector const& right)
     {
-        return {left[1] * right[2] - left[2] * right[1],
-                left[2] * right[0] - left[0] * right[2],
-                left[0] * right[1] - left[1] * right[0]};
+        return sil::exterior::cartesian_interior_product(right, left);
     }
     KOKKOS_FUNCTION static Scalar dot(Vector const& left, Vector const& right)
     {
@@ -69,9 +68,9 @@ public:
             Vector const& induction) const
     {
         Vector result = electric_field(displacement);
-        Vector const motional = cross(velocity, induction);
+        Vector const motional = sil::exterior::cartesian_interior_product(velocity, induction);
         for (int a = 0; a < 3; ++a)
-            result[a] += motional[a];
+            result[a] -= motional[a];
         return result;
     }
     KOKKOS_FUNCTION Vector conduction_current(

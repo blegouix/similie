@@ -419,7 +419,7 @@ class CampaignConfiguration(unittest.TestCase):
             self.assertEqual(len(results["comparisons"]), 12)
 
     @patch("ci_campaign.VARIANTS", (("constant", "strong-formulation"),))
-    def test_filtered_slice_reaches_validation_gate_and_failure_report(self):
+    def test_nodal_slice_reaches_validation_gate_and_failure_report(self):
         for corrupted in (False, True):
             with (
                 self.subTest(corrupted=corrupted),
@@ -495,7 +495,7 @@ class CampaignConfiguration(unittest.TestCase):
                                 if time_value == 8:
                                     vorticity = np.zeros((1, n, n, 3))
                                     vorticity[..., 0] = (
-                                        30 if corrupted and n == 128 else 10
+                                        39 if corrupted and n == 128 else 13
                                     )
                                     snapshot["vorticity"] = vorticity
                         grids = "".join(
@@ -981,7 +981,8 @@ class NumericalReference(unittest.TestCase):
                 + gain(11) * np.cos(11 * grid[:, None])
                 + 2 * gain(7) * np.sin(7 * grid[None, :])
             )
-            vorticity[0, ..., 0] = expected
+            nodal = 15 + np.cos(11 * grid[:, None]) + 2 * np.sin(7 * grid[None, :])
+            vorticity[0, ..., 0] = nodal
             hdf = root / "trajectory.h5"
             with h5py.File(hdf, "w") as data:
                 data["position"] = position
@@ -996,8 +997,13 @@ class NumericalReference(unittest.TestCase):
             compared = np.loadtxt(
                 hdf.with_suffix(".vorticity-comparison.csv"), delimiter=",", skiprows=1
             )
+            np.testing.assert_allclose(compared[:, 3].reshape(n, n), nodal, atol=1e-12)
             np.testing.assert_allclose(
-                compared[:, 3].reshape(n, n), expected, atol=1e-12
+                compared[:, 5].reshape(n, n), expected, atol=1e-12
+            )
+            self.assertAlmostEqual(
+                metrics["cell_average_relative_l2_error"],
+                np.linalg.norm(nodal - expected) / np.linalg.norm(expected),
             )
             self.assertTrue(hdf.with_suffix(".vorticity-comparison.png").is_file())
             with h5py.File(hdf, "r+") as data:

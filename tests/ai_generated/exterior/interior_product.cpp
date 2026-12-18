@@ -194,6 +194,111 @@ void skew_pairing()
 
 using ShearTwo = sil::tensor::TensorAntisymmetricIndex<sil::tensor::Covariant<Other>, One>;
 
+struct PeriodicDerivative
+{
+    void operator()(Field<One> const& output, Field<Scalar> const& input) const
+    {
+        sil::exterior::deriv<One, Scalar>(
+                Exec(),
+                sil::exterior::Cochain(output),
+                sil::exterior::Cochain(input),
+                sil::tensor::PeriodicExtrapolationRule {});
+    }
+
+    void operator()(Field<ShearTwo> const& output, Field<One> const& input) const
+    {
+        sil::exterior::deriv<sil::tensor::Covariant<Other>, One>(
+                Exec(),
+                sil::exterior::Cochain(output),
+                sil::exterior::Cochain(input),
+                sil::tensor::PeriodicExtrapolationRule {});
+    }
+};
+
+struct PeriodicInsertion
+{
+    double h;
+
+    template <class Output, class Input>
+    void operator()(
+            Field<Output> const& output,
+            Field<One> const& velocity,
+            Field<Input> const& input) const
+    {
+        apply_cochain_interior<Input>(output, velocity, input, {h, h, h});
+    }
+};
+
+void translation_check()
+{
+    // For u = e_x and w = sin(x)(dx + dy), d i_u w gives the x
+    // component and i_u d w the y component. Both use a centred difference.
+    int constexpr n = 16;
+    double constexpr h = 2 * std::numbers::pi / n;
+    Domain const
+            mesh(ddc::DiscreteElement<GridX, GridY, GridZ>(1, 1, 1),
+                 ddc::DiscreteVector<GridX, GridY, GridZ>(n, 2, 2));
+    Allocation<One> u = allocate<One>(mesh), a = allocate<One>(mesh), out = allocate<One>(mesh),
+                    term = allocate<One>(mesh);
+    Allocation<Scalar> lower = allocate<Scalar>(mesh), f = allocate<Scalar>(mesh),
+                       rate = allocate<Scalar>(mesh);
+    Allocation<ShearTwo> upper = allocate<ShearTwo>(mesh);
+    Field<One> const velocity(u.span_view()), input(a.span_view()), output(out.span_view()),
+            other(term.span_view());
+    Field<Scalar> const contraction(lower.span_view()), scalar(f.span_view()),
+            scalar_rate(rate.span_view());
+    Field<ShearTwo> const differential(upper.span_view());
+    ddc::parallel_for_each(
+            Exec(),
+            mesh,
+            KOKKOS_LAMBDA(Domain::discrete_element_type e) {
+                double const value = std::sin(h * e.uid<GridX>());
+                scalar.mem(e, ddc::DiscreteElement<Scalar>(0)) = value;
+                for (int c = 0; c < 3; ++c) {
+                    ddc::DiscreteElement<One> const component(c);
+                    velocity.mem(e, component) = c == 0 ? h : 0.;
+                    input.mem(e, component) = c < 2 ? h * value : 0.;
+                }
+            });
+    sil::exterior::LieDerivative const transport {PeriodicDerivative {}, PeriodicInsertion {h}};
+    transport(
+            output,
+            velocity,
+            input,
+            contraction,
+            differential,
+            other,
+            [](Field<One> const& left, Field<One> const& right) {
+                ddc::parallel_for_each(
+                        Exec(),
+                        left.domain(),
+                        KOKKOS_LAMBDA(FullDomain<One>::discrete_element_type e) {
+                            left.mem(e) += right.mem(e);
+                        });
+            });
+    transport.scalar(scalar_rate, velocity, scalar, other);
+    double const error = ddc::parallel_transform_reduce(
+            Exec(),
+            mesh,
+            0.,
+            ddc::reducer::sum<double>(),
+            KOKKOS_LAMBDA(Domain::discrete_element_type e) {
+                double const exact = std::cos(h * e.uid<GridX>()) * std::sin(h) / h;
+                double residual
+                        = std::abs(scalar_rate.mem(e, ddc::DiscreteElement<Scalar>(0)) - exact);
+                for (int c = 0; c < 3; ++c)
+                    residual += std::abs(
+                            output.mem(e, ddc::DiscreteElement<One>(c)) / h - (c < 2 ? exact : 0.));
+                return residual;
+            });
+    EXPECT_LT(error, 1e-10);
+}
+
+TEST(LieDerivative, PeriodicTranslationOfScalarAndNonClosedOneForm)
+{
+    translation_check();
+}
+
 double shear_error(int n, double stream)
 {
     Domain const
@@ -219,12 +324,8 @@ double shear_error(int n, double stream)
                                             ? h * h * std::sin(h * element.template uid<GridX>())
                                             : 0;
             });
-    apply_cochain_interior<ShearTwo>(transport, velocity, form, std::array<double, 3> {h, h, h});
-    sil::exterior::deriv<sil::tensor::Covariant<Other>, One>(
-            Exec(),
-            sil::exterior::Cochain(derivative),
-            sil::exterior::Cochain(transport),
-            sil::tensor::PeriodicExtrapolationRule {});
+    sil::exterior::LieDerivative const lie {PeriodicDerivative {}, PeriodicInsertion {h}};
+    lie.closed(derivative, velocity, form, transport);
     double error = 0;
     error = ddc::parallel_transform_reduce(
             Exec(),

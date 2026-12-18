@@ -76,6 +76,44 @@ void PeriodicStencil::apply(double* data, double* buffer, int n, int axis, int s
         return;
     int const step = axis == 0 ? n * n : axis == 1 ? n : 1;
     PeriodicStencil const row = *this;
+    // For long rows on the GPU keep complete periodic lines in shared
+    // memory. Group adjacent columns for coalesced loads on strided axes.
+    // Each team owns disjoint lines and can write back in place.
+    if constexpr (!Kokkos::SpaceAccessibility<
+                          Kokkos::DefaultHostExecutionSpace,
+                          Kokkos::DefaultExecutionSpace::memory_space>::accessible) {
+        if (n >= 32 && n <= 128 && n % 32 == 0 && weights.extent(0) >= 8) {
+            using Policy = Kokkos::TeamPolicy<>;
+            using Scratch = Kokkos::View<
+                    double*,
+                    Policy::member_type::scratch_memory_space,
+                    Kokkos::MemoryUnmanaged>;
+            int const columns = step == 1 ? 1 : 8;
+            int const lines = step == 1 ? 4 : columns;
+            int const count = lines * n;
+            Policy policy(n * n / lines, 128);
+            policy.set_scratch_size(0, Kokkos::PerTeam(Scratch::shmem_size(count)));
+            Kokkos::parallel_for(
+                    "periodic line stencil (shared)",
+                    policy,
+                    KOKKOS_LAMBDA(Policy::member_type const& team) {
+                        Scratch const tile(team.team_scratch(0), count);
+                        int const first = team.league_rank() * lines;
+                        int const base = first / step * step * n + first % step;
+                        for (int j = team.team_rank(); j < count; j += team.team_size()) {
+                            int const i = base + j / columns * step + j % columns;
+                            tile(j) = data[i * stride];
+                        }
+                        team.team_barrier();
+                        for (int j = team.team_rank(); j < count; j += team.team_size()) {
+                            int const i = base + j / columns * step + j % columns;
+                            data[i * stride]
+                                    = tile(j) + row.difference(tile.data(), j, n, columns, 1);
+                        }
+                    });
+            return;
+        }
+    }
     Kokkos::parallel_for(
             "periodic line stencil",
             n * n * n,

@@ -367,7 +367,7 @@ class IncompressibleSolver
     PressureReconstruction m_pressure;
     similie::physics::fluid::IncompressibleNavierStokes const m_physics;
     Field m_potential, m_one, m_transport, m_transport_one, m_lap, m_poisson_rhs,
-            m_poisson_solution, m_derivative_poisson_solution, m_check;
+            m_poisson_solution, m_check;
 
 public:
     Field velocity, vorticity, vector_potential, pressure;
@@ -389,7 +389,6 @@ public:
         , m_lap("vorticity_hodge_laplacian", 3, grid.cells)
         , m_poisson_rhs("vector_poisson_rhs", m_poisson.size(), 1)
         , m_poisson_solution("vector_poisson_solution", m_poisson.size(), 1)
-        , m_derivative_poisson_solution("vector_poisson_derivative_solution", m_poisson.size(), 1)
         , m_check("curl_check", 3, grid.cells)
         , velocity("reconstructed_velocity", 3, grid.cells)
         , vorticity("reconstructed_vorticity", 3, grid.cells)
@@ -422,10 +421,9 @@ public:
         m_dec.codifferential(m_potential, m_one);
         m_dec.derivative_one_form(m_one, state);
     }
-    void reconstruct_velocity(Field const& state, Field const& output, bool time_derivative = false)
+    void reconstruct_velocity(Field const& state, Field const& output)
     {
-        ProfilingRegion const region(
-                time_derivative ? "velocity-rate/reconstruction" : "velocity/reconstruction");
+        ProfilingRegion const region("velocity/reconstruction");
         std::chrono::steady_clock::time_point const start = std::chrono::steady_clock::now();
         // Remove only roundoff-sized harmonic means; a nonzero physical mean
         // vorticity is incompatible with a periodic vector potential.
@@ -458,11 +456,10 @@ public:
             m_dec.mass<2>(rhs);
         similie::solvers::StrongFormulationSolverSettings const settings
                 = m_solver.settings(m_poisson.mixed_system(), m_grid.hodge);
-        // Monitor solves of dW/dt must not overwrite the state potential history.
-        Field const solution = time_derivative ? m_derivative_poisson_solution : m_poisson_solution;
+        Field const solution = m_poisson_solution;
         similie::solvers::StrongFormulationSolverDiagnostics const diagnostics
                 = profiled_poisson_solve(
-                        time_derivative ? "vector-potential-rate" : "vector-potential",
+                        "vector-potential",
                         Kokkos::DefaultExecutionSpace(),
                         m_poisson,
                         rhs,
@@ -544,10 +541,7 @@ public:
             throw std::runtime_error("Vector-potential true DEC residual is too large");
         if (!mixed)
             m_dec.codifferential(m_potential, m_one);
-        reconstruct_velocity_form(
-                output,
-                time_derivative ? mean_rate : mean_velocity,
-                time_derivative ? FormSampling::Mean : FormSampling::Vertex);
+        reconstruct_velocity_form(output, mean_velocity, FormSampling::Vertex);
         Kokkos::fence("vector_potential_reconstruction");
         reconstruction_seconds
                 += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -575,20 +569,32 @@ public:
             Field const& rate)
     {
         // Pair each mean with its mass-weighted dual. The normalized
-        // mass preserves the harmonic velocity. Save the velocity dual
-        // before the rate solve replaces the velocity cochain.
+        // mass preserves the harmonic velocity.
         m_dec.reconstruct_two_form(state, m_transport, FormSampling::Mean);
         m_dec.reconstruct_two_form(state, m_lap, FormSampling::WeightedMean);
         KokkosBlas::dot(Kokkos::subview(omega2, 0, Kokkos::ALL), m_transport, m_lap);
         reconstruct_velocity_form(m_transport, mean_velocity, FormSampling::Mean);
         reconstruct_velocity_form(m_lap, mean_velocity, FormSampling::WeightedMean);
         KokkosBlas::dot(Kokkos::subview(speed2, 0, Kokkos::ALL), m_transport, m_lap);
-        reconstruct_velocity(rhs, m_transport, true);
+        // Periodic adjointness gives <delta B, U_t>_1 = <B, W_t>_2.
+        // Only the harmonic part of U needs to be paired separately.
+        m_dec.reconstruct_two_form(rhs, m_transport, FormSampling::Mean);
+        m_dec.reconstruct_two_form(m_potential, m_lap, FormSampling::WeightedMean);
         KokkosBlas::dot(Kokkos::subview(rate, 0, Kokkos::ALL), m_transport, m_lap);
     }
-    void assemble_transport(Field const& state, Field const& acceleration)
+    Field const& velocity_cochain() const
     {
-        m_dec.interior_product(m_one, state, m_transport_one, mean_velocity);
+        return m_one;
+    }
+    void assemble_transport(Field const& state, Field const& acceleration, Field const& rate = {})
+    {
+        // W_t = -L_u W + d(force) before viscosity. Pressure needs the
+        // corresponding momentum source, even outside a time step.
+        if (rate.data()) {
+            m_dec.lie_derivative_closed(m_one, state, rate, m_transport_one, mean_velocity);
+            KokkosBlas::scal(rate, -1., rate);
+        } else
+            m_dec.interior_product(m_one, state, m_transport_one, mean_velocity);
         // Scale contiguous storage as one vector to avoid a kernel per column block.
         Kokkos::View<double*, Field::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> const
                 transport_one(m_transport_one.data(), m_transport_one.size());
@@ -596,6 +602,10 @@ public:
         if (acceleration.data()) {
             m_dec.project_one_form(acceleration, m_transport);
             KokkosBlas::axpby(1.0, m_transport, 1.0, m_transport_one);
+            if (rate.data()) {
+                m_dec.derivative_one_form(m_transport, m_check);
+                KokkosBlas::axpby(1., m_check, 1., rate);
+            }
         }
     }
     void rhs(
@@ -610,8 +620,7 @@ public:
             reconstruct_velocity(state, velocity);
         m_dec.reconstruct_two_form(state, vorticity, FormSampling::Vertex);
         similie::physics::fluid::IncompressibleNavierStokes const physics = m_physics;
-        assemble_transport(state, acceleration);
-        m_dec.derivative_one_form(m_transport_one, result);
+        assemble_transport(state, acceleration, result);
         if (m_grid.configuration.feec) {
             // W = dU is closed, hence its viscous flux is delta W and
             // only d(delta W) contributes. Keep the flux as a one-cochain.

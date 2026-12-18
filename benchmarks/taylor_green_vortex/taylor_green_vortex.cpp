@@ -234,17 +234,23 @@ public:
                         output(c, i) = inverse_density * q(c + 1, i);
                 });
     }
-    void evaluate(Field const& q, Field const& result, bool reconstruct_pressure = false)
+    void evaluate(
+            Field const& q,
+            Field const& result,
+            bool reconstruct_pressure = false,
+            bool fields_ready = false)
     {
         ProfilingRegion const region("rhs");
         Field acceleration;
         if (electromagnetic) {
-            if (incompressible) {
-                incompressible->reconstruct_velocity(q, incompressible->velocity);
-                Kokkos::deep_copy(velocity, incompressible->velocity);
-            } else
-                gas_velocity(q, velocity);
-            electromagnetic->evaluate(velocity);
+            if (!fields_ready) {
+                if (incompressible) {
+                    incompressible->reconstruct_velocity(q, incompressible->velocity);
+                    Kokkos::deep_copy(velocity, incompressible->velocity);
+                } else
+                    gas_velocity(q, velocity);
+                electromagnetic->evaluate(velocity, incompressible.get());
+            }
             acceleration = electromagnetic->force;
             if (incompressible)
                 for (int a = 0; a < 3; ++a) {
@@ -276,7 +282,7 @@ public:
                           result,
                           reconstruct_pressure,
                           acceleration,
-                          electromagnetic != nullptr);
+                          fields_ready || electromagnetic != nullptr);
     }
     // Reconstruct pressure directly from the current state for export.
     void compute_pressure()
@@ -284,7 +290,7 @@ public:
         if (kind == Physics::Incompressible) {
             if (electromagnetic) {
                 incompressible->reconstruct_velocity(state, velocity);
-                electromagnetic->evaluate(velocity);
+                electromagnetic->evaluate(velocity, incompressible.get());
             }
             incompressible->compute_pressure(
                     state,
@@ -303,19 +309,20 @@ public:
                     KOKKOS_LAMBDA(int i) { output(0, i) = Reference::pressure(q, i); });
         }
     }
-    double timestep()
+    double timestep(bool monitored = false)
     {
         ProfilingRegion const region("timestep");
         bool const gas = kind == Physics::Compressible;
-        if (!gas)
-            incompressible->reconstruct_velocity(state, velocity);
-        if (electromagnetic) {
+        if (!monitored) {
             if (gas)
                 gas_velocity(state, velocity);
-            electromagnetic->evaluate(velocity);
+            else {
+                incompressible->reconstruct_velocity(state, incompressible->velocity);
+                Kokkos::deep_copy(velocity, incompressible->velocity);
+            }
+            if (electromagnetic)
+                electromagnetic->evaluate(velocity, incompressible.get());
         }
-        if (gas && !electromagnetic)
-            gas_velocity(state, velocity);
         Field const q = state, speeds = cfl_speed, magnetic_squared = vorticity_squared;
         bool const has_magnetic = electromagnetic && electromagnetic->magnetic();
         KokkosBlas::nrm1(Kokkos::subview(speeds, 0, Kokkos::ALL), velocity);
@@ -364,7 +371,7 @@ public:
         return electromagnetic ? std::min(fluid_limit, electromagnetic->timestep_limit())
                                : fluid_limit;
     }
-    void advance(double dt)
+    void advance(double dt, bool monitored = false)
     {
         ProfilingRegion const region("evolution");
         Kokkos::deep_copy(initial, state);
@@ -376,7 +383,10 @@ public:
         int const count = components;
         for (int step = 0; step < 3; ++step) {
             ProfilingRegion const stage_region("ssprk3-stage");
-            evaluate(q, f);
+            // The monitor evaluated the full RHS at this exact state.
+            // Otherwise timestep() already prepared the stage-zero fields.
+            if (step != 0 || !monitored)
+                evaluate(q, f, false, step == 0);
             double const a = step == 0 ? 0.0 : (step == 1 ? 0.75 : 1.0 / 3.0);
             Kokkos::parallel_for(
                     "ssprk3_stage",
@@ -407,8 +417,6 @@ public:
             Kokkos::deep_copy(vector_potential, incompressible->vector_potential);
             Kokkos::deep_copy(vorticity, incompressible->vorticity);
             incompressible->divergence(velocity_divergence);
-            // Differentiate the linear elliptic reconstruction to obtain du/dt
-            // from dW/dt; u dot dW/dt is not the kinetic-energy derivative.
             incompressible->monitor_quadratic_forms(
                     state,
                     rhs,
@@ -515,6 +523,9 @@ public:
                     value);
             sums[diagnostic] = value / dec.cells;
         }
+        if (!gas)
+            for (int axis = 0; axis < 3; ++axis)
+                sums[1] += incompressible->mean_velocity[axis] * incompressible->mean_rate[axis];
         double minrho, minpressure;
         Kokkos::parallel_reduce(
                 "density_min",
@@ -647,9 +658,10 @@ public:
         if (simulation.electromagnetic)
             save("final_electromagnetic_state", simulation.electromagnetic->state);
     }
-    void snapshot(Simulation& simulation, double time)
+    void snapshot(Simulation& simulation, double time, bool monitored)
     {
-        simulation.compute_pressure();
+        if (!monitored)
+            simulation.compute_pressure();
         if (simulation.incompressible)
             simulation.incompressible->observe_fields(
                     simulation.state,
@@ -1193,7 +1205,7 @@ double run_trajectory(benchmark::State* benchmark_state)
             Clock::time_point const begin = Clock::now();
             ProfilingRegion const export_region("export");
             if (snapshot && write_snapshots) {
-                output->snapshot(simulation, time);
+                output->snapshot(simulation, time, monitoring_enabled);
                 last_snapshot_time = time;
             }
             export_seconds += std::chrono::duration<double>(Clock::now() - begin).count();
@@ -1236,10 +1248,10 @@ double run_trajectory(benchmark::State* benchmark_state)
                               : (time < 8 ? 8.0
                                           : (time < 10 ? 10.0
                                                        : std::numeric_limits<double>::infinity()));
-            double const dt = std::min(simulation.timestep(), target - time);
+            double const dt = std::min(simulation.timestep(reference_run), target - time);
             if (!(dt > 0) || !std::isfinite(dt) || time + dt == time)
                 throw std::runtime_error("Invalid or non-advancing time step");
-            simulation.advance(dt);
+            simulation.advance(dt, reference_run);
             if (simulation.incompressible) {
                 solver_reconstruction_iterations
                         += simulation.incompressible->total_iterations - cg_before;
@@ -1309,7 +1321,7 @@ double run_trajectory(benchmark::State* benchmark_state)
         ProfilingRegion const finalization_region("finalization");
         Clock::time_point const finish_export = Clock::now();
         if (write_snapshots && time != last_snapshot_time)
-            output->snapshot(simulation, time);
+            output->snapshot(simulation, time, monitoring_enabled);
         output->final_state(simulation);
         if (monitoring_enabled)
             output->monitors(monitors);

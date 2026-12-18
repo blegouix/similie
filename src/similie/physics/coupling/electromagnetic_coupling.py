@@ -127,10 +127,13 @@ def generate(output_directory):
         ),
     ):
         text = template.replace("@class@", name)
-        text = text.replace(
-            "@force@",
-            "{" + ", ".join(expression(component) for component in force) + "}",
-        )
+        # Recognize the Hamiltonian magnetic force J cross B as the
+        # contraction of B into the two-form dual to J in Cartesian axes.
+        if force == model.current.cross(model.induction):
+            source = "sil::exterior::cartesian_interior_product(state.induction, state.current)"
+        else:
+            source = "{" + ", ".join(expression(component) for component in force) + "}"
+        text = text.replace("@force@", source)
         text = text.replace("@power@", expression(power))
         text = text.replace("@field_power@", expression(-power))
         (output_directory / filename).write_text(text)
