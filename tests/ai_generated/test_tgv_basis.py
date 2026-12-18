@@ -202,30 +202,33 @@ with tempfile.TemporaryDirectory() as work:
                             atol=1e-10,
                             rtol=1e-10,
                         )
+        # The lumped graph used for high-order vector solves on CI meshes
+        # must preserve the consistent mixed solution for every basis.
+        methods = ["lumped-graph"] if basis != "constant" else []
         if basis == "splines":
-            # The preconditioner changes only the Krylov iteration.
-            for method in ("identity", "mass", "graph", "lumped-graph", "triangular"):
-                directory = Path(work) / basis / method
-                run(
-                    *flags,
-                    "--feec",
-                    "--N=8",
-                    "--monitor",
-                    "--no-snapshots",
-                    f"--output-dir={directory}",
-                    "--benchmark_min_time=5x",
-                    env=os.environ
-                    | {
-                        "SIMILIE_FEEC_PRECONDITIONER": method,
-                        "SIMILIE_CHEBYSHEV_ITERATIONS": "4",
-                    },
+            methods.extend(("identity", "mass", "graph", "triangular"))
+        for method in methods:
+            directory = Path(work) / basis / method
+            run(
+                *flags,
+                "--feec",
+                "--N=8",
+                "--monitor",
+                "--no-snapshots",
+                f"--output-dir={directory}",
+                "--benchmark_min_time=5x",
+                env=os.environ
+                | {
+                    "SIMILIE_FEEC_PRECONDITIONER": method,
+                    "SIMILIE_CHEBYSHEV_ITERATIONS": "4",
+                },
+            )
+            (path,) = directory.glob("*.performance.json")
+            _, hdf = validate_trajectory(path, "incompressible_ideal_hd", 8)
+            with h5py.File(hdf) as data:
+                np.testing.assert_allclose(
+                    data["final_state"][:], states["feec"], atol=1e-10, rtol=1e-10
                 )
-                (path,) = directory.glob("*.performance.json")
-                _, hdf = validate_trajectory(path, "incompressible_ideal_hd", 8)
-                with h5py.File(hdf) as data:
-                    np.testing.assert_allclose(
-                        data["final_state"][:], states["feec"], atol=1e-10, rtol=1e-10
-                    )
         same = np.allclose(
             states["strong-formulation"], states["feec"], atol=1e-10, rtol=1e-10
         )

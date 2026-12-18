@@ -130,7 +130,7 @@ def generate(output_directory):
         # Recognize the Hamiltonian magnetic force J cross B as the
         # contraction of B into the two-form dual to J in Cartesian axes.
         if force == model.current.cross(model.induction):
-            source = "sil::exterior::cartesian_interior_product(state.induction, state.current)"
+            source = "sil::exterior::interior_product<2>(state.induction.coefficients(), state.current)"
         else:
             source = "{" + ", ".join(expression(component) for component in force) + "}"
         text = text.replace("@force@", source)

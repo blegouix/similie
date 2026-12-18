@@ -17,6 +17,7 @@
 #include <Kokkos_Core.hpp>
 
 #include "profiling.hpp"
+#include "structured_grid.hpp"
 
 namespace taylor_green_vortex {
 template <class Operator, class Source, class Solution>
@@ -53,7 +54,7 @@ public:
     template <class System>
     similie::solvers::StrongFormulationSolverSettings settings(
             std::optional<System> const& mixed,
-            sil::exterior::PeriodicHodge const& hodge)
+            StructuredGrid const& grid)
     {
         similie::solvers::StrongFormulationSolverSettings settings;
         // The CI meshes benefit from sparse polynomial preconditioning;
@@ -76,9 +77,21 @@ public:
             if (!option && solver && *solver)
                 method = std::string_view(solver) == "bicgstab" ? "triangular" : "graph";
             // Forward substitution satisfies the upper flux equation exactly.
-            // Vorticity also has a lower graph block, where MINRES was faster.
-            if (method == "hybrid")
-                method = System::form_degree == 0 ? "triangular" : "graph";
+            // On the CI meshes, lumping the two graph blocks cuts the
+            // cost of polynomial mass applications. For Fourier it costs
+            // too many extra MINRES iterations. The mixed equations and
+            // residual checks always use the consistent mass.
+            if (method == "hybrid") {
+                if constexpr (System::form_degree == 0) {
+                    method = "triangular";
+                } else {
+                    using Basis = sil::basis_function::Reconstruction;
+                    Basis const basis = StructuredGrid::basis_method(grid.configuration);
+                    method = m_n >= 64 && (basis == Basis::Lagrange2 || basis == Basis::Spline3)
+                                     ? "lumped-graph"
+                                     : "graph";
+                }
+            }
             bool const triangular = method == "triangular";
             if (triangular) {
                 settings.krylov_method = similie::solvers::KrylovMethod::Bicgstab;
@@ -101,11 +114,12 @@ public:
                                   ? 1
                                   : similie::solvers::detail::
                                             env_int_or("SIMILIE_CHEBYSHEV_ITERATIONS", degree);
-                double const bound
-                        = lumped || steps == 1
-                                  ? 12. / (m_h * m_h)
-                                  : sil::feec::
-                                            periodic_derivative_norm_squared_bound(hodge, m_h, m_n);
+                double const bound = lumped || steps == 1
+                                             ? 12. / (m_h * m_h)
+                                             : sil::feec::periodic_derivative_norm_squared_bound(
+                                                       grid.hodge,
+                                                       m_h,
+                                                       m_n);
                 // Scale the graph term so this fixed polynomial resolves the
                 // interval even when a fine mesh would require more steps.
                 double const weight = std::min(1., (double(steps) * steps - 1.) / bound);

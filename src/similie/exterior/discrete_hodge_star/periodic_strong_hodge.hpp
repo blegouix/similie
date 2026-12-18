@@ -20,9 +20,9 @@ namespace sil::exterior {
 inline PeriodicHodgeRows periodic_strong_rows(basis_function::Reconstruction method)
 {
     using namespace basis_function;
-    if (method == Reconstruction::Fourier)
+    if (method == basis_function::Reconstruction::Fourier)
         throw std::invalid_argument("Fourier uses mode weights");
-    if (method == Reconstruction::Constant)
+    if (method == basis_function::Reconstruction::Constant)
         return {{1.}, {1.}, {1.}};
     PeriodicHodgeRows rows;
     visit_periodic_polynomial_spans(method, [&](Span const& span) {

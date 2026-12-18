@@ -12,7 +12,6 @@
 #include <similie/exterior/discrete_hodge_star/discrete_hodge_star.hpp>
 #include <similie/exterior/discrete_hodge_star/weighted_levi_civita_discrete_hodge_star.hpp>
 #include <similie/exterior/integration/integration.hpp>
-#include <similie/exterior/interior_product/cartesian_interior_product.hpp>
 #include <similie/exterior/interior_product/interior_product.hpp>
 #include <similie/exterior/laplacian/laplacian.hpp>
 #include <similie/exterior/lie_derivative/lie_derivative.hpp>

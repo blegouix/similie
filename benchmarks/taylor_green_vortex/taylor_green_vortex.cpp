@@ -289,14 +289,15 @@ public:
     {
         if (kind == Physics::Incompressible) {
             if (electromagnetic) {
-                incompressible->reconstruct_velocity(state, velocity);
-                electromagnetic->evaluate(velocity, incompressible.get());
+                incompressible->reconstruct_velocity(state, incompressible->velocity);
+                electromagnetic->evaluate(incompressible->velocity, incompressible.get());
             }
             incompressible->compute_pressure(
                     state,
                     pressure,
                     Reference::reference_pressure,
-                    electromagnetic ? electromagnetic->force : Field());
+                    electromagnetic ? electromagnetic->force : Field(),
+                    electromagnetic != nullptr);
             incompressible->monitor_constraints(state);
             Kokkos::deep_copy(velocity, incompressible->velocity);
             Kokkos::deep_copy(vorticity, incompressible->vorticity);

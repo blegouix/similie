@@ -98,7 +98,7 @@ public:
         if (m_configuration.feec)
             m_dec.mass<0>(source);
         similie::solvers::StrongFormulationSolverSettings const settings
-                = m_solver.settings(m_poisson.mixed_system(), m_grid.hodge);
+                = m_solver.settings(m_poisson.mixed_system(), m_grid);
         similie::solvers::StrongFormulationSolverDiagnostics const result = profiled_poisson_solve(
                 "electric-potential",
                 Kokkos::DefaultExecutionSpace(),
@@ -421,18 +421,19 @@ public:
         m_dec.reconstruct_one_form(j, m_current_edges, FormSampling::WeightedMean);
         m_dec.reconstruct_one_form(e, m_electric_edges, FormSampling::Mean);
         Field const je = m_current_edges, ee = m_electric_edges, me = m_motional_edges,
-                    power = fluid_power, heating = joule_heating;
+                    power = fluid_power;
+        auto const heating = Kokkos::subview(joule_heating, 0, Kokkos::ALL);
         KokkosBlas::dot(Kokkos::subview(power, 0, Kokkos::ALL), je, ee);
         if (!resistive)
             Kokkos::deep_copy(heating, 0.0);
         else if (coupling == Coupling::MHD) {
-            KokkosBlas::dot(Kokkos::subview(heating, 0, Kokkos::ALL), current, current);
+            KokkosBlas::dot(heating, current, current);
             KokkosBlas::scal(heating, ElectromagneticReference::magnetic_resistivity, heating);
         } else {
             // Joule heating uses the electric field in the material rest frame.
             Kokkos::deep_copy(ee, electric_field);
             KokkosBlas::axpby(coupling == Coupling::FMHD ? 1.0 : 0.0, me, 1.0, ee);
-            KokkosBlas::dot(Kokkos::subview(heating, 0, Kokkos::ALL), ee, ee);
+            KokkosBlas::dot(heating, ee, ee);
             KokkosBlas::
                     scal(heating, 1.0 / ElectromagneticReference::electric_resistivity, heating);
         }

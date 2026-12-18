@@ -20,6 +20,18 @@
 #include "vorticity_dec.hpp"
 
 namespace taylor_green_vortex {
+// Field columns are mesh points. Multivector BLAS may launch a separate
+// kernel per eight columns, so use one vector for entrywise operations.
+inline auto field_entries(Field const& field)
+{
+    if (!field.span_is_contiguous())
+        throw std::invalid_argument("Expected a contiguous TGV field");
+    return Kokkos::View<
+            double*,
+            Field::memory_space,
+            Kokkos::MemoryTraits<Kokkos::Unmanaged>>(field.data(), field.size());
+}
+
 /** Pair symmetric transport fluxes with the skew vertex derivative.
  * Stress and heat conduction use collocated face traces followed by
  * reduction and the discrete codifferential.
@@ -259,7 +271,7 @@ public:
                     KOKKOS_LAMBDA(int i) { source(i, 0) = -divergence(0, i); });
         }
         similie::solvers::StrongFormulationSolverSettings const settings
-                = m_solver.settings(m_poisson.mixed_system(), m_dec.hodge);
+                = m_solver.settings(m_poisson.mixed_system(), m_dec);
         similie::solvers::StrongFormulationSolverDiagnostics const diagnostics
                 = profiled_poisson_solve(
                         "pressure",
@@ -455,7 +467,7 @@ public:
         if (mixed)
             m_dec.mass<2>(rhs);
         similie::solvers::StrongFormulationSolverSettings const settings
-                = m_solver.settings(m_poisson.mixed_system(), m_grid.hodge);
+                = m_solver.settings(m_poisson.mixed_system(), m_grid);
         Field const solution = m_poisson_solution;
         similie::solvers::StrongFormulationSolverDiagnostics const diagnostics
                 = profiled_poisson_solve(
@@ -592,13 +604,10 @@ public:
         // corresponding momentum source, even outside a time step.
         if (rate.data()) {
             m_dec.lie_derivative_closed(m_one, state, rate, m_transport_one, mean_velocity);
-            KokkosBlas::scal(rate, -1., rate);
+            KokkosBlas::scal(field_entries(rate), -1., field_entries(rate));
         } else
             m_dec.interior_product(m_one, state, m_transport_one, mean_velocity);
-        // Scale contiguous storage as one vector to avoid a kernel per column block.
-        Kokkos::View<double*, Field::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> const
-                transport_one(m_transport_one.data(), m_transport_one.size());
-        KokkosBlas::scal(transport_one, -1.0, transport_one);
+        KokkosBlas::scal(field_entries(m_transport_one), -1., field_entries(m_transport_one));
         if (acceleration.data()) {
             m_dec.project_one_form(acceleration, m_transport);
             KokkosBlas::axpby(1.0, m_transport, 1.0, m_transport_one);
@@ -654,9 +663,11 @@ public:
             Field const& state,
             Field const& output,
             double mean_pressure = 0,
-            Field const& acceleration = Field())
+            Field const& acceleration = Field(),
+            bool velocity_reconstructed = false)
     {
-        reconstruct_velocity(state, velocity);
+        if (!velocity_reconstructed)
+            reconstruct_velocity(state, velocity);
         m_dec.reconstruct_two_form(state, vorticity, FormSampling::Vertex);
         assemble_transport(state, acceleration);
         m_pressure.compute_pressure(velocity, output, mean_pressure, m_transport_one);

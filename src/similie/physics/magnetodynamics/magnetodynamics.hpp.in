@@ -9,7 +9,7 @@
 #include <type_traits>
 
 #include <similie/exterior/form.hpp>
-#include <similie/exterior/interior_product/cartesian_interior_product.hpp>
+#include <similie/exterior/interior_product/interior_product.hpp>
 #include <similie/physics/concepts.hpp>
 #include <similie/physics/coupling/magnetic_coupling_physics.hpp>
 
@@ -42,7 +42,7 @@ public:
     }
     KOKKOS_FUNCTION static Vector cross(Vector const& left, Vector const& right)
     {
-        return sil::exterior::cartesian_interior_product(right, left);
+        return sil::exterior::interior_product<2>(right.coefficients(), left);
     }
     KOKKOS_FUNCTION static Scalar dot(Vector const& left, Vector const& right)
     {
@@ -72,7 +72,7 @@ public:
             Vector const& induction,
             [[maybe_unused]] Vector const& current) const
     {
-        return sil::exterior::cartesian_interior_product(velocity, induction);
+        return sil::exterior::interior_product<2>(velocity.coefficients(), induction);
     }
     KOKKOS_FUNCTION Vector induction_rate(Vector const& curl_electric_field) const
     {

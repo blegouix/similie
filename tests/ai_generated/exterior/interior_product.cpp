@@ -7,6 +7,7 @@
 #include <tuple>
 
 #include <gtest/gtest.h>
+#include <similie/exterior/reduction_and_reconstruction/quadrature_reduction.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 #include <similie/tensor/periodic_extrapolation_rule.hpp>
 
@@ -600,6 +601,200 @@ TEST(Form, RejectsTooManyArrayCoefficients)
                 (void)value;
             }()),
             "Too many differential-form coefficients");
+}
+
+struct ArrayFormCheck
+{
+    static void run()
+    {
+        Kokkos::View<double*, Memory> values("array contraction", 8);
+        Kokkos::parallel_for(
+                "array contraction",
+                1,
+                KOKKOS_LAMBDA(int) {
+                    using sil::exterior::interior_product;
+                    std::array<double, 2> const u {2., 3.};
+                    sil::exterior::Form<std::array<double, 2>> const one {5., 7.};
+                    sil::exterior::Form<std::array<double, 1>> const top {4.};
+                    values(0) = interior_product<1>(u, one).value();
+                    auto const line = interior_product<2>(u, top);
+                    values(1) = line[0];
+                    values(2) = line[1];
+                    auto const flux = interior_product<3>(std::array<double, 3> {1., 2., 3.}, top);
+                    for (int i = 0; i < 3; ++i)
+                        values(3 + i) = flux[i];
+                    // Repeated insertion vanishes for an alternating form.
+                    auto const contraction
+                            = interior_product<2>(std::array<double, 3> {1., 2., 3.}, flux);
+                    values(6) = contraction[0] * contraction[0] + contraction[1] * contraction[1]
+                                + contraction[2] * contraction[2];
+                    sil::exterior::Form<std::array<double, 6>> const two {1., 2., 3., 4., 5., 6.};
+                    values(7) = interior_product<2>(std::array<double, 4> {1., 2., 3., 4.}, two)[3];
+                });
+        auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), values);
+        std::array<double, 8> const expected {31., -12., 8., 4., 8., 12., 0., 31.};
+        for (int i = 0; i < 8; ++i)
+            EXPECT_DOUBLE_EQ(host(i), expected[i]);
+    }
+};
+
+TEST(InteriorProduct, ArrayFormsInTwoThreeAndFourDimensions)
+{
+    ArrayFormCheck::run();
+}
+
+// A non-periodic, single-sample reduction with three one-form operands.
+// These transfers need neither a metric nor a quadrature rule.
+struct ScaledSamples
+{
+    int prepared = 0;
+    CochainView prepare(Exec const&, std::size_t slot, CochainView const& input)
+    {
+        EXPECT_EQ(slot, prepared++);
+        return input;
+    }
+
+    void operator()(
+            Exec const& exec,
+            FormView const& buffer,
+            CochainView const& input,
+            double scale) const
+    {
+        ddc::parallel_for_each(
+                exec,
+                buffer.domain(),
+                KOKKOS_LAMBDA(FullDomain<One>::discrete_element_type e) {
+                    buffer.mem(e) = scale * input.mem(e);
+                });
+    }
+};
+
+struct ThreeInputSum
+{
+    template <class Output, class A, class B, class C>
+    KOKKOS_FUNCTION void operator()(Output const& output, A const& a, B const& b, C const& c) const
+    {
+        for (int j = 0; j < 3; ++j) {
+            ddc::DiscreteElement<One> const axis(j);
+            output.mem(axis) = a.mem(axis) + b.mem(axis) + c.mem(axis);
+        }
+    }
+};
+
+TEST(Form, ReductionControlsSamplingOfSeveralOperands)
+{
+    auto a = allocate<One>(domain()), b = allocate<One>(domain()), c = allocate<One>(domain());
+    auto x = allocate<One>(domain()), y = allocate<One>(domain()), z = allocate<One>(domain());
+    auto transformed = allocate<One>(domain()), out = allocate<One>(domain());
+    ddc::parallel_fill(Exec(), a.span_view(), 1.);
+    ddc::parallel_fill(Exec(), b.span_view(), 2.);
+    ddc::parallel_fill(Exec(), c.span_view(), 4.);
+    ScaledSamples reconstruction;
+    sil::exterior::OperatorActingOnCochainInPlaceOfForm<ThreeInputSum> {}.integrate(
+            Exec(),
+            CochainView(Field<One>(out.span_view())),
+            std::
+                    tuple {CochainView(Field<One>(a.span_view())),
+                           CochainView(Field<One>(b.span_view())),
+                           CochainView(Field<One>(c.span_view()))},
+            std::
+                    tuple {FormView(Field<One>(x.span_view())),
+                           FormView(Field<One>(y.span_view())),
+                           FormView(Field<One>(z.span_view()))},
+            FormView(Field<One>(transformed.span_view())),
+            reconstruction,
+            [](Exec const& exec, CochainView const& output, auto const& evaluate) {
+                FormView const sample = evaluate(2.);
+                Kokkos::deep_copy(
+                        exec,
+                        output.allocation_kokkos_view(),
+                        sample.allocation_kokkos_view());
+            });
+    EXPECT_EQ(reconstruction.prepared, 3);
+    auto const host = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), out.span_cview());
+    EXPECT_DOUBLE_EQ(*host.data_handle(), 14.);
+}
+
+struct LineSamples : ScaledSamples
+{
+    std::pair<CochainView, double> prepare(
+            Exec const& exec,
+            std::size_t slot,
+            CochainView const& input)
+    {
+        return {ScaledSamples::prepare(exec, slot, input), 3.};
+    }
+
+    void operator()(
+            Exec const& exec,
+            FormView const& buffer,
+            std::pair<CochainView, double> const& data,
+            double x) const
+    {
+        ScaledSamples::operator()(exec, buffer, data.first, data.second * x);
+    }
+};
+
+struct Square
+{
+    template <class Output, class Input>
+    KOKKOS_FUNCTION void operator()(Output const& output, Input const& input) const
+    {
+        for (int j = 0; j < 3; ++j) {
+            ddc::DiscreteElement<One> const axis(j);
+            output.mem(axis) = input.mem(axis) * input.mem(axis);
+        }
+    }
+};
+
+struct LineIntegral
+{
+    using Point = double;
+    Point tabulate(std::array<double, 1> const& x) const
+    {
+        return x[0];
+    }
+    void initialize(Exec const& exec, CochainView const& output) const
+    {
+        Kokkos::deep_copy(exec, output.allocation_kokkos_view(), 0.);
+    }
+    void accumulate(
+            Exec const& exec,
+            CochainView const& output,
+            FormView const& sample,
+            Point,
+            double weight) const
+    {
+        ddc::parallel_for_each(
+                exec,
+                output.domain(),
+                KOKKOS_LAMBDA(FullDomain<One>::discrete_element_type e) {
+                    output.mem(e) += weight * sample.mem(e);
+                });
+    }
+    void finish(Exec const&, CochainView const&) const {}
+};
+
+TEST(Form, UnaryQuadratureReusesPreparedData)
+{
+    auto input = allocate<One>(domain()), buffer = allocate<One>(domain());
+    auto transformed = allocate<One>(domain()), out = allocate<One>(domain());
+    ddc::parallel_fill(Exec(), input.span_view(), 2.);
+    LineSamples reconstruction;
+    sil::exterior::OperatorActingOnCochainInPlaceOfForm<Square> {}.integrate(
+            Exec(),
+            CochainView(Field<One>(out.span_view())),
+            std::tuple {CochainView(Field<One>(input.span_view()))},
+            std::tuple {FormView(Field<One>(buffer.span_view()))},
+            FormView(Field<One>(transformed.span_view())),
+            reconstruction,
+            sil::exterior::QuadratureReduction(
+                    LineIntegral {},
+                    sil::exterior::GaussLegendreQuadrature<1, 2> {}));
+    EXPECT_EQ(reconstruction.prepared, 1);
+    auto const host = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), out.span_cview());
+    // Integral of (6x)^2 over the unit interval.
+    EXPECT_NEAR(*host.data_handle(), 12., 1e-13);
 }
 
 TEST(InteriorProduct, PointwiseFormsUseContravariantInsertion)
