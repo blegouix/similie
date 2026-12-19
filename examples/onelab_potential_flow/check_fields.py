@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 
-def read_field(path, kind="SQ", components=1, view=None):
+def read_field(path, kind="SQ", components=1, view=None, *, sort=True):
     coordinates, values = [], []
     with Path(path).open() as stream:
         first = next(stream)
@@ -65,6 +65,8 @@ def read_field(path, kind="SQ", components=1, view=None):
         raise ValueError("expected nonempty four-node quadrilateral potentials")
     if not np.isfinite(coordinates).all() or not np.isfinite(values).all():
         raise ValueError("non-finite geometry or potential")
+    if not sort:
+        return coordinates, values
     centers = np.round(coordinates.mean(axis=1), 9)
     order = np.lexsort((centers[:, 1], centers[:, 0]))
     return coordinates[order], values[order]

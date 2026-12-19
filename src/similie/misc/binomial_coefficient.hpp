@@ -9,17 +9,18 @@ namespace sil {
 
 namespace misc {
 
-// From https://stackoverflow.com/a/44719219
 KOKKOS_FUNCTION constexpr inline std::size_t binomial_coefficient(
         std::size_t n,
         std::size_t k) noexcept
 {
-    return (k > n) ? 0 : // out of range
-                   (k == 0 || k == n) ? 1
-                                      : // edge
-                   (k == 1 || k == n - 1) ? n
-                                          : // first
-                   binomial_coefficient(n - 1, k - 1) * n / k; // recursive
+    if (k > n)
+        return 0;
+    // Keep tensor indexing stack usage bounded inside CUDA kernels.
+    k = Kokkos::min(k, n - k);
+    std::size_t result = 1;
+    for (std::size_t i = 1; i <= k; ++i)
+        result = result * (n - k + i) / i;
+    return result;
 }
 
 } // namespace misc

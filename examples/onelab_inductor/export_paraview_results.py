@@ -1166,9 +1166,11 @@ def write_hdf5(
     magnetic_field: np.ndarray,
     maxwell_stress: np.ndarray,
     force_density: np.ndarray,
+    position: np.ndarray | None = None,
 ) -> None:
     h5_file.parent.mkdir(parents=True, exist_ok=True)
-    position = build_position_dataset(x_coords, y_coords, z_coords)
+    if position is None:
+        position = build_position_dataset(x_coords, y_coords, z_coords)
     with h5py.File(h5_file, "w") as handle:
         handle.create_dataset("position", data=position)
         handle.create_dataset("magnetic_permeability", data=permeability)
@@ -1337,6 +1339,40 @@ def write_xmf(
     )
 
 
+def export_cylindrical(pos_file, h5_file, xmf_file, dimensions):
+    # The solver writes the logical grid (radius fastest), including the
+    # closing sector and coincident copies of the axis for XDMF.
+    nx, ny, nz = dimensions
+    mu, current, potential, induction, field, force, stress = parse_result_views(
+        pos_file
+    )
+
+    def array(samples, node=False, coordinates=False):
+        data = np.asarray([s[0 if coordinates else 1] for s in samples])
+        shape = (nz, ny, nx) if node else (nz - 1, ny - 1, nx - 1)
+        return data.reshape(*shape, *data.shape[1:]).swapaxes(0, 2)
+
+    tensor = np.empty((nx - 1, ny - 1, nz - 1, 3, 3))
+    for (i, j), samples in zip(
+        ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)), stress.values(), strict=True
+    ):
+        tensor[..., i, j] = tensor[..., j, i] = array(samples)
+    axes = tuple(np.arange(n) for n in dimensions)
+    fields = (
+        array(mu),
+        array(current),
+        array(potential, node=True),
+        array(induction),
+        array(field),
+        tensor,
+        array(force),
+    )
+    write_hdf5(
+        h5_file, *axes, *fields, position=array(potential, node=True, coordinates=True)
+    )
+    write_xmf(xmf_file, h5_file, *axes, *fields)
+
+
 def main() -> int:
     args = parse_args()
     mesh_file = Path(args.mesh)
@@ -1398,6 +1434,13 @@ def main() -> int:
         print(f"Paraview XDMF model exported in {xmf_file}.")
         return 0
 
+    with pos_file.open() as stream:
+        header = stream.readline()
+    if header.startswith("// Cylindrical grid "):
+        export_cylindrical(
+            pos_file, h5_file, xmf_file, tuple(map(int, header.split()[3:]))
+        )
+        return 0
     nodes, cells, topology_dimension = parse_msh2_structured_mesh(mesh_file)
     (
         x_coords,

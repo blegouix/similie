@@ -103,7 +103,7 @@ void synchronize_controls(
     publish_or_sync_number(
             problem_parameter_name("1Solver", "0Max iterations"),
             "Max iterations",
-            "Maximum number of iterations for the stationary strong-formulation solver.",
+            "Maximum number of iterations for the stationary solver.",
             static_cast<double>(solver_settings.max_iterations),
             1.0,
             1.e9,
@@ -111,7 +111,7 @@ void synchronize_controls(
     publish_or_sync_number(
             problem_parameter_name("1Solver", "1Relative tolerance"),
             "Relative tolerance",
-            "Relative convergence tolerance for the stationary strong-formulation solver.",
+            "Relative convergence tolerance for the stationary solver.",
             solver_settings.relative_tolerance,
             0.0,
             1.0,
@@ -138,7 +138,7 @@ void synchronize_controls(
     publish_or_sync_number(
             problem_parameter_name("1Solver", "4Criterion"),
             "Criterion",
-            "Stationary strong-formulation criterion used to define the residual equation set.",
+            "Stationary solver criterion used to define the residual equation set.",
             criterion_to_control_value(solver_settings.criterion),
             0.0,
             2.0,
@@ -152,7 +152,7 @@ void synchronize_controls(
     publish_or_sync_number(
             problem_parameter_name("1Solver", "5Preconditioner"),
             "Preconditioner",
-            "Ginkgo preconditioner used by the stationary strong-formulation solver.",
+            "Ginkgo preconditioner used by the stationary solver.",
             preconditioner_to_control_value(solver_settings.preconditioner),
             0.0,
             8.0,

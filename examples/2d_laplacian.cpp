@@ -177,8 +177,8 @@ int main(int argc, char** argv)
     double const R = 2.;
     double const alpha = 0.25;
     ddc::parallel_for_each(
-            potential.domain(),
-            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+            potential.non_indices_domain(),
+            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> elem) {
                 double const r = Kokkos::sqrt(
                         static_cast<double>(
                                 ddc::coordinate(ddc::DiscreteElement<DDimX>(elem))
@@ -187,9 +187,10 @@ int main(int argc, char** argv)
                                 ddc::coordinate(ddc::DiscreteElement<DDimY>(elem))
                                 * ddc::coordinate(ddc::DiscreteElement<DDimY>(elem))));
                 if (r <= R) {
-                    potential.mem(elem) = -alpha * r * r;
+                    potential.mem(elem, ddc::DiscreteElement<DummyIndex>()) = -alpha * r * r;
                 } else {
-                    potential.mem(elem) = alpha * R * R * (2 * Kokkos::log(R / r) - 1);
+                    potential.mem(elem, ddc::DiscreteElement<DummyIndex>())
+                            = alpha * R * R * (2 * Kokkos::log(R / r) - 1);
                 }
             });
     auto potential_host

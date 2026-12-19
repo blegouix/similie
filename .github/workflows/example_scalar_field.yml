@@ -46,12 +46,150 @@ jobs:
         test -f "${BUILD_ROOT}/COMMIT_SHA" || { echo "Missing persistent build at ${BUILD_ROOT}" >&2; exit 1; }
         test "$(cat "${BUILD_ROOT}/COMMIT_SHA")" = "${TARGET_SHA}" || { echo "Build commit tag does not match ${TARGET_SHA}" >&2; exit 1; }
         test -d "${BUILD_ROOT}/build"
+    - name: Run 1000² cell-local-constant-form StrongFormulation
+      id: small-constant
+      shell: bash
+      env:
+        BASIS: cell-local-constant-form
+        ORDER: ''
+        FORMULATION: StrongFormulation
+      run: &run-small-scalar-field |
+        set -euo pipefail
+        result_dir="${RUNNER_TEMP}/2d-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${BASIS}-${FORMULATION}"
+        mkdir -p "${result_dir}"
+        args=(--small --iterations=500 "--formulation=${FORMULATION}" "--reconstruction=${BASIS}")
+        if [[ -n "${ORDER}" ]]; then
+          args+=("--reconstruction-order=${ORDER}")
+        fi
+        if [[ -n "${MASS_QUADRATURE:-}" ]]; then
+          args+=("--mass-quadrature=${MASS_QUADRATURE}")
+        fi
+        container_name="similie-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${BASIS}-${FORMULATION}"
+        trap 'docker rm -f "${container_name}" >/dev/null 2>&1 || true; exit 130' INT TERM
+        docker run --rm --name "${container_name}" --gpus all \
+          --user "$(id -u):$(id -g)" \
+          -e HOME="${BUILD_ROOT}/home" \
+          -e CACHE_ROOT="${BUILD_ROOT}" \
+          -v "${CACHE_ROOT}:${BUILD_ROOT}" \
+          -v "${result_dir}:/results" \
+          -w /results \
+          "${IMAGE_TAG}" \
+          python3 -c '
+        import subprocess, sys, time
+        from pathlib import Path
+        subprocess.run(["nvidia-smi"], check=True)
+        start = time.monotonic()
+        subprocess.run(sys.argv[1:], check=True)
+        elapsed = time.monotonic() - start
+        print(f"Scalar field executable wall time: {elapsed:.3f} s")
+        Path("duration.txt").write_text(f"{elapsed:.6f}\n")
+        ' "${BUILD_ROOT}/build/examples/2d_scalar_field" "${args[@]}" \
+          2>&1 | tee "${result_dir}/run.log" &
+        wait "$!"
+        trap - INT TERM
+        grep -Fxq "Scalar field: ${BASIS}, ${FORMULATION}, 1000x1000, 500 iterations" "${result_dir}/run.log"
+        test -s "${result_dir}/2d_scalar_field.h5"
+        test -s "${result_dir}/2d_scalar_field.xmf"
+        docker run --rm --user "$(id -u):$(id -g)" \
+          -v "${BUILD_ROOT}/build/tests/ai_generated:/checks:ro" \
+          -v "${result_dir}:/results:ro" "${IMAGE_TAG}" \
+          python3 /checks/check_scalar_reconstruction.py \
+          /results/2d_scalar_field.h5 "${BASIS}" "${ORDER:-1}" "${FORMULATION}" 500 "${MASS_QUADRATURE:-}"
+    - name: Run 1000² lagrange 2 StrongFormulation
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: lagrange
+        ORDER: '2'
+        FORMULATION: StrongFormulation
+      run: *run-small-scalar-field
+    - name: Run 1000² splines 3 StrongFormulation
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: splines
+        ORDER: '3'
+        FORMULATION: StrongFormulation
+      run: *run-small-scalar-field
+    - name: Run 1000² fourier StrongFormulation
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: fourier
+        ORDER: ''
+        FORMULATION: StrongFormulation
+      run: *run-small-scalar-field
+    - name: Run 1000² cell-local-constant-form FEEC
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: cell-local-constant-form
+        ORDER: ''
+        FORMULATION: FEEC
+      run: *run-small-scalar-field
+    - name: Run 1000² lagrange 2 FEEC
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: lagrange
+        ORDER: '2'
+        FORMULATION: FEEC
+        MASS_QUADRATURE: gauss-legendre
+      run: *run-small-scalar-field
+    - name: Run 1000² splines 3 FEEC
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: splines
+        ORDER: '3'
+        FORMULATION: FEEC
+      run: *run-small-scalar-field
+    - name: Run 1000² fourier FEEC
+      if: ${{ !cancelled() && steps.small-constant.outcome != 'skipped' }}
+      shell: bash
+      env:
+        BASIS: fourier
+        ORDER: ''
+        FORMULATION: FEEC
+      run: *run-small-scalar-field
+    - name: Report scalar field run durations
+      if: always() && steps.small-constant.outcome != 'skipped'
+      shell: bash
+      run: |
+        set -euo pipefail
+        results="${RUNNER_TEMP}/2d-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        shopt -s nullglob
+        timings=("${results}"/*/duration.txt)
+        {
+          echo '### Scalar field · 1000² · 500 iterations'
+          echo 'Wall time includes startup and output, excluding Docker startup and validation.'
+          echo
+          echo '| Configuration | Seconds |'
+          echo '| --- | ---: |'
+          if (( ${#timings[@]} )); then
+            awk '{ n=split(FILENAME, path, "/"); printf "| %s | %.3f |\n", path[n-1], $0; total+=$0 }
+              END { printf "| **Total (%d/8 completed)** | **%.3f** |\n", NR, total }' "${timings[@]}"
+          fi
+        } >> "${GITHUB_STEP_SUMMARY}"
+    - name: Upload small example outputs
+      if: always() && (steps.small-constant.outcome == 'success' || steps.small-constant.outcome == 'failure')
+      uses: actions/upload-artifact@v7
+      with:
+        name: example-2d_scalar_field-small
+        # Dense floating-point fields compress by only a few percent.
+        compression-level: 0
+        retention-days: 15
+        if-no-files-found: error
+        path: ${{ runner.temp }}/2d-scalar-field-${{ github.run_id }}-${{ github.run_attempt }}/
     - name: Run 2d_scalar_field on GPU
+      id: long-run
       shell: bash
       run: |
         set -o pipefail
         docker image inspect "${IMAGE_TAG}" >/dev/null
-        docker run --rm --gpus all \
+        container_name="similie-scalar-field-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-long"
+        trap 'docker rm -f "${container_name}" >/dev/null 2>&1 || true; exit 130' INT TERM
+        docker run --rm --name "${container_name}" --gpus all \
           --user "$(id -u):$(id -g)" \
           -e HOME="${BUILD_ROOT}/home" \
           -e CACHE_ROOT="${BUILD_ROOT}" \
@@ -65,12 +203,16 @@ jobs:
             git config --global --add safe.directory "*"
             nvidia-smi
             ./examples/2d_scalar_field
-          ' 2>&1 | tee -a "${EXAMPLE_LOG}"
+          ' 2>&1 | tee -a "${EXAMPLE_LOG}" &
+        wait "$!"
+        trap - INT TERM
     - name: Upload example outputs
-      if: always()
+      if: always() && (steps.long-run.outcome == 'success' || steps.long-run.outcome == 'failure')
       uses: actions/upload-artifact@v7
       with:
         name: example-2d_scalar_field
+        # Dense floating-point fields compress by only a few percent.
+        compression-level: 0
         overwrite: true
         retention-days: 15
         if-no-files-found: error

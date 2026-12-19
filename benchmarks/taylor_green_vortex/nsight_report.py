@@ -16,8 +16,9 @@ import subprocess
 import sys
 import time
 
-from ci_campaign import MESH_SIZES, STRATEGIES, execute
+from ci_campaign import execute, suite_cases
 from nsys_report import (
+    CUFFT_RANGE,
     iteration_profiles,
     markdown,
     profiling_environment,
@@ -155,14 +156,18 @@ def merge_hot_samples(plan, samples, detailed, selected):
 
 
 def case_specs():
-    for strategy, flags in enumerate(STRATEGIES, 1):
-        for n in MESH_SIZES:
-            yield (
-                f"TaylorGreen/N={n}/{'+'.join(flags) or 'default'}",
-                f"strategy-{strategy}/N{n}",
-                n,
-                flags,
-            )
+    for spec in suite_cases():
+        yield (
+            spec.nvtx,
+            spec.relative,
+            spec.n,
+            (
+                f"--basis={spec.basis}",
+                f"--order={spec.order}",
+                f"--{spec.formulation}",
+                *spec.flags,
+            ),
+        )
 
 
 def nvtx_filter(case):
@@ -444,6 +449,12 @@ def reconcile_compute_invocations(plan, group, samples):
         invocation = selected[symbol][number - 1]
         expected_label = labels.get((sample["region"], symbol, invocation))
         if expected_label is not None:
+            # Keep Compute's independent transform direction. A mismatch
+            # must remain visible to the coverage check.
+            if expected_label.startswith(CUFFT_RANGE) or sample["label"].startswith(
+                CUFFT_RANGE
+            ):
+                continue
             sample["label"] = expected_label
 
 

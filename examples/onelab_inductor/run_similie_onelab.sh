@@ -32,7 +32,6 @@ mesh_output_dir="$(dirname "${mesh_file}")"
 direct_h5_file="${mesh_output_dir}/similie_linear_magnetostatics.h5"
 default_result_file="${mesh_output_dir}/similie_magnetostatics_inputs.pos"
 legacy_result_file="${mesh_output_dir}/similie_linear_magnetostatics_inputs.pos"
-getdp_l_rel_tolerance="${SIMILIE_ONELAB_GETDP_L_REL_TOLERANCE:-0.20}"
 
 if [[ ! -f "${geometry_file}" ]]; then
     echo "missing inductor geometry file: ${geometry_file}" >&2
@@ -132,9 +131,10 @@ case "${model_dimension}" in
         exit 1
         ;;
 esac
-if [[ -z "${SIMILIE_ONELAB_GETDP_L_REL_TOLERANCE+x}" && "${model_dimension}" -eq 3 ]]; then
-    # TODO restrict tolerance
-    getdp_l_rel_tolerance=0.3
+if [[ "${model_dimension}" -eq 2 ]]; then
+    getdp_l_rel_tolerance="${SIMILIE_ONELAB_GETDP_L_REL_TOLERANCE:-0.03}"
+else
+    getdp_l_rel_tolerance="${SIMILIE_ONELAB_GETDP_L_REL_TOLERANCE:-0.05}"
 fi
 
 getdp_solver_args=()
@@ -142,7 +142,7 @@ if [[ "${model_dimension}" -eq 3 ]]; then
     # Avoid the Coulomb saddle-point system's ILUTP breakdown in the 3D reference.
     # The tree-cotree gauge removes the gradient nullspace; extra fill is needed
     # for the high-permeability core.
-    getdp_solver_args=(-setnumber Flag_GaugeType 0 -Nb_Fill 200)
+    getdp_solver_args=(-setnumber Flag_GaugeType 0 -Nb_Fill 600)
 fi
 
 rm -f "${mesh_file}" "${result_file}" "${paraview_h5_file}" "${paraview_xmf_file}" "${direct_h5_file}"
@@ -175,6 +175,8 @@ if [[ "${solver}" == "getdp" ]]; then
         -setstring "GetDPOutputDir" "${output_dir}/res${model_dimension}d" \
         -setnumber "Input/00FE model" "${fe_model_dimension}" \
         -setnumber "Input/00OpenCASCADE model?" "${open_cascade_model}" \
+        -setnumber "Flag_3Dmodel" "${fe_model_dimension}" \
+        -setnumber "Flag_boolean" "${open_cascade_model}" \
         -setnumber "Flag_NL" "${getdp_flag_nl}" \
         -solve Analysis \
         -v2
@@ -235,6 +237,13 @@ EOF
     2>&1 \
     | sed -u '/^Info[[:space:]]*: SimiLie -[[:space:]]*$/d' \
     | tee "${log_file}"
+
+# Gmsh can exit successfully after an ONELAB client error. Require a
+# completed solve in this invocation before reading any existing output.
+if ! grep -q 'SimiLie solver diagnostics:' "${log_file}"; then
+    echo "Missing SimiLie inductor solver diagnostics" >&2
+    exit 1
+fi
 
 actual_result_file="${result_file}"
 if [[ ! -f "${actual_result_file}" ]]; then
@@ -387,60 +396,47 @@ def parse_mesh_airgap_geometry(
             xs[tag] = float(x_str)
             ys[tag] = float(y_str)
             zs[tag] = float(z_str)
-        length_z = max(zs) - min(zs)
         for line in stream:
             if line.strip() == "$Elements":
                 break
         else:
             raise RuntimeError("missing $Elements section in mesh file")
         element_count = int(next(stream).strip())
-        airgap_cells: list[tuple[float, float, float, float, float, float]] = []
-        mesh_dimension = None
+        airgap_cells: list[tuple[float, float, float]] = []
         for _ in range(element_count):
             parts = next(stream).split()
             element_type = int(parts[1])
-            if element_type not in (3, 5):
+            if element_type not in (3, 5, 6):
                 continue
             num_tags = int(parts[2])
             physical_tag = int(parts[3]) if num_tags > 0 else 0
             if physical_tag != airgap_tag:
                 continue
-            node_count_for_element = 4 if element_type == 3 else 8
+            node_count_for_element = {3: 4, 5: 8, 6: 6}[element_type]
             node_tags = [int(value) for value in parts[3 + num_tags : 3 + num_tags + node_count_for_element]]
-            x_values = [xs[tag] for tag in node_tags]
             y_values = [ys[tag] for tag in node_tags]
-            z_values = [zs[tag] for tag in node_tags]
-            airgap_cells.append(
-                (
-                    min(x_values),
-                    max(x_values),
-                    min(y_values),
-                    max(y_values),
-                    min(z_values),
-                    max(z_values),
-                )
-            )
-            mesh_dimension = 2 if element_type == 3 else 3
+            top = max(y_values)
+            if element_type == 3:
+                x_values = [xs[tag] for tag in node_tags]
+                area = (max(x_values) - min(x_values)) * logged_length_z
+            else:
+                # The prism and hex end faces follow Gmsh's cyclic order.
+                face = [t for t in node_tags if abs(ys[t] - top) < 1.e-12]
+                if len(face) not in (3, 4):
+                    raise RuntimeError("expected an extruded triangular or quadrilateral gap face")
+                area = 0.5 * abs(sum(
+                    xs[t] * zs[face[i - 1]] - zs[t] * xs[face[i - 1]]
+                    for i, t in enumerate(face)
+                ))
+            airgap_cells.append((min(y_values), top, area))
     if not airgap_cells:
         raise RuntimeError("failed to locate any AIRGAP cells in mesh file")
-    top_y = max(cell[3] for cell in airgap_cells)
-    gap_min_y = min(cell[2] for cell in airgap_cells)
-    gap_length = top_y - gap_min_y
-    tol = 1.0e-12
-    if mesh_dimension == 2:
-        length_z = logged_length_z
-        upper_surface_measure = sum(
-            (cell[1] - cell[0]) * length_z
-            for cell in airgap_cells
-            if abs(cell[3] - top_y) < tol
-        )
-    else:
-        upper_surface_measure = sum(
-            (cell[1] - cell[0]) * (cell[5] - cell[4])
-            for cell in airgap_cells
-            if abs(cell[3] - top_y) < tol
-        )
-    return upper_surface_measure, gap_length, length_z
+    top_y = max(top for _, top, _ in airgap_cells)
+    gap_length = top_y - min(bottom for bottom, _, _ in airgap_cells)
+    upper_surface_measure = sum(
+        area for _, top, area in airgap_cells if abs(top - top_y) < 1.e-12
+    )
+    return upper_surface_measure, gap_length, logged_length_z
 
 
 log_file = Path(sys.argv[1])
@@ -463,7 +459,7 @@ surface_measure, gap_length, length_z = parse_mesh_airgap_geometry(
     mesh_file, airgap_tag, logged_length_z
 )
 mu0 = 4.0e-7 * math.pi
-# SimiLie reports conventional inductance N*Phi/I for the represented geometry.
+# Both solvers use winding flux linkage in 2D and the integral of B.H / I^2 in 3D.
 # GetDP's post-processing additionally restores the inherited symmetry copies.
 similie_l = similie_logged_l * symmetry_factor
 # AIRGAP covers the entire central pole of the full device. With zero core

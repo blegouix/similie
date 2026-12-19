@@ -116,7 +116,7 @@ Function {
     vDir[]   = Vector[ 0, 0, Idir[]] ;
   Else
     SurfCoil[] = hcoil * wcoil ;
-    vDir[] = -( // change of sign for coherence with 2D model
+    vDir[] = ( // Positive z on the left leg, as in the structured model
       (Fabs[X[]]<=wcoreE && Z[]>= Lz/2) ? Vector[ 1, 0, 0]:
       (Fabs[X[]]<=wcoreE && Z[]<=-Lz/2) ? Vector[-1, 0, 0]:
       (Fabs[Z[]]<=Lz/2   && X[]>= wcoreE) ? Vector[ 0, 0, -1]:
@@ -125,6 +125,12 @@ Function {
       (X[]>wcoreE && Z[]<-Lz/2) ? Vector[ Sin[Atan2[Z[]+Lz/2,X[]-wcoreE]#1], 0, -Cos[#1]]:
       (X[]<-wcoreE && Z[]>Lz/2) ? Vector[ Sin[Atan2[Z[]-Lz/2,X[]+wcoreE]#1], 0, -Cos[#1]]:
       Vector[ Sin[Atan2[Z[]+Lz/2,X[]+wcoreE]#1], 0, -Cos[#1]] );
+    // J = curl(stream). The stream extends across the centre of the
+    // winding, so the load annihilates gradients even on faceted turns.
+    dxCoil[] = (Fabs[X[]] > wcoreE) ? Fabs[X[]]-wcoreE : 0.;
+    dzCoil[] = (Fabs[Z[]] > Lz/2) ? Fabs[Z[]]-Lz/2 : 0.;
+    distCoil[] = Sqrt[dxCoil[]^2 + dzCoil[]^2];
+    stream[] = Vector[0, (Y[] > htot/2-hcoreE && Y[] < htot/2-hcoreE+hcoil && distCoil[] < wcoil) ? wcoil-distCoil[] : 0., 0];
   EndIf
 
   pA = (Flag_AnalysisType==0) ? Pi/2: 0.;

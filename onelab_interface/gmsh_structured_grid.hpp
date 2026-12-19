@@ -6,11 +6,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <numbers>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -34,6 +37,7 @@ struct HexahedralCell
 {
     int physical_tag;
     std::array<std::size_t, 8> node_tags;
+    bool prism = false;
 };
 
 struct QuadrilateralCell
@@ -112,6 +116,20 @@ struct StructuredGrid2D
 
 struct StructuredGrid3D
 {
+    bool cylindrical = false;
+    MeshNode center(std::size_t i, std::size_t j, std::size_t k) const
+    {
+        MeshNode p {};
+        for (int n = 0; n < 8; ++n) {
+            auto const& v
+                    = ordered_nodes[node_index(i + (n & 1), j + ((n >> 1) & 1), k + (n >> 2))];
+            p.x += v.x / 8.;
+            p.y += v.y / 8.;
+            p.z += v.z / 8.;
+        }
+        return p;
+    }
+
     std::vector<double> x_coords;
     std::vector<double> y_coords;
     std::vector<double> z_coords;
@@ -315,7 +333,7 @@ inline SupportedMesh parse_supported_msh2_mesh(std::filesystem::path const& mesh
                         stream >> cell.node_tags[k];
                     }
                     quadrilateral_cells.push_back(cell);
-                } else if (element_type == 5) {
+                } else if (element_type == 5 || element_type == 6) {
                     if (supported_topology_dimension == 0) {
                         supported_topology_dimension = 3;
                     } else if (supported_topology_dimension != 3) {
@@ -323,9 +341,10 @@ inline SupportedMesh parse_supported_msh2_mesh(std::filesystem::path const& mesh
                                 "unsupported mesh topology: SimiLie currently requires the whole "
                                 "mesh to be made of quadrilaterals or hexahedra");
                     }
-                    HexahedralCell cell;
+                    HexahedralCell cell {};
+                    cell.prism = element_type == 6;
                     cell.physical_tag = tags.empty() ? 0 : tags[0];
-                    for (std::size_t k = 0; k < cell.node_tags.size(); ++k) {
+                    for (std::size_t k = 0; k < (cell.prism ? 6 : 8); ++k) {
                         stream >> cell.node_tags[k];
                     }
                     hexahedral_cells.push_back(cell);
@@ -473,8 +492,107 @@ inline StructuredGrid2D build_structured_grid(QuadrilateralMesh const& mesh)
     return grid;
 }
 
+// A prism fan is a tensor grid with a collapsed angular edge at r=0.
+// Recover rings by graph distance from the axis, then check every element
+// against the inferred ordering, including the last-to-first sector.
+inline StructuredGrid3D cylindrical_grid(HexahedralMesh const& mesh)
+{
+    StructuredGrid3D grid;
+    grid.cylindrical = true;
+    std::map<std::size_t, std::vector<std::size_t>> neighbors;
+    std::map<std::size_t, int> radius;
+    std::queue<std::size_t> frontier;
+    using Key = std::array<std::size_t, 8>;
+    std::map<Key, HexahedralCell> elements;
+    for (auto const& cell : mesh.cells) {
+        Key key = cell.node_tags;
+        std::sort(key.begin(), key.end());
+        if (!elements.emplace(key, cell).second)
+            throw std::runtime_error("Duplicate cylindrical element");
+        int const n = cell.prism ? 3 : 4;
+        for (int i = 0; i < 2 * n; ++i) {
+            auto& adjacent = neighbors[cell.node_tags[i]];
+            adjacent.push_back(cell.node_tags[i / n * n + (i + 1) % n]);
+            adjacent.push_back(cell.node_tags[i / n * n + (i + n - 1) % n]);
+        }
+    }
+    for (auto const& node : mesh.nodes) {
+        grid.y_coords.push_back(node.y);
+        if (std::hypot(node.x, node.z) < COORD_TOL) {
+            frontier.push(node.tag);
+            radius.emplace(node.tag, 0);
+        }
+    }
+    grid.y_coords = unique_sorted(std::move(grid.y_coords));
+    if (frontier.size() != grid.ny() || grid.ny() < 2)
+        throw std::runtime_error("Expected a single cylindrical y-axis");
+    int last = 0;
+    while (!frontier.empty()) {
+        auto const tag = frontier.front();
+        frontier.pop();
+        for (auto other : neighbors[tag])
+            if (radius.emplace(other, radius.at(tag) + 1).second) {
+                last = radius.at(other);
+                frontier.push(other);
+            }
+    }
+    if (!last || radius.size() != mesh.nodes.size())
+        throw std::runtime_error("Disconnected cylindrical mesh");
+    std::size_t const sectors = mesh.cells.size() / last / (grid.ny() - 1);
+    if (sectors < 4 || sectors * last * (grid.ny() - 1) != mesh.cells.size())
+        throw std::runtime_error("Incomplete cylindrical mesh");
+    for (int i = 0; i <= last; ++i)
+        grid.x_coords.push_back(i);
+    for (std::size_t k = 0; k <= sectors; ++k)
+        grid.z_coords.push_back(k);
+    std::vector<std::vector<MeshNode>> rings(grid.nx() * grid.ny());
+    for (auto const& p : mesh.nodes)
+        rings[grid.node_index(radius.at(p.tag), nearest_index(grid.y_coords, p.y), 0)].push_back(p);
+    grid.ordered_nodes.resize(grid.nx() * grid.ny() * grid.nz());
+    for (std::size_t j = 0; j < grid.ny(); ++j)
+        for (std::size_t i = 0; i < grid.nx(); ++i) {
+            auto& ring = rings[grid.node_index(i, j, 0)];
+            if (ring.size() != (i ? sectors : 1))
+                throw std::runtime_error("Inconsistent cylindrical ring size");
+            auto angle = [](MeshNode const& p) {
+                double const a = std::atan2(p.z, p.x);
+                return a < -COORD_TOL ? a + 2 * std::numbers::pi : a;
+            };
+            std::sort(ring.begin(), ring.end(), [&](MeshNode const& a, MeshNode const& b) {
+                return angle(a) < angle(b);
+            });
+            for (std::size_t k = 0; k <= sectors; ++k) {
+                auto const& node = ring[k % ring.size()];
+                grid.ordered_nodes[grid.node_index(i, j, k)] = node;
+                grid.node_indices_by_tag
+                        .try_emplace(node.tag, std::array<std::size_t, 3> {i, j, k});
+            }
+        }
+    for (std::size_t k = 0; k < sectors; ++k)
+        for (std::size_t j = 0; j < grid.ncell_y(); ++j)
+            for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
+                Key key {};
+                for (int n = 0; n < 8; ++n) {
+                    if (!i && n >= 4 && !(n & 1))
+                        continue;
+                    key[n] = grid.ordered_nodes[grid.node_index(
+                                                        i + (n & 1),
+                                                        j + ((n >> 1) & 1),
+                                                        k + (n >> 2))]
+                                     .tag;
+                }
+                std::sort(key.begin(), key.end());
+                if (!elements.contains(key))
+                    throw std::runtime_error("Cylindrical mesh connectivity mismatch");
+                grid.ordered_cells.push_back(elements.at(key));
+            }
+    return grid;
+}
+
 inline StructuredGrid3D build_structured_grid(HexahedralMesh const& mesh)
 {
+    if (std::any_of(mesh.cells.begin(), mesh.cells.end(), [](auto const& c) { return c.prism; }))
+        return cylindrical_grid(mesh);
     StructuredGrid3D grid;
     grid.x_coords.reserve(mesh.nodes.size());
     grid.y_coords.reserve(mesh.nodes.size());

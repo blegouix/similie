@@ -64,6 +64,7 @@ jobs:
       run: |
         docker image inspect "${IMAGE_TAG}" >/dev/null
         docker run --rm --gpus all \
+          -e SIMILIE_REQUIRE_CONVERGENCE=1 \
           --user "$(id -u):$(id -g)" \
           -e HOME="${BUILD_ROOT}/home" \
           -e CACHE_ROOT="${BUILD_ROOT}" \
@@ -111,6 +112,7 @@ jobs:
       run: |
         docker image inspect "${IMAGE_TAG}" >/dev/null
         docker run --rm \
+          -e SIMILIE_REQUIRE_CONVERGENCE=1 \
           --user "$(id -u):$(id -g)" \
           -e HOME="${BUILD_ROOT}/home" \
           -e CACHE_ROOT="${BUILD_ROOT}" \

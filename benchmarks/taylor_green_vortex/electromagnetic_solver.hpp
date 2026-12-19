@@ -37,10 +37,10 @@ struct ElectromagneticReference
     static constexpr double electric_resistivity = 10;
 };
 
-/** EHD: evolve charge and reconstruct electrostatic D by a periodic Gauss solve.
- * MHD: evolve closed primal magnetic two-cochains. FMHD: also evolve electric
- * one-cochains and charge, using the same current in Ampere and continuity.
- * Native d and delta give d B_t=0 and (div D-charge)_t=0 in FMHD.
+/** EHD: evolve charge and reconstruct electrostatic D by a periodic Gauss
+ * solve. MHD: evolve closed primal magnetic two-cochains. FMHD: also evolve
+ * electric one-cochains and charge, using the same current in Ampere and
+ * continuity. Native d and delta give d B_t=0 and (div D-charge)_t=0 in FMHD.
  * Fluid energy is evolved separately with J.E, paired on the same edges as
  * Ampere/Ohm. The library assembly's Fluid energy convention applies here.
  * \important This operator and documentation is fully AI-generated.
@@ -60,34 +60,34 @@ public:
     // NVCC requires methods enclosing extended device lambdas to be public.
     void potential_displacement()
     {
-        m_grid.gradient(potential, m_edges);
-        Field const edges = m_edges;
-        Kokkos::parallel_for(
-                "electric_potential_gradient",
-                m_grid.cells,
-                KOKKOS_LAMBDA(int i) {
-                    for (int a = 0; a < 3; ++a)
-                        edges(a, i) *= -ElectromagneticReference::permittivity;
-                });
-        m_dec.reduce_one_form(edges, m_d);
+        // D = -epsilon d phi is already an edge cochain. A vertex
+        // observation followed by projection would discard modes.
+        m_dec.derivative_scalar(potential, m_d);
+        KokkosBlas::
+                scal(field_entries(m_d),
+                     -ElectromagneticReference::permittivity,
+                     field_entries(m_d));
     }
     void reconstruct_electrostatic()
     {
         ProfilingRegion const region("electric-potential/reconstruction");
         Field const charge = charge_density, source = m_poisson_rhs;
+        auto const weights = m_grid.volume;
         double mean, square;
         Kokkos::parallel_reduce(
                 "net_charge",
                 m_grid.cells,
-                KOKKOS_LAMBDA(int i, double& sum) { sum += charge(0, i); },
+                KOKKOS_LAMBDA(int i, double& sum) { sum += weights(i) * charge(0, i); },
                 mean);
         Kokkos::parallel_reduce(
                 "charge_norm",
                 m_grid.cells,
-                KOKKOS_LAMBDA(int i, double& sum) { sum += charge(0, i) * charge(0, i); },
+                KOKKOS_LAMBDA(int i, double& sum) {
+                    sum += weights(i) * charge(0, i) * charge(0, i);
+                },
                 square);
-        mean /= m_grid.cells;
-        if (std::abs(mean) > 1e-10 * std::max(std::sqrt(square / m_grid.cells), 1e-12))
+        mean /= m_grid.total_volume;
+        if (std::abs(mean) > 1e-10 * std::max(std::sqrt(square / m_grid.total_volume), 1e-12))
             throw std::runtime_error("Periodic EHD requires zero net charge");
         Kokkos::parallel_for(
                 "electric_poisson_source",
@@ -95,7 +95,10 @@ public:
                 KOKKOS_LAMBDA(int i) {
                     source(i, 0) = (charge(0, i) - mean) / ElectromagneticReference::permittivity;
                 });
-        similie::solvers::StrongFormulationSolverSettings const settings = m_solver.settings();
+        if (m_configuration.feec)
+            m_dec.mass<0>(source);
+        similie::solvers::StrongFormulationSolverSettings const settings
+                = m_solver.settings(m_poisson.mixed_system(), m_grid);
         similie::solvers::StrongFormulationSolverDiagnostics const result = profiled_poisson_solve(
                 "electric-potential",
                 Kokkos::DefaultExecutionSpace(),
@@ -116,9 +119,9 @@ public:
         Kokkos::parallel_reduce(
                 "electric_potential_mean",
                 m_grid.cells,
-                KOKKOS_LAMBDA(int i, double& value) { value += phi(0, i); },
+                KOKKOS_LAMBDA(int i, double& value) { value += weights(i) * phi(0, i); },
                 sum);
-        double const shift = sum / m_grid.cells;
+        double const shift = sum / m_grid.total_volume;
         Kokkos::parallel_for(
                 "electric_potential_gauge",
                 m_grid.cells,
@@ -126,7 +129,19 @@ public:
                     phi(0, i) -= shift;
                     solution(i, 0) = phi(0, i);
                 });
-        potential_displacement();
+        if (m_poisson.mixed_system()) {
+            Field const displacement_cochain = m_d;
+            int const cells = m_grid.cells;
+            double const scale = -m_grid.h * ElectromagneticReference::permittivity;
+            Kokkos::parallel_for(
+                    "mixed electric flux",
+                    cells,
+                    KOKKOS_LAMBDA(int i) {
+                        for (int c = 0; c < 3; ++c)
+                            displacement_cochain(c, i) = scale * solution(cells + 3 * i + c, 0);
+                    });
+        } else
+            potential_displacement();
     }
 
     // State slots: charge, D(one-cochain)[3], B(two-cochain)[3]. Inactive slots stay zero.
@@ -137,7 +152,7 @@ public:
     ElectromagneticSolver(StructuredGrid& grid, VorticityDEC& forms)
         : m_grid(grid)
         , m_dec(forms)
-        , m_poisson(grid)
+        , m_poisson(grid, forms, grid.configuration.coupling == Coupling::EHD)
         , m_solver(grid.n, 1, grid.h)
         , m_configuration(grid.configuration)
         , m_initial("initial_em", 7, grid.cells)
@@ -157,8 +172,8 @@ public:
         , m_motional_edges("motional_edges", 3, grid.cells)
         , m_displacement_edges("displacement_edges", 3, grid.cells)
         , m_magnetic_faces("magnetic_faces", 3, grid.cells)
-        , m_poisson_rhs("electric_poisson_rhs", grid.cells, 1)
-        , m_poisson_solution("electric_poisson_solution", grid.cells, 1)
+        , m_poisson_rhs("electric_poisson_rhs", m_poisson.size(), 1)
+        , m_poisson_solution("electric_poisson_solution", m_poisson.size(), 1)
         , state("em_state", 7, grid.cells)
         , induction("induction", 3, grid.cells)
         , displacement("displacement", 3, grid.cells)
@@ -188,16 +203,13 @@ public:
         Kokkos::deep_copy(m_b, 0.0);
         Kokkos::deep_copy(m_d, 0.0);
         Kokkos::deep_copy(potential, 0.0);
-        int const n = m_grid.n;
-        double const h = m_grid.h;
+        auto const map = m_grid.mapping;
         Field const faces = m_edges, phi = potential;
         Kokkos::parallel_for(
                 "electromagnetic_initial_condition",
                 m_grid.cells,
                 KOKKOS_LAMBDA(int i) {
-                    double const x = -std::numbers::pi + (i / (n * n)) * h;
-                    double const y = -std::numbers::pi + ((i / n) % n) * h;
-                    double const z = -std::numbers::pi + (i % n) * h;
+                    auto const [x, y, z] = map.position(i);
                     double const amplitude = ElectromagneticReference::magnetic_amplitude;
                     faces(0, i) = 0;
                     faces(1, i) = 0;
@@ -206,7 +218,7 @@ public:
                                 * cos(z);
                 });
         if (magnetic()) {
-            m_dec.reduce_one_form(faces, m_e);
+            m_dec.project_one_form(faces, m_e, false);
             m_dec.derivative_one_form(m_e, m_b);
             Kokkos::parallel_for(
                     "magnetic_harmonic_coefficient",
@@ -216,8 +228,11 @@ public:
                         faces(1, i) = 0;
                         faces(2, i) = ElectromagneticReference::guide_field;
                     });
-            m_dec.reduce_two_form(faces, m_curl);
-            KokkosBlas::axpby(1.0, m_curl, 1.0, m_b);
+            // The guide field is closed. Integrate the mapped face with
+            // its corner geometry, independently of the interpolation
+            // of the periodic potential.
+            m_dec.reduce_two_form(faces, m_curl, bool(m_grid.mapped_hodge), true);
+            KokkosBlas::axpby(1.0, field_entries(m_curl), 1.0, field_entries(m_b));
         }
         if (electric()) {
             potential_displacement();
@@ -237,7 +252,7 @@ public:
                 });
     }
     // Reconstruct geometry-dependent fields, then evaluate exchange and all EM rates.
-    void evaluate(Field const& velocity)
+    void evaluate(Field const& velocity, IncompressibleSolver const* fluid)
     {
         ProfilingRegion const region("electromagnetic/evaluate");
         std::chrono::steady_clock::time_point const started = std::chrono::steady_clock::now();
@@ -256,8 +271,8 @@ public:
                 });
         if (coupling == Coupling::EHD)
             reconstruct_electrostatic();
-        m_dec.reconstruct_two_form(b, induction);
-        m_dec.reconstruct_one_form(d, displacement);
+        m_dec.reconstruct_two_form(b, induction, FormSampling::Vertex);
+        m_dec.reconstruct_one_form(d, displacement, FormSampling::Vertex);
         Field const ampere = m_ampere;
         if (magnetic()) {
             ProfilingRegion const equation_region("equation/ampere");
@@ -273,59 +288,75 @@ public:
             Kokkos::deep_copy(ampere, 0.0);
         Field const j = m_j, e = m_e, motion = m_motional, work = m_edges;
         Field const bn = induction, dn = displacement;
-        // Evaluate sector laws on reconstructed coefficient fields.
-        Kokkos::parallel_for(
-                "electromagnetic_transport",
-                m_grid.cells,
-                KOKKOS_LAMBDA(int i) {
-                    sil::exterior::Form<std::array<double, 3>> const
-                            u {velocity(0, i), velocity(1, i), velocity(2, i)};
-                    sil::exterior::Form<std::array<double, 3>> const
-                            magnetic {bn(0, i), bn(1, i), bn(2, i)};
-                    similie::physics::magnetodynamics::Magnetodynamics const magnetic_model(
-                            ElectromagneticReference::permeability);
-                    similie::physics::electromagnetism::Electromagnetism const maxwell_model(
-                            ElectromagneticReference::permittivity,
-                            ElectromagneticReference::permeability);
-                    similie::physics::electrodynamics::Electrodynamics const electric_model(
-                            ElectromagneticReference::permittivity);
-                    sil::exterior::Form<std::array<double, 3>> const motional
-                            = coupling == Coupling::MHD
-                                      ? magnetic_model.ohm_electric_field(u, magnetic, {})
-                                      : maxwell_model.rest_frame_electric_field(u, {}, magnetic);
-                    sil::exterior::Form<std::array<double, 3>> const advected
-                            = electric_model
-                                      .current(sil::exterior::Form<double>(charge(0, i)), u, {});
-                    for (int a = 0; a < 3; ++a) {
-                        motion(a, i) = motional[a];
-                        work(a, i) = advected[a];
-                    }
-                });
-        // Material laws receive pointwise fields; reduce only their results.
-        Kokkos::deep_copy(m_motional_edges, motion);
         if (coupling == Coupling::MHD) {
+            // B_t = -L_u B - d(eta J). The ideal electric field is i_u B.
+            // Compressible velocity comes from primitive variables at vertices.
+            if (!fluid)
+                m_dec.project_one_form(velocity, work, false);
+            m_dec.lie_derivative_closed(
+                    fluid ? fluid->velocity_cochain() : work,
+                    b,
+                    m_curl,
+                    e,
+                    fluid ? fluid->mean_velocity : std::array<double, 3> {});
             Kokkos::deep_copy(j, ampere);
-            m_dec.reconstruct_one_form(j, current);
-            Field const current_value = current;
+            if (resistive) {
+                // Evaluate the material law on reconstructed forms and use
+                // the same resistive one-cochain for work and Faraday.
+                m_dec.reconstruct_one_form(j, motion);
+                Kokkos::parallel_for(
+                        "mhd_resistive_field",
+                        m_grid.cells,
+                        KOKKOS_LAMBDA(int i) {
+                            similie::physics::magnetodynamics::ResistiveMagnetodynamics const
+                                    model(ElectromagneticReference::permeability,
+                                          ElectromagneticReference::magnetic_resistivity);
+                            sil::exterior::Form<std::array<double, 3>> const conduction
+                                    = model.ohm_electric_field(
+                                            {},
+                                            {},
+                                            {motion(0, i), motion(1, i), motion(2, i)});
+                            for (int a = 0; a < 3; ++a)
+                                motion(a, i) = conduction[a];
+                        });
+                m_dec.reduce_one_form(motion, work);
+                KokkosBlas::axpby(1., field_entries(work), 1., field_entries(e));
+                m_dec.derivative_one_form(work, m_motional_edges);
+                KokkosBlas::axpby(1., field_entries(m_motional_edges), 1., field_entries(m_curl));
+            }
+        } else {
+            // Evaluate sector laws on reconstructed coefficient fields.
             Kokkos::parallel_for(
-                    "mhd_ohm_law",
+                    "electromagnetic_transport",
                     m_grid.cells,
                     KOKKOS_LAMBDA(int i) {
-                        similie::physics::magnetodynamics::ResistiveMagnetodynamics const
-                                model(ElectromagneticReference::permeability,
-                                      ElectromagneticReference::magnetic_resistivity);
-                        sil::exterior::Form<std::array<double, 3>> const conduction
-                                = model.ohm_electric_field(
-                                        {},
-                                        {},
-                                        {current_value(0, i),
-                                         current_value(1, i),
-                                         current_value(2, i)});
-                        for (int a = 0; a < 3; ++a)
-                            work(a, i) = motion(a, i) + (resistive ? conduction[a] : 0.0);
+                        sil::exterior::Form<std::array<double, 3>> const
+                                u {velocity(0, i), velocity(1, i), velocity(2, i)};
+                        sil::exterior::Form<std::array<double, 3>> const
+                                magnetic {bn(0, i), bn(1, i), bn(2, i)};
+                        similie::physics::electromagnetism::Electromagnetism const maxwell_model(
+                                ElectromagneticReference::permittivity,
+                                ElectromagneticReference::permeability);
+                        similie::physics::electrodynamics::Electrodynamics const electric_model(
+                                ElectromagneticReference::permittivity);
+                        sil::exterior::Form<std::array<double, 3>> const motional
+                                = maxwell_model.rest_frame_electric_field(u, {}, magnetic);
+                        sil::exterior::Form<std::array<double, 3>> const advected
+                                = electric_model.current(
+                                        sil::exterior::Form<double>(charge(0, i)),
+                                        u,
+                                        {});
+                        for (int a = 0; a < 3; ++a) {
+                            motion(a, i) = motional[a];
+                            work(a, i) = advected[a];
+                        }
                     });
-            m_dec.reduce_one_form(work, e);
-        } else {
+            // Material laws receive pointwise fields; reduce only their results.
+            Kokkos::deep_copy(m_motional_edges, motion);
+            // E=D/epsilon is a linear map on the same edges. Retain all
+            // modes (including Nyquist) for Faraday and electric work.
+            m_dec.reconstruct_one_form(d, m_displacement_edges);
+            Field const edge_d = m_displacement_edges;
             Field const electric_values = electric_field;
             Kokkos::parallel_for(
                     "electric_ohm_law",
@@ -342,7 +373,7 @@ public:
                                                  ? model.permittivity * motion(a, i)
                                                  : 0);
                         sil::exterior::Form<std::array<double, 3>> const electric
-                                = model.electric_field({dn(0, i), dn(1, i), dn(2, i)});
+                                = model.electric_field({edge_d(0, i), edge_d(1, i), edge_d(2, i)});
                         sil::exterior::Form<std::array<double, 3>> const conduction
                                 = model.conduction_current(effective_displacement);
                         for (int a = 0; a < 3; ++a) {
@@ -352,10 +383,10 @@ public:
                         }
                     });
             m_dec.reduce_one_form(electric_values, e);
-            m_dec.reduce_one_form(work, j);
+            m_dec.project_one_form(work, j);
         }
-        m_dec.reconstruct_one_form(j, current);
-        m_dec.reconstruct_one_form(e, electric_field);
+        m_dec.reconstruct_one_form(j, current, FormSampling::Vertex);
+        m_dec.reconstruct_one_form(e, electric_field, FormSampling::Vertex);
         Field const jn = current, acceleration = force;
         Kokkos::parallel_for(
                 "lorentz_force",
@@ -385,20 +416,28 @@ public:
                     for (int a = 0; a < 3; ++a)
                         acceleration(a, i) = force_value[a];
                 });
-        m_dec.reconstruct_one_form(j, m_current_edges);
-        m_dec.reconstruct_one_form(e, m_electric_edges);
+        // Pair J and E with the same discrete Hodge mass as Ampere and
+        // Faraday. Weight one argument and keep point samples for material laws.
+        m_dec.reconstruct_one_form(j, m_current_edges, FormSampling::WeightedMean);
+        m_dec.reconstruct_one_form(e, m_electric_edges, FormSampling::Mean);
         Field const je = m_current_edges, ee = m_electric_edges, me = m_motional_edges,
-                    power = fluid_power, heating = joule_heating;
+                    power = fluid_power;
+        auto const heating = Kokkos::subview(joule_heating, 0, Kokkos::ALL);
         KokkosBlas::dot(Kokkos::subview(power, 0, Kokkos::ALL), je, ee);
         if (!resistive)
             Kokkos::deep_copy(heating, 0.0);
         else if (coupling == Coupling::MHD) {
-            KokkosBlas::dot(Kokkos::subview(heating, 0, Kokkos::ALL), je, je);
+            KokkosBlas::dot(heating, current, current);
             KokkosBlas::scal(heating, ElectromagneticReference::magnetic_resistivity, heating);
         } else {
             // Joule heating uses the electric field in the material rest frame.
-            KokkosBlas::axpby(coupling == Coupling::FMHD ? 1.0 : 0.0, me, 1.0, ee);
-            KokkosBlas::dot(Kokkos::subview(heating, 0, Kokkos::ALL), ee, ee);
+            Kokkos::deep_copy(ee, electric_field);
+            KokkosBlas::
+                    axpby(coupling == Coupling::FMHD ? 1.0 : 0.0,
+                          field_entries(me),
+                          1.0,
+                          field_entries(ee));
+            KokkosBlas::dot(heating, ee, ee);
             KokkosBlas::
                     scal(heating, 1.0 / ElectromagneticReference::electric_resistivity, heating);
         }
@@ -408,12 +447,18 @@ public:
         }
         {
             ProfilingRegion const equation_region("equation/faraday");
-            if (magnetic())
+            // Full Maxwell evolves D independently. Its electric field
+            // cannot be inferred from transport of the magnetic flux.
+            if (coupling == Coupling::FMHD)
                 m_dec.derivative_one_form(e, m_curl);
-            else
+            else if (coupling == Coupling::EHD)
                 Kokkos::deep_copy(m_curl, 0.0);
         }
         ProfilingRegion assembly_region("shared-electromagnetic-assembly");
+        // Maxwell evolution combines like components on their native
+        // edges/faces. Use the same current cochain as charge continuity.
+        m_dec.reconstruct_one_form(j, m_motional_edges);
+        Field const edge_current = m_motional_edges;
         m_dec.reconstruct_one_form(ampere, m_current_edges);
         m_dec.reconstruct_two_form(m_curl, m_electric_edges);
         Field const rate = m_rate, div = m_work, curl = m_electric_edges,
@@ -430,7 +475,7 @@ public:
                             = model(sil::exterior::Form<double>(div(0, i)),
                                     {ampere_value(0, i), ampere_value(1, i), ampere_value(2, i)},
                                     {curl(0, i), curl(1, i), curl(2, i)},
-                                    {jn(0, i), jn(1, i), jn(2, i)});
+                                    {edge_current(0, i), edge_current(1, i), edge_current(2, i)});
                     rate(0, i) = coupling == Coupling::MHD
                                          ? 0
                                          : static_cast<double>(update.charge_density);
@@ -487,7 +532,7 @@ public:
     double timestep_limit() const
     {
         double limit = m_configuration.coupling == Coupling::FMHD
-                               ? 0.15 * m_grid.h
+                               ? 0.15 * m_grid.spacing
                                          * std::sqrt(
                                                  ElectromagneticReference::permittivity
                                                  * ElectromagneticReference::permeability)
@@ -496,7 +541,8 @@ public:
             if (m_configuration.coupling == Coupling::MHD)
                 limit = std::
                         min(limit,
-                            0.1 * m_grid.h * m_grid.h * ElectromagneticReference::permeability
+                            0.1 * m_grid.spacing * m_grid.spacing
+                                    * ElectromagneticReference::permeability
                                     / ElectromagneticReference::magnetic_resistivity);
             else
                 limit = std::
@@ -509,15 +555,18 @@ public:
 
     double field_energy_rate()
     {
-        Field const rate = m_rate, phi = potential;
+        Field const rate = m_rate;
         if (m_configuration.coupling == Coupling::EHD) {
+            Field const phi = m_work;
+            Kokkos::deep_copy(phi, potential);
+            m_grid.transpose_scalar_pairing(phi.data());
             double value;
             Kokkos::parallel_reduce(
                     "electrostatic_energy_rate",
                     m_grid.cells,
                     KOKKOS_LAMBDA(int i, double& sum) { sum += phi(0, i) * rate(0, i); },
                     value);
-            return value / m_grid.cells;
+            return value / m_grid.total_volume;
         }
         Field const electric_rate = m_edges, magnetic_rate = m_curl;
         Kokkos::parallel_for(
@@ -529,8 +578,8 @@ public:
                         magnetic_rate(a, i) = rate(a + 4, i);
                     }
                 });
-        m_dec.reconstruct_one_form(electric_rate, m_motional_edges);
-        m_dec.reconstruct_two_form(magnetic_rate, m_current_edges);
+        m_dec.reconstruct_one_form(electric_rate, m_motional_edges, FormSampling::Mean);
+        m_dec.reconstruct_two_form(magnetic_rate, m_current_edges, FormSampling::Mean);
         Field const d = m_displacement_edges, b = m_magnetic_faces, ddot = m_motional_edges,
                     bdot = m_current_edges;
         using FlatField = Kokkos::
@@ -541,23 +590,30 @@ public:
                                   dot(FlatField(b.data(), b.size()),
                                       FlatField(bdot.data(), bdot.size()))
                           / ElectromagneticReference::permeability)
-               / m_grid.cells;
+               / m_grid.total_volume;
     }
 
     // time, magnetic energy, electric energy, J.E, heat, divB, Gauss, charge, energy exchange residual.
     std::array<double, 9> monitor(double time)
     {
-        m_dec.reconstruct_one_form(m_d, m_displacement_edges);
-        m_dec.reconstruct_two_form(m_b, m_magnetic_faces);
+        m_dec.reconstruct_one_form(m_d, m_displacement_edges, FormSampling::WeightedMean);
+        m_dec.reconstruct_two_form(m_b, m_magnetic_faces, FormSampling::WeightedMean);
         Field const d = m_displacement_edges, b = m_magnetic_faces, power = fluid_power,
                     heat = joule_heating, gauss = gauss_error, charge = charge_density;
         using FlatField = Kokkos::
                 View<double*, Field::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
         std::array<double, 9> values {time};
-        values[1] = KokkosBlas::dot(FlatField(b.data(), b.size()), FlatField(b.data(), b.size()))
-                    / (2 * ElectromagneticReference::permeability * m_grid.cells);
-        values[2] = KokkosBlas::dot(FlatField(d.data(), d.size()), FlatField(d.data(), d.size()))
-                    / (2 * ElectromagneticReference::permittivity * m_grid.cells);
+        m_dec.reconstruct_one_form(m_d, m_motional_edges, FormSampling::Mean);
+        m_dec.reconstruct_two_form(m_b, m_current_edges, FormSampling::Mean);
+        values[1] = KokkosBlas::
+                            dot(FlatField(b.data(), b.size()),
+                                FlatField(m_current_edges.data(), b.size()))
+                    / (2 * ElectromagneticReference::permeability * m_grid.total_volume);
+        values[2] = KokkosBlas::
+                            dot(FlatField(d.data(), d.size()),
+                                FlatField(m_motional_edges.data(), d.size()))
+                    / (2 * ElectromagneticReference::permittivity * m_grid.total_volume);
+        auto const weights = m_grid.volume;
         for (int diagnostic = 3; diagnostic < 8; ++diagnostic) {
             if (diagnostic == 5) {
                 values[5] = m_dec.closure_rms(m_b);
@@ -571,15 +627,15 @@ public:
                         if (diagnostic == 3)
                             value += power(0, i);
                         else if (diagnostic == 4)
-                            value += heat(0, i);
+                            value += weights(i) * heat(0, i);
                         else if (diagnostic == 6)
-                            value += gauss(0, i) * gauss(0, i);
+                            value += weights(i) * gauss(0, i) * gauss(0, i);
                         else
-                            value += charge(0, i);
+                            value += weights(i) * charge(0, i);
                     },
                     sum);
-            values[diagnostic]
-                    = diagnostic == 6 ? std::sqrt(sum / m_grid.cells) : sum / m_grid.cells;
+            values[diagnostic] = diagnostic == 6 ? std::sqrt(sum / m_grid.total_volume)
+                                                 : sum / m_grid.total_volume;
         }
         values[8] = field_energy_rate() + values[3];
         for (double value : values)

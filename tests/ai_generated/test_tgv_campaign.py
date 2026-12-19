@@ -25,6 +25,7 @@ sys.path.insert(
 )
 from ci_campaign import (
     STRATEGIES,
+    suite_cases,
     ReferenceValidationError,
     campaign,
     compare_vorticity_slice,
@@ -44,11 +45,7 @@ class IsolatedSystemsCaptures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             configuration = "incompressible_ideal_hd"
-            names = [
-                f"TaylorGreen/{configuration}/N{n}/{'+'.join(flags) or 'default'}"
-                for flags in STRATEGIES
-                for n in (64, 128)
-            ]
+            names = [spec.benchmark_name(configuration) for spec in suite_cases()]
             captures = []
 
             def capture(command, output, environment, stream_output=True):
@@ -84,9 +81,7 @@ class IsolatedSystemsCaptures(unittest.TestCase):
                 ) as summary,
             ):
                 (directory / "nsys").mkdir()
-                profile_performance(
-                    ["binary", "--strategy-suite"], directory, configuration
-                )
+                profile_performance(["binary", "--ci-suite"], directory, configuration)
             self.assertEqual(
                 console.getvalue().count("Benchmark Time CPU Iterations"), 1
             )
@@ -95,13 +90,13 @@ class IsolatedSystemsCaptures(unittest.TestCase):
                     re.sub(r"\x1b\[[0-9;]*m", "", line).startswith("TaylorGreen/")
                     for line in console.getvalue().splitlines()
                 ),
-                14,
+                len(names),
             )
             self.assertNotIn("Profiler chatter", console.getvalue())
             self.assertNotIn("Collecting data", console.getvalue())
             self.assertIn("\x1b[0;32m", console.getvalue())
-            self.assertEqual(len(set(captures)), 14)
-            self.assertEqual(summary.call_count, 14)
+            self.assertEqual(len(set(captures)), len(names))
+            self.assertEqual(summary.call_count, len(names))
             self.assertEqual(
                 [
                     row["run_name"]
@@ -113,7 +108,7 @@ class IsolatedSystemsCaptures(unittest.TestCase):
             )
             self.assertEqual(
                 len(json.loads((directory / "nsys/timings.json").read_text())["cases"]),
-                14,
+                len(names),
             )
 
     def test_failed_summary_stops_before_publishing_combined_timings(self):
@@ -137,7 +132,7 @@ class IsolatedSystemsCaptures(unittest.TestCase):
                     profile_performance(
                         ["binary"], directory, "incompressible_ideal_hd"
                     )
-            self.assertEqual(execute_capture.call_count, 14)
+            self.assertEqual(execute_capture.call_count, len(list(suite_cases())))
             self.assertFalse((directory / "nsys/timings.json").exists())
 
 
@@ -347,7 +342,84 @@ class CampaignExecution(unittest.TestCase):
 
 
 class CampaignConfiguration(unittest.TestCase):
-    def test_filtered_slice_reaches_validation_gate_and_failure_report(self):
+    def test_performance_uses_validation_strategies_at_both_sizes(self):
+        for reference in (False, True):
+            selected = {
+                (case.basis, case.formulation, case.strategy, case.n)
+                for case in suite_cases(reference)
+                if case.basis != "constant"
+            }
+            self.assertEqual(
+                selected,
+                {
+                    (basis, formulation, strategy, size)
+                    for basis in ("lagrange", "splines", "fourier")
+                    for formulation, strategy in (
+                        ("strong-formulation", 3),
+                        ("feec", 0),
+                    )
+                    for size in ((64,) if reference else (64, 128))
+                },
+            )
+
+    def test_strategies_compare_only_with_their_own_discretization(self):
+        def simulate(command, directory, configuration):
+            self.assertIn("--ci-suite", command)
+            rows = []
+            for spec in suite_cases():
+                case = directory / spec.relative
+                case.mkdir(parents=True)
+                (case / "run.performance.json").write_text(
+                    json.dumps(
+                        dict(
+                            basis=spec.basis,
+                            order=spec.order,
+                            formulation=spec.formulation,
+                            strategy=spec.strategy,
+                            flags=spec.label,
+                            final_time=1.0,
+                        )
+                    )
+                )
+                # Different variants deliberately have different solutions.
+                with h5py.File(case / "run.h5", "w") as data:
+                    data["final_state"] = [
+                        spec.n,
+                        spec.order,
+                        int(spec.formulation == "feec"),
+                        int(spec.basis == "fourier"),
+                    ]
+                rows.append(
+                    dict(
+                        run_name=spec.benchmark_name(configuration),
+                        repetitions=1,
+                        repeats=1,
+                        iterations=5,
+                        setup_seconds=0.1,
+                    )
+                )
+            (directory / "benchmark.json").write_text(
+                json.dumps({"benchmarks": rows[::-1]})
+            )
+
+        def load(path, *args):
+            return json.loads(path.read_text()), path.with_name("run.h5")
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("ci_campaign.profile_performance", side_effect=simulate),
+            patch("ci_campaign.validate_trajectory", side_effect=load),
+        ):
+            output = Path(temporary)
+            campaign(Path("unused"), output, "incompressible", "ideal", "hd")
+            results = json.loads(
+                (output / "performance/strategy-comparison.json").read_text()
+            )
+            self.assertTrue(results["passed"])
+            self.assertEqual(len(results["comparisons"]), 12)
+
+    @patch("ci_campaign.VARIANTS", (("constant", "strong-formulation"),))
+    def test_nodal_slice_reaches_validation_gate_and_failure_report(self):
         for corrupted in (False, True):
             with (
                 self.subTest(corrupted=corrupted),
@@ -377,8 +449,8 @@ class CampaignConfiguration(unittest.TestCase):
                     rows = []
                     times = np.sort(np.append(np.arange(0, 10, 0.033), [8, 10]))
                     for n in (64, 128):
-                        case = destination / f"N{n}"
-                        case.mkdir()
+                        case = destination / "constant-1-strong-formulation" / f"N{n}"
+                        case.mkdir(parents=True)
                         record = {
                             "configuration": "incompressible_ideal_hd",
                             "N": n,
@@ -423,7 +495,7 @@ class CampaignConfiguration(unittest.TestCase):
                                 if time_value == 8:
                                     vorticity = np.zeros((1, n, n, 3))
                                     vorticity[..., 0] = (
-                                        30 if corrupted and n == 128 else 10
+                                        39 if corrupted and n == 128 else 13
                                     )
                                     snapshot["vorticity"] = vorticity
                         grids = "".join(
@@ -434,7 +506,7 @@ class CampaignConfiguration(unittest.TestCase):
                         )
                         rows.append(
                             {
-                                "run_name": f"TaylorGreen/incompressible_ideal_hd/N{n}/{flags}/iterations:1/repeats:1",
+                                "run_name": f"TaylorGreen/incompressible_ideal_hd/N{n}/constant-1-strong-formulation/{flags}/iterations:1/repeats:1",
                                 "repetitions": 1,
                                 "iterations": 1,
                             }
@@ -481,9 +553,14 @@ class CampaignConfiguration(unittest.TestCase):
                     (directory / "reference-comparison.json").read_text()
                 )
                 self.assertLess(
-                    metrics["N64"]["vorticity_norm_t8"]["relative_l2_error"], 1e-12
+                    metrics["constant-1-strong-formulation"]["N64"][
+                        "vorticity_norm_t8"
+                    ]["relative_l2_error"],
+                    1e-12,
                 )
-                fine = metrics["N128"]["vorticity_norm_t8"]
+                fine = metrics["constant-1-strong-formulation"]["N128"][
+                    "vorticity_norm_t8"
+                ]
                 self.assertEqual(fine["passed"], not corrupted)
                 self.assertAlmostEqual(fine["relative_l2_error"], 2 if corrupted else 0)
                 report = (directory / "report.md").read_text()
@@ -505,28 +582,39 @@ class CampaignConfiguration(unittest.TestCase):
                 output = Path(temporary)
                 directory = output / "validation"
                 directory.mkdir()
-                flags = "+".join(STRATEGIES[3])
                 rows = []
                 trajectories = []
                 histories = []
-                for n, error in ((64, 0.05), (128, 0.025)):
-                    case = directory / f"N{n}"
-                    case.mkdir()
+                for spec in suite_cases(reference=True):
+                    error = 0.05 if spec.n == 64 else 0.025
+                    if inconsistent and spec.variant == "splines-3-feec":
+                        error = 0.8
+                    case = directory / spec.relative
+                    case.mkdir(parents=True)
                     (case / "trajectory.performance.json").touch()
                     rows.append(
                         {
-                            "run_name": f"TaylorGreen/incompressible_ideal_hd/N{n}/{flags}/iterations:1/repeats:1",
+                            "run_name": spec.benchmark_name("incompressible_ideal_hd"),
                             "repetitions": 1,
                             "iterations": 1,
                         }
                     )
                     trajectories.append(
-                        ({"strategy": 3, "flags": flags}, case / "trajectory.h5")
+                        (
+                            dict(
+                                basis=spec.basis,
+                                order=spec.order,
+                                formulation=spec.formulation,
+                                strategy=spec.strategy,
+                                flags=spec.label,
+                            ),
+                            case / "trajectory.h5",
+                        )
                     )
                     histories.append(
                         {
                             name: {
-                                "relative_l2_error": 0.8 if inconsistent else error,
+                                "relative_l2_error": error,
                                 "max_absolute_error": 0.01,
                             }
                             for name in ("kinetic_energy", "dissipation", "enstrophy")
@@ -551,7 +639,7 @@ class CampaignConfiguration(unittest.TestCase):
                 ):
                     if inconsistent:
                         with self.assertRaisesRegex(
-                            ValueError, "HD reference validation failed"
+                            ValueError, "splines-3-feec: HD reference validation failed"
                         ):
                             campaign(
                                 Path("unused"),
@@ -593,6 +681,7 @@ class CampaignConfiguration(unittest.TestCase):
             ("--staged-codifferential",) + STRATEGIES[-1][1:],
         )
 
+    @patch("ci_campaign.VARIANTS", (("constant", "strong-formulation"),))
     def test_reference_benchmark_names_include_explicit_iterations_and_repeats(self):
         for fluid in ("incompressible", "compressible"):
             for suffix in ("/iterations:1/repeats:1", "/iterations:2/repeats:1"):
@@ -605,12 +694,12 @@ class CampaignConfiguration(unittest.TestCase):
                     directory.mkdir()
                     rows = []
                     for n in (64, 128):
-                        case = directory / f"N{n}"
-                        case.mkdir()
+                        case = directory / "constant-1-strong-formulation" / f"N{n}"
+                        case.mkdir(parents=True)
                         (case / "trajectory.performance.json").touch()
                         rows.append(
                             {
-                                "run_name": f"TaylorGreen/{fluid}_ideal_hd/N{n}/"
+                                "run_name": f"TaylorGreen/{fluid}_ideal_hd/N{n}/constant-1-strong-formulation/"
                                 + "+".join(STRATEGIES[3])
                                 + suffix,
                                 "repetitions": 1,
@@ -892,7 +981,8 @@ class NumericalReference(unittest.TestCase):
                 + gain(11) * np.cos(11 * grid[:, None])
                 + 2 * gain(7) * np.sin(7 * grid[None, :])
             )
-            vorticity[0, ..., 0] = expected
+            nodal = 15 + np.cos(11 * grid[:, None]) + 2 * np.sin(7 * grid[None, :])
+            vorticity[0, ..., 0] = nodal
             hdf = root / "trajectory.h5"
             with h5py.File(hdf, "w") as data:
                 data["position"] = position
@@ -907,8 +997,13 @@ class NumericalReference(unittest.TestCase):
             compared = np.loadtxt(
                 hdf.with_suffix(".vorticity-comparison.csv"), delimiter=",", skiprows=1
             )
+            np.testing.assert_allclose(compared[:, 3].reshape(n, n), nodal, atol=1e-12)
             np.testing.assert_allclose(
-                compared[:, 3].reshape(n, n), expected, atol=1e-12
+                compared[:, 5].reshape(n, n), expected, atol=1e-12
+            )
+            self.assertAlmostEqual(
+                metrics["cell_average_relative_l2_error"],
+                np.linalg.norm(nodal - expected) / np.linalg.norm(expected),
             )
             self.assertTrue(hdf.with_suffix(".vorticity-comparison.png").is_file())
             with h5py.File(hdf, "r+") as data:

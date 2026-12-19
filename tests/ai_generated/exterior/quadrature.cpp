@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 #include <similie/exterior/quadrature/quadrature.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_reconstructed_derivative.hpp>
+#include <similie/feec/cartesian_scalar.hpp>
+#include <similie/feec/quadratic_mass.hpp>
 
 namespace {
 struct X
@@ -53,6 +55,36 @@ struct QuadratureChecks
                 unit_measure);
         errors(0) += Kokkos::abs(midpoint - 0.25) + Kokkos::abs(cubic - 1.0 / 16.0);
 
+        double const simpson = sil::exterior::quadrature(
+                sil::exterior::SimpsonQuadrature<2>(),
+                [](auto const& point, std::size_t) {
+                    double const value = point[0] * point[1];
+                    return value * value * value;
+                },
+                unit_measure);
+        errors(0) += Kokkos::abs(simpson - 1. / 16.);
+
+        // The middle and left quadratic shape functions overlap between nodes.
+        auto const product = [](auto const& point, std::size_t) {
+            double const x = point[0];
+            return 4. * x * (1. - x) * (1. - 2. * x) * (1. - x);
+        };
+        double const lumped = sil::exterior::
+                quadrature(sil::exterior::SimpsonQuadrature<1>(), product, unit_measure);
+        double const consistent = sil::exterior::
+                quadrature(sil::exterior::GaussLegendreQuadrature<1, 3>(), product, unit_measure);
+        errors(0) += Kokkos::abs(lumped) + Kokkos::abs(consistent - 1. / 15.);
+
+        double const seventh = sil::exterior::quadrature(
+                sil::exterior::GaussLegendreQuadrature<3, 4>(),
+                [](auto const& point, std::size_t) {
+                    double const x = point[0] * point[1] * point[2];
+                    double const x2 = x * x;
+                    return x2 * x2 * x2 * x;
+                },
+                unit_measure);
+        errors(0) += Kokkos::abs(seventh - 1. / 512.);
+
         // A scalar fibre in 3D exercises dimension and fibre-rank independence.
         std::array<std::array<double, 3>, 8> positions {};
         std::array<std::array<double, 1>, 8> nodal {};
@@ -82,6 +114,35 @@ TEST(Quadrature, IndependentEvaluatorsAndThreeDimensionalReconstruction)
     EXPECT_LT(host(0), 1.e-13);
     EXPECT_LT(host(1), 1.e-12);
 }
+TEST(Quadrature, QuadraticScalarMass)
+{
+    using Exec = Kokkos::DefaultExecutionSpace;
+    // Two quadratic elements along X, one quadratic and one linear along Y.
+    ddc::DiscreteDomain<X> const x(ddc::DiscreteElement<X>(2), ddc::DiscreteVector<X>(5));
+    ddc::DiscreteDomain<Y> const y(ddc::DiscreteElement<Y>(1), ddc::DiscreteVector<Y>(4));
+    ddc::DiscreteDomain<X, Y> const mesh(x, y);
+    ddc::Chunk field(mesh, ddc::DeviceAllocator<double>());
+    ddc::Chunk host(mesh, ddc::HostAllocator<double>());
+    // M times the unit vector at the shared vertex (third column in each axis).
+    double const mx[] = {-1. / 15., 2. / 15., 8. / 15., 2. / 15., -1. / 15.};
+    double const my[] = {-1. / 15., 2. / 15., 4. / 15. + 1. / 3., 1. / 6.};
+    double const lumped[] = {1. / 3., 4. / 3., 1. / 3. + .5, .5};
+    for (int j = 0; j < 4; ++j)
+        EXPECT_DOUBLE_EQ(sil::feec::nodal_weight(j, 3, true), lumped[j]);
+    ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
+        host(node) = mx[node.uid<X>() - 2] * my[node.uid<Y>() - 1];
+    });
+    ddc::parallel_deepcopy(field.span_view(), host.span_cview());
+    sil::feec::QuadraticMassInverse<X, Exec::memory_space> const inverse_x(x);
+    sil::feec::QuadraticMassInverse<Y, Exec::memory_space> const inverse_y(y);
+    inverse_x(Exec(), field.span_view());
+    inverse_y(Exec(), field.span_view());
+    ddc::parallel_deepcopy(host.span_view(), field.span_cview());
+    ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
+        EXPECT_NEAR(host(node), double(node.uid<X>() == 4 && node.uid<Y>() == 3), 1.e-13);
+    });
+}
+
 TEST(Quadrature, RejectsFoldedAndDegenerateReconstructionCells)
 {
     using Reconstruction = sil::exterior::VertexReconstructedDerivative<1, X, Y>;

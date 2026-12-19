@@ -7,8 +7,8 @@ on:
   workflow_call:
     inputs:
       base_run_id:
-        required: true
         type: string
+        default: ''
     outputs:
       target_sha:
         value: ${{ jobs.context.outputs.target_sha }}
@@ -26,6 +26,7 @@ permissions:
 jobs:
   context:
     runs-on: ubuntu-latest
+    timeout-minutes: 240
     outputs:
       target_sha: ${{ steps.commit.outputs.target_sha }}
       is_pr: ${{ steps.commit.outputs.is_pr }}
@@ -39,12 +40,37 @@ jobs:
         BASE_RUN_ID: ${{ inputs.base_run_id }}
       with:
         script: |
-          const value = process.env.BASE_RUN_ID;
+          const workflow = 'base_ci_run.yml';
+          const pr = context.payload.pull_request;
+          let value = process.env.BASE_RUN_ID;
+          if (context.eventName === 'pull_request') {
+            // The PR event makes this a native check. Wait on a hosted runner
+            // so the optional jobs do not compete with the CUDA build.
+            while (!value) {
+              const {data: {workflow_runs: runs}} = await github.rest.actions.listWorkflowRuns({
+                ...context.repo, workflow_id: workflow, event: 'pull_request',
+                head_sha: pr.head.sha, branch: pr.head.ref
+              });
+              const baseRun = runs.find(run =>
+                run.head_repository?.full_name === pr.head.repo.full_name &&
+                run.head_sha === pr.head.sha &&
+                (!run.pull_requests.length || run.pull_requests.some(pull => pull.number === pr.number))
+              );
+              if (baseRun?.status === 'completed') {
+                if (baseRun.conclusion !== 'success') {
+                  throw new Error(`Base CI ended with ${baseRun.conclusion}: ${baseRun.html_url}`);
+                }
+                value = String(baseRun.id);
+              } else {
+                await new Promise(resolve => setTimeout(resolve, 30_000));
+              }
+            }
+          }
           if (!/^[1-9][0-9]*$/.test(value)) throw new Error('Invalid base-ci-run run ID');
           const {data: run} = await github.rest.actions.getWorkflowRun({
             ...context.repo, run_id: Number(value)
           });
-          if (run.path !== '.github/workflows/base_ci_run.yml' || run.conclusion !== 'success') {
+          if (run.path !== `.github/workflows/${workflow}` || run.conclusion !== 'success') {
             throw new Error('A successful base-ci-run run is required');
           }
           if (!['push', 'pull_request', 'workflow_dispatch'].includes(run.event)) {
@@ -53,17 +79,20 @@ jobs:
           if (run.event === 'workflow_dispatch' && run.head_branch !== 'main') {
             throw new Error('Explicit base CI must be dispatched from main');
           }
+          core.setOutput('run_id', value);
     - name: Download built commit metadata
       uses: actions/download-artifact@v5
       with:
         name: base-ci-context
         path: ${{ runner.temp }}/base-ci-context
-        run-id: ${{ inputs.base_run_id }}
+        run-id: ${{ steps.run.outputs.run_id }}
         github-token: ${{ github.token }}
     - name: Validate built commit metadata
       id: commit
       env:
-        BASE_RUN_ID: ${{ inputs.base_run_id }}
+        BASE_RUN_ID: ${{ steps.run.outputs.run_id }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
         python3 - <<'PYTHON'
         import json, os, re
@@ -76,6 +105,12 @@ jobs:
             raise ValueError("Invalid base-ci-run PR metadata")
         if data["run_id"] != os.environ["BASE_RUN_ID"] or not re.fullmatch(r"[0-9a-f]{40}", sha):
             raise ValueError("Invalid base-ci-run commit metadata")
+        if os.environ["GITHUB_EVENT_NAME"] == "pull_request" and (
+            sha != os.environ["GITHUB_SHA"]
+            or status_sha != os.environ["PR_HEAD_SHA"]
+            or str(pr_number) != os.environ["PR_NUMBER"]
+        ):
+            raise ValueError("Base CI build does not match this PR revision")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write(f"target_sha={sha}\nstatus_sha={status_sha}\npr_number={pr_number}\nis_pr={str(pr_number > 0).lower()}\n")
         PYTHON

@@ -18,6 +18,10 @@ enum class Coupling { HD, EHD, MHD, FMHD };
  */
 struct Configuration
 {
+    std::string basis = "constant";
+    int order = 1;
+    bool basis_selected = false, order_selected = false;
+    bool mixed_feec = false, feec = false, formulation_selected = false;
     Physics fluid = Physics::Incompressible;
     Transport transport = Transport::Ideal;
     Coupling coupling = Coupling::HD;
@@ -39,9 +43,32 @@ struct Configuration
         selected = value;
         supplied = true;
     }
+    bool direct_feec() const
+    {
+        return feec && !mixed_feec;
+    }
     bool consume(std::string const& argument)
     {
-        if (argument == "--incompressible" || argument == "--physics=incompressible")
+        if (argument == "--strong-formulation" || argument == "--feec"
+            || argument == "--feec-mixed") {
+            bool const mixed = argument == "--feec-mixed";
+            if (formulation_selected && mixed_feec != mixed)
+                throw std::runtime_error("Conflicting formulation flags");
+            select(argument != "--strong-formulation", feec, formulation_selected, "formulation");
+            mixed_feec = mixed;
+        } else if (argument.starts_with("--basis=") || argument.starts_with("--basis-function=")) {
+            std::string name = argument.substr(argument.find('=') + 1);
+            if (name == "spline")
+                name = "splines";
+            if (name == "cell-local-constant-form")
+                name = "constant";
+            select(name, basis, basis_selected, "basis");
+        } else if (argument.starts_with("--order=")) {
+            std::string const value = argument.substr(8);
+            if (value.size() != 1 || value[0] < '1' || value[0] > '3')
+                throw std::runtime_error("Expected --order=1, 2 or 3");
+            select(value[0] - '0', order, order_selected, "order");
+        } else if (argument == "--incompressible" || argument == "--physics=incompressible")
             select(Physics::Incompressible, fluid, fluid_selected, "fluid");
         else if (argument == "--compressible" || argument == "--physics=compressible")
             select(Physics::Compressible, fluid, fluid_selected, "fluid");
@@ -181,6 +208,12 @@ struct Configuration
 
     void validate() const
     {
+        if (basis != "constant" && basis != "lagrange" && basis != "splines" && basis != "fourier")
+            throw std::runtime_error("Expected --basis=constant, lagrange, splines or fourier");
+        if (order != 1 && !(basis == "lagrange" && order == 2)
+            && !(basis == "splines" && order == 3))
+            throw std::runtime_error(
+                    "Only Lagrange accepts order 2 and only splines accept order 3");
         if (staged_codifferential && !weighted_levi_civita_discrete_hodge_star)
             throw std::runtime_error(
                     "--staged-codifferential requires --weighted-levi-civita-discrete-hodge-star");

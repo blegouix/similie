@@ -20,6 +20,12 @@
 
 namespace sil::exterior {
 
+// TranslationInvariant is an explicit promise that geometry, coefficients
+// and boundary rules yield the same stencil at every point, including seams.
+// Periodic boundaries alone do not imply this on mapped grids.
+enum class StencilVariation { Spatial, TranslationInvariant };
+
+
 // Full coefficient layout: output component, spatial point, input component.
 // Offsets and constant responses support affine closures and constant null modes.
 template <class Index, class Source, class Target, std::size_t Radius>
@@ -485,6 +491,7 @@ cache_stencils(
         Exec const& exec,
         Tensor const& input,
         Geometry const& geometry,
+        StencilVariation variation,
         Rule1 const& rule1,
         Rule2 const& rule2 = {})
 {
@@ -492,15 +499,19 @@ cache_stencils(
     using Memory = typename Tensor::memory_space;
     StencilStorage<Index, Source, Target, Radius, Domain, Memory> storage;
     storage.domain = input.non_indices_domain();
+    std::size_t const count
+            = variation == StencilVariation::TranslationInvariant && !storage.domain.empty()
+                      ? 1
+                      : storage.domain.size();
     storage.weights = decltype(storage.weights)(
             Kokkos::view_alloc(Kokkos::WithoutInitializing, "staged_stencils"),
-            storage.domain.size());
+            count);
     storage.offset = decltype(storage.offset)(
             Kokkos::view_alloc(Kokkos::WithoutInitializing, "staged_offsets"),
-            storage.domain.size());
+            count);
     storage.constant_response = decltype(storage.constant_response)(
             Kokkos::view_alloc(Kokkos::WithoutInitializing, "staged_constant_response"),
-            storage.domain.size());
+            count);
     Kokkos::View<int, Memory> incomplete("staged_stencil_incomplete");
     auto const weights = storage.weights;
     auto const offset = storage.offset;
@@ -508,7 +519,7 @@ cache_stencils(
     Domain const domain = storage.domain;
     Kokkos::parallel_for(
             "similie_cache_operator_stencils",
-            Kokkos::RangePolicy<Exec>(exec, 0, domain.size()),
+            Kokkos::RangePolicy<Exec>(exec, 0, count),
             KOKKOS_LAMBDA(std::size_t node) {
                 auto const stencil = stencil_value<
                         Operator>(geometry, input, stencil_element(domain, node), rule1, rule2);
@@ -564,7 +575,7 @@ Output apply_stencils(
             Kokkos::RangePolicy<Exec>(exec, 0, output_domain.size() * Target::mem_size()),
             KOKKOS_LAMBDA(std::size_t row) {
                 auto const element = stencil_element(output_domain, row / Target::mem_size());
-                std::size_t const node = stencil_node(domain, element),
+                std::size_t const node = weights.extent(0) == 1 ? 0 : stencil_node(domain, element),
                                   target = row % Target::mem_size();
                 std::array<double, Source::mem_size()> reference;
                 double sum = offset(node, target);

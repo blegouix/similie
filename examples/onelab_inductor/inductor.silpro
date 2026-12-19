@@ -8,13 +8,14 @@ Problem {
 }
 
 Solver {
+  ReconstructionTheta 5;
   MaxIterations 100000;
   RelativeTolerance 1e-8;
   JacobiMaxBlockSize 1;
   UseMatrixFree 1;
   Criterion MomentsTemporalDerivative;
-  Preconditioner SpdIsai;
-  VectorPotentialGaugePenalty 1e7;
+  Preconditioner Jacobi;
+  VectorPotentialGaugePenalty 1e5;
 }
 
 Preprocess {

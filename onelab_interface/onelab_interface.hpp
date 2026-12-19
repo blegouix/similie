@@ -162,6 +162,10 @@ struct SilproProblem
     std::string name;
     SupportedPhysics physics;
     SupportedSolver solver;
+    sil::basis_function::Reconstruction reconstruction;
+    std::array<std::optional<sil::basis_function::Reconstruction>, 3> reconstruction_axes {};
+    sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation;
+    int quadrature_points = 0;
     ScalarFieldWithPowerCouplingProblem scalar_field;
     PotentialFlowProblem potential_flow;
     LinearElasticityProblem linear_elasticity;
@@ -475,6 +479,36 @@ inline solvers::Criterion parse_solver_criterion(std::string const& value)
     throw std::runtime_error("unsupported solver criterion '" + value + "' in .silpro file");
 }
 
+inline sil::exterior::Formulation parse_formulation(std::string_view value)
+{
+    if (value == "StrongFormulation" || value == "0")
+        return sil::exterior::Formulation::StrongFormulation;
+    if (value == "FEEC" || value == "1")
+        return sil::exterior::Formulation::FEEC;
+    throw std::invalid_argument("Expected StrongFormulation or FEEC");
+}
+
+inline int quadrature_points(double value)
+{
+    if (value != 0. && value != 2. && value != 3. && value != 4.)
+        throw std::invalid_argument("QuadraturePoints must be 0 (automatic), 2, 3 or 4");
+    return static_cast<int>(value);
+}
+
+inline constexpr std::array<char const*, 3> axis_names
+        = {"ReconstructionR", "ReconstructionY", "ReconstructionTheta"};
+inline constexpr std::array<char const*, 3> axis_environment
+        = {"SIMILIE_RECONSTRUCTION_R", "SIMILIE_RECONSTRUCTION_Y", "SIMILIE_RECONSTRUCTION_THETA"};
+
+inline std::optional<sil::basis_function::Reconstruction> axis_method(double value)
+{
+    if (value == -1.)
+        return std::nullopt;
+    if (value == 5.)
+        return sil::basis_function::Reconstruction::Fourier;
+    return sil::basis_function::reconstruction_method(value);
+}
+
 inline SilproProblem parse_silpro_problem(std::filesystem::path const& file)
 {
     SilproSection const root = parse_silpro_tree(file);
@@ -487,6 +521,11 @@ inline SilproProblem parse_silpro_problem(std::filesystem::path const& file)
                     get_value_or(problem_section, "Physics", "LinearMagnetostatics")),
             .solver = parse_solver_kind(
                     get_value_or(problem_section, "Solver", "MinimizeStrongFormulationResidual")),
+            .reconstruction = sil::basis_function::reconstruction_method(parse_number<double>(
+                    get_value_or(solver_section, "Reconstruction", "1"))),
+            .formulation = parse_formulation(get_value_or(solver_section, "Formulation", "StrongFormulation")),
+            .quadrature_points = quadrature_points(parse_number<double>(
+                    get_value_or(solver_section, "QuadraturePoints", "0"))),
             .scalar_field = {},
             .potential_flow = {},
             .linear_elasticity = {},
@@ -566,6 +605,11 @@ inline SilproProblem parse_silpro_problem(std::filesystem::path const& file)
 
     if (problem.physics == SupportedPhysics::PotentialFlow) {
         SilproSection const& section = required_section(root, "PotentialFlow", file.string());
+        problem.reconstruction = sil::basis_function::reconstruction_method(
+                parse_number<double>(get_value_or(
+                        section,
+                        "Reconstruction",
+                        get_value_or(solver_section, "Reconstruction", "1"))));
         problem.potential_flow.velocity_parameter
                 = get_value_or(section, "Velocity", problem.potential_flow.velocity_parameter);
         problem.potential_flow.box_size_parameter
@@ -728,6 +772,9 @@ inline SilproProblem parse_silpro_problem(std::filesystem::path const& file)
         }
     }
 
+    for (int d = 0; d < 3; ++d)
+        problem.reconstruction_axes[d] = axis_method(
+                parse_number<double>(get_value_or(solver_section, axis_names[d], "-1")));
     return problem;
 }
 
@@ -1211,6 +1258,34 @@ private:
                 },
                 publish_or_sync_number);
 
+        if (problem.physics != SupportedPhysics::ScalarFieldWithPowerCoupling) {
+            publish_or_sync_number(
+                    problem_parameter_name("0Problem", "5Formulation"),
+                    "Formulation",
+                    "Choose geometric balances on dual cells or a Galerkin weak formulation.",
+                    static_cast<int>(problem.formulation),
+                    0.,
+                    1.,
+                    1.,
+                    std::vector<double> {0., 1.},
+                    std::map<double, std::string> {{0, "StrongFormulation"}, {1, "FEEC"}});
+            publish_or_sync_number(
+                    problem_parameter_name("0Problem", "3Reconstruction"),
+                    "Reconstruction",
+                    "Reconstruction used by the discrete Hodge and material operators.",
+                    static_cast<int>(problem.reconstruction),
+                    0.,
+                    4.,
+                    1.,
+                    std::vector<double> {0., 1., 2., 3., 4.},
+                    std::map<double, std::string> {
+                            {0, "Cell-local constant form"},
+                            {1, "Lagrange (degree 1)"},
+                            {2, "Lagrange (degree 2)"},
+                            {3, "Spline (degree 1)"},
+                            {4, "Spline (degree 3)"}});
+        }
+
         if (problem.physics == SupportedPhysics::ScalarFieldWithPowerCoupling) {
             scalar_field_with_power_coupling_onelab::synchronize_controls(
                     problem,
@@ -1222,6 +1297,50 @@ private:
 
         if (problem.physics == SupportedPhysics::LinearMagnetostatics
             || problem.physics == SupportedPhysics::NonLinearMagnetostatics) {
+            for (int d = 0; d < 3; ++d) {
+                std::vector<double> choices = {-1., 0., 1., 2., 3., 4.};
+                std::map<double, std::string> labels
+                        = {{-1, "Use global reconstruction"},
+                           {0, "Cell-local constant form"},
+                           {1, "Lagrange (degree 1)"},
+                           {2, "Lagrange (degree 2)"},
+                           {3, "Spline (degree 1)"},
+                           {4, "Spline (degree 3)"}};
+                if (d == 2) {
+                    choices.push_back(5.);
+                    labels.emplace(5, "Compatible Fourier (periodic)");
+                }
+                publish_or_sync_number(
+                        problem_parameter_name("0Problem", detail::axis_names[d]),
+                        d == 0   ? "3D reconstruction (r / x)"
+                        : d == 1 ? "3D reconstruction (axial y)"
+                                 : "3D reconstruction (theta / z)",
+                        "Basis on this logical axis of the 3D mesh.",
+                        problem.reconstruction_axes[d]
+                                ? static_cast<int>(*problem.reconstruction_axes[d])
+                                : -1,
+                        -1.,
+                        choices.back(),
+                        1.,
+                        choices,
+                        labels);
+            }
+            publish_or_sync_number(
+                    problem_parameter_name("0Problem", "4QuadraturePoints"),
+                    "3D Gauss points per axis",
+                    "Automatic uses the largest degree plus one or four points with Fourier. Fewer "
+                    "points reduce "
+                    "integration accuracy and cost.",
+                    problem.quadrature_points,
+                    0.,
+                    4.,
+                    1.,
+                    std::vector<double> {0., 2., 3., 4.},
+                    std::map<double, std::string> {
+                            {0, "Automatic (degree + 1)"},
+                            {2, "2 (8 per cell)"},
+                            {3, "3 (27 per cell)"},
+                            {4, "4 (64 per cell)"}});
             magnetostatics_onelab::synchronize_controls(
                     problem,
                     [&](std::string const& section, std::string const& name) {
@@ -1260,6 +1379,22 @@ private:
                             return get_first_number_value(name, default_value);
                         });
 
+        if (problem.physics != SupportedPhysics::ScalarFieldWithPowerCoupling) {
+            double const formulation = get_first_number_value(
+                    problem_parameter_name("0Problem", "5Formulation"),
+                    static_cast<int>(problem.formulation));
+            if (formulation != 0. && formulation != 1.)
+                throw std::invalid_argument("Invalid ONELAB formulation");
+            problem.formulation
+                    = static_cast<sil::exterior::Formulation>(static_cast<int>(formulation));
+            if (char const* value = std::getenv("SIMILIE_FORMULATION"))
+                problem.formulation = detail::parse_formulation(value);
+            problem.reconstruction
+                    = sil::basis_function::reconstruction_method(get_first_number_value(
+                            problem_parameter_name("0Problem", "3Reconstruction"),
+                            static_cast<int>(problem.reconstruction)));
+        }
+
         if (problem.physics == SupportedPhysics::ScalarFieldWithPowerCoupling) {
             problem = scalar_field_with_power_coupling_onelab::apply_control_overrides(
                     std::move(problem),
@@ -1271,6 +1406,34 @@ private:
                     });
         }
 
+        if (problem.physics == SupportedPhysics::LinearMagnetostatics
+            || problem.physics == SupportedPhysics::NonLinearMagnetostatics) {
+            for (int d = 0; d < 3; ++d) {
+                auto& method = problem.reconstruction_axes[d];
+                method = detail::axis_method(get_first_number_value(
+                        problem_parameter_name("0Problem", detail::axis_names[d]),
+                        method ? static_cast<int>(*method) : -1));
+                if (char const* value = std::getenv(detail::axis_environment[d])) {
+                    std::string_view const name(value);
+                    if (name == "inherit")
+                        method.reset();
+                    else
+                        method = name == "fourier"
+                                         ? sil::basis_function::Reconstruction::Fourier
+                                         : sil::basis_function::reconstruction_method(name);
+                }
+            }
+            char const* points = std::getenv("SIMILIE_QUADRATURE_POINTS");
+            problem.quadrature_points = detail::quadrature_points(
+                    points ? detail::parse_number<double>(points)
+                           : get_first_number_value(
+                                     problem_parameter_name("0Problem", "4QuadraturePoints"),
+                                     problem.quadrature_points));
+        }
+        if (char const* method = std::getenv("SIMILIE_RECONSTRUCTION")) {
+            problem.reconstruction
+                    = sil::basis_function::reconstruction_method(std::string_view(method));
+        }
         return problem;
     }
 
@@ -1308,6 +1471,14 @@ private:
                 "Solver",
                 "Solver selected by the .silpro file.");
 
+        if (problem.physics != SupportedPhysics::ScalarFieldWithPowerCoupling)
+            client().sendInfo(
+                    problem.formulation == sil::exterior::Formulation::FEEC
+                            ? "SimiLie formulation=FEEC"
+                            : "SimiLie formulation=StrongFormulation");
+        client().sendInfo(
+                "SimiLie reconstruction degree="
+                + std::to_string(sil::basis_function::degree(problem.reconstruction)));
         if (action() == "initialize") {
             publish_status(
                     synchronized ? "Problem configuration synchronized from .silpro file"
@@ -1377,6 +1548,10 @@ private:
                     return read_required_integer_parameter(parameter_name);
                 });
         auto mutable_inputs = inputs;
+        mutable_inputs.formulation = problem.formulation;
+        mutable_inputs.reconstruction = problem.reconstruction;
+        mutable_inputs.reconstruction_axes = problem.reconstruction_axes;
+        mutable_inputs.quadrature_points = problem.quadrature_points;
         if (mutable_inputs.use_nonlinear_magnetic_material) {
             magnetostatics_onelab::detail::validate_nonlinear_bh_curve(
                     mutable_inputs.nonlinear_bh_curve);
@@ -1400,6 +1575,8 @@ private:
                 .chebyshev_upper_bound = problem.solver_settings.chebyshev_upper_bound,
                 .ir_iterations = problem.solver_settings.ir_iterations,
                 .ir_relaxation_factor = problem.solver_settings.ir_relaxation_factor,
+                .max_newton_forcing = 1.e-3,
+                .gmres_krylov_dim = 500,
         };
         auto const result = magnetostatics_onelab::
                 run(mesh_file,
@@ -1441,14 +1618,10 @@ private:
                            << " Pa, Phi=" << result.diagnostic_flux_integral
                            << " Wb, I=" << result.diagnostic_current_integral
                            << " A, N=" << mutable_inputs.num_turns
-                           << ", Lz=" << mutable_inputs.length_z << " m, L="
-                           << (result.diagnostic_current_integral == 0.0
-                                       ? 0.0
-                                       : mutable_inputs.num_turns * mutable_inputs.num_turns
-                                                 * result.diagnostic_flux_integral
-                                                 / result.diagnostic_current_integral)
-                           << " H, " << "integrated Tn=(" << result.diagnostic_traction_integral[0]
-                           << ", " << result.diagnostic_traction_integral[1] << ", "
+                           << ", Lz=" << mutable_inputs.length_z
+                           << " m, L=" << result.inductance(mutable_inputs.num_turns) << " H, "
+                           << "integrated Tn=(" << result.diagnostic_traction_integral[0] << ", "
+                           << result.diagnostic_traction_integral[1] << ", "
                            << result.diagnostic_traction_integral[2] << ")" << std::defaultfloat;
         client().sendInfo(diagnostics_stream.str());
     }
@@ -1457,6 +1630,8 @@ private:
     {
         std::filesystem::path const mesh_file = export_input_mesh_from_gmsh();
         potential_flow_onelab::Inputs inputs;
+        inputs.formulation = problem.formulation;
+        inputs.reconstruction = problem.reconstruction;
         inputs.velocity = read_number_parameter(
                                   problem.potential_flow.velocity_parameter,
                                   std::nullopt,
@@ -1497,6 +1672,11 @@ private:
                 .use_matrix_free = problem.solver_settings.use_matrix_free,
                 .criterion = problem.solver_settings.criterion,
                 .preconditioner = problem.solver_settings.preconditioner,
+                // Eliminating Dirichlet data preserves the FEEC gradient Gram
+                // matrix's symmetry. The strong flux balance is nonsymmetric.
+                .krylov_method = inputs.formulation == sil::exterior::Formulation::FEEC
+                                         ? solvers::KrylovMethod::Cg
+                                         : solvers::KrylovMethod::Bicgstab,
         };
         std::filesystem::path const output_file
                 = mesh_file.parent_path() / "similie_potential_flow.pos";
@@ -1538,7 +1718,7 @@ private:
                 module_name() + " ONELAB interface: exporting mesh for problem '" + problem.name
                 + "'");
         std::filesystem::path const mesh_file = export_input_mesh_from_gmsh();
-        auto const inputs = elasticity_onelab::read_inputs(
+        auto inputs = elasticity_onelab::read_inputs(
                 problem,
                 [&](std::string const& preferred_parameter,
                     std::optional<std::string> const& fallback_parameter,
@@ -1551,6 +1731,8 @@ private:
                 [&](std::string const& parameter_name) {
                     return read_required_integer_parameter(parameter_name);
                 });
+        inputs.formulation = problem.formulation;
+        inputs.reconstruction = problem.reconstruction;
         std::filesystem::path const output_view_file
                 = mesh_file.parent_path() / "similie_elasticity_inputs.pos";
         solvers::StrongFormulationSolverSettings const solver_settings {

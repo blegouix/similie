@@ -28,17 +28,27 @@
 
 #include <ginkgo/core/base/matrix_data.hpp>
 #include <similie/exterior/coboundary/coboundary.hpp>
+#include <similie/exterior/coboundary/structured_coboundary.hpp>
 #include <similie/exterior/codifferential/codifferential.hpp>
 #include <similie/exterior/continuous_hodge_star/continuous_hodge_star.hpp>
+#include <similie/exterior/discrete_hodge_star/lumped_hodge.hpp>
+#include <similie/exterior/discrete_hodge_star/quadrature_hodge.hpp>
+#include <similie/exterior/formulation.hpp>
+#include <similie/exterior/integration/dual_flux.hpp>
 #include <similie/exterior/integration/integration.hpp>
+#include <similie/exterior/reduction_and_reconstruction/patch_gradient.hpp>
 #include <similie/exterior/reduction_and_reconstruction/reduction_and_reconstruction.hpp>
+#include <similie/exterior/reduction_and_reconstruction/structured_form.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_reconstructed_derivative.hpp>
+#include <similie/exterior/staged_operator/quadrature_stencil.hpp>
+#include <similie/feec/galerkin.hpp>
 #include <similie/misc/macros.hpp>
 #include <similie/physics/hamilton_equations.hpp>
 #include <similie/physics/magnetostatics/linear_magnetostatics.hpp>
 #include <similie/physics/magnetostatics/magnetic_form_response.hpp>
 #include <similie/physics/magnetostatics/magnetostatics_quantities.hpp>
 #include <similie/physics/magnetostatics/nonlinear_magnetostatics.hpp>
+#include <similie/physics/magnetostatics/rounded_winding.hpp>
 #include <similie/solvers/minimize_strong_formulation_residual.hpp>
 
 #include <Kokkos_Core.hpp>
@@ -49,6 +59,11 @@ namespace similie::onelab_interface::magnetostatics_onelab {
 
 struct Inputs
 {
+    sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation;
+    sil::basis_function::Reconstruction reconstruction
+            = sil::basis_function::Reconstruction::Lagrange1;
+    std::array<std::optional<sil::basis_function::Reconstruction>, 3> reconstruction_axes {};
+    int quadrature_points = 0;
     double current_density_magnitude_x = 0.0;
     double current_density_magnitude_z = 0.0;
     double num_turns = 1.0;
@@ -85,6 +100,17 @@ struct Result
     double diagnostic_traction_magnitude_integral = 0.0;
     double diagnostic_flux_integral = 0.0;
     double diagnostic_current_integral = 0.0;
+    double induction_field_integral = 0.;
+    double potential_current_integral = 0.;
+
+    double inductance(double turns) const
+    {
+        if (diagnostic_current_integral == 0.)
+            return 0.;
+        double const terminal_current = diagnostic_current_integral / turns;
+        return (mesh_dimensions[2] > 1 ? induction_field_integral : potential_current_integral)
+               / (terminal_current * terminal_current);
+    }
     std::array<double, 3> diagnostic_traction_integral {0.0, 0.0, 0.0};
     solvers::StrongFormulationSolverDiagnostics solver_diagnostics;
 };
@@ -282,25 +308,24 @@ void publish_outputs(
             "Solver iterations",
             static_cast<double>(result.solver_diagnostics.iterations),
             "Solver iterations",
-            "Number of conjugate-gradient iterations performed by the stationary "
-            "strong-formulation solver.");
+            "Number of Krylov iterations performed by the stationary solver.");
     publish_output_string(
             "Solver backend",
             solver_settings.use_matrix_free ? "matrix-free" : "assembled-matrix",
             "Solver backend",
-            "Backend used by the stationary strong-formulation solver.",
+            "Backend used by the stationary solver.",
             "generic");
     publish_output_number(
             "Solver converged",
             result.solver_diagnostics.converged ? 1.0 : 0.0,
             "Solver converged",
-            "Equals 1 when the stationary strong-formulation solver met its relative-residual "
+            "Equals 1 when the stationary solver met its relative-residual "
             "target, 0 otherwise.");
     publish_output_number(
             "Final residual L2",
             result.solver_diagnostics.final_residual_l2,
             "Final residual L2",
-            "Final L2 norm of the strong-formulation residual returned by the stationary solver.");
+            "Final L2 norm of the discrete residual returned by the stationary solver.");
     publish_output_number(
             "Final relative residual",
             result.solver_diagnostics.final_relative_residual,
@@ -353,6 +378,13 @@ void publish_outputs(
             "Inductance from upper air-gap flux [H]",
             "Inductance estimated as L = N Phi / I_terminal = N^2 Phi / integral(J dS), "
             "with Phi the upper air-gap flux integral and N the number of turns.");
+    publish_output_number(
+            "Secant inductance [H]",
+            result.inductance(inputs.num_turns),
+            "Secant inductance [H]",
+            result.mesh_dimensions[2] > 1
+                    ? "Volume integral of B dot H divided by the squared terminal current."
+                    : "Winding flux linkage divided by the terminal current.");
     std::string const integrated_traction_unit = "N";
     publish_output_number(
             "Number of upper air-gap faces",
@@ -832,40 +864,6 @@ using PositionTensor3D = sil::tensor::Tensor<
         Kokkos::layout_right,
         MemorySpace>;
 
-inline double vector_potential_gauge_sign_3d()
-{
-    char const* const value = std::getenv("SIMILIE_VECTOR_POTENTIAL_GAUGE_SIGN_3D");
-    if (value == nullptr || value[0] == '\0') {
-        return 1.0;
-    }
-    char* parse_end = nullptr;
-    double const parsed = std::strtod(value, &parse_end);
-    if (parse_end == value || parsed == 0.0) {
-        return 1.0;
-    }
-    return parsed < 0.0 ? -1.0 : 1.0;
-}
-
-inline double magnetic_y_response_sign_3d()
-{
-    char const* const value = std::getenv("SIMILIE_MAGNETIC_Y_RESPONSE_SIGN_3D");
-    if (value == nullptr || value[0] == '\0') {
-        return 1.0;
-    }
-    char* parse_end = nullptr;
-    double const parsed = std::strtod(value, &parse_end);
-    if (parse_end == value || parsed == 0.0) {
-        return 1.0;
-    }
-    return parsed < 0.0 ? -1.0 : 1.0;
-}
-
-inline bool use_divergence_gauge_3d()
-{
-    char const* const value = std::getenv("SIMILIE_DIVERGENCE_GAUGE_3D");
-    return value != nullptr && value[0] != '\0' && value[0] != '0';
-}
-
 template <class Index>
 [[nodiscard]] constexpr int component_id()
 {
@@ -939,130 +937,6 @@ template <class Index, class XCoordView, class YCoordView>
         return dual_cell_measure
                / magnetic_induction_primal_edge_length_2d<Y>(x_coords, y_coords, i, j);
     }
-}
-
-template <class Index, class XCoordView, class YCoordView, class ZCoordView>
-[[nodiscard]] KOKKOS_FUNCTION double magnetic_induction_hodge_factor(
-        XCoordView x_coords,
-        YCoordView y_coords,
-        ZCoordView z_coords,
-        std::size_t i,
-        std::size_t j,
-        std::size_t k)
-{
-    double const dx = local_spacing(x_coords, i);
-    double const dy = local_spacing(y_coords, j);
-    double const dz = local_spacing(z_coords, k);
-    if constexpr (std::is_same_v<Index, X>) {
-        return dx / (dy * dz);
-    } else if constexpr (std::is_same_v<Index, Y>) {
-        return dy / (dx * dz);
-    } else {
-        static_assert(std::is_same_v<Index, Z>, "unsupported magnetic induction component tag");
-        return dz / (dx * dy);
-    }
-}
-
-template <class Index, class XCoordView, class YCoordView, class ZCoordView>
-[[nodiscard]] KOKKOS_FUNCTION double magnetic_induction_primal_face_measure_3d(
-        XCoordView x_coords,
-        YCoordView y_coords,
-        ZCoordView z_coords,
-        std::size_t i,
-        std::size_t j,
-        std::size_t k)
-{
-    double const dx = x_coords(i + 1) - x_coords(i);
-    double const dy = y_coords(j + 1) - y_coords(j);
-    double const dz = z_coords(k + 1) - z_coords(k);
-    if constexpr (std::is_same_v<Index, X>) {
-        return dy * dz;
-    } else if constexpr (std::is_same_v<Index, Y>) {
-        return dx * dz;
-    } else {
-        static_assert(std::is_same_v<Index, Z>, "unsupported 3D magnetic induction component");
-        return dx * dy;
-    }
-}
-
-template <class Index, class XCoordView, class YCoordView, class ZCoordView>
-[[nodiscard]] KOKKOS_FUNCTION double magnetic_field_dual_edge_measure_3d(
-        XCoordView x_coords,
-        YCoordView y_coords,
-        ZCoordView z_coords,
-        std::size_t i,
-        std::size_t j,
-        std::size_t k)
-{
-    double const dual_cell_measure
-            = local_spacing(x_coords, i) * local_spacing(y_coords, j) * local_spacing(z_coords, k);
-    return dual_cell_measure
-           / magnetic_induction_primal_face_measure_3d<
-                   Index>(x_coords, y_coords, z_coords, i, j, k);
-}
-
-template <class XCoordView, class YCoordView, class ZCoordView>
-[[nodiscard]] KOKKOS_FUNCTION MagneticMoments reconstruct_magnetic_induction_3d(
-        MagneticMoments moments,
-        XCoordView x_coords,
-        YCoordView y_coords,
-        ZCoordView z_coords,
-        std::size_t i,
-        std::size_t j,
-        std::size_t k)
-{
-    return {
-            moments.x
-                    / magnetic_induction_primal_face_measure_3d<
-                            X>(x_coords, y_coords, z_coords, i, j, k),
-            moments.y
-                    / magnetic_induction_primal_face_measure_3d<
-                            Y>(x_coords, y_coords, z_coords, i, j, k),
-            moments.z
-                    / magnetic_induction_primal_face_measure_3d<
-                            Z>(x_coords, y_coords, z_coords, i, j, k),
-    };
-}
-
-template <class Index, class XCoordView, class YCoordView, class ZCoordView>
-[[nodiscard]] KOKKOS_FUNCTION double vector_potential_hodge_factor(
-        XCoordView x_coords,
-        YCoordView y_coords,
-        ZCoordView z_coords,
-        std::size_t i,
-        std::size_t j,
-        std::size_t k)
-{
-    double const dx = local_spacing(x_coords, i);
-    double const dy = local_spacing(y_coords, j);
-    double const dz = local_spacing(z_coords, k);
-    if constexpr (std::is_same_v<Index, X>) {
-        return dy * dz / dx;
-    } else if constexpr (std::is_same_v<Index, Y>) {
-        return dx * dz / dy;
-    } else {
-        static_assert(std::is_same_v<Index, Z>, "unsupported vector potential component tag");
-        return dx * dy / dz;
-    }
-}
-
-template <class XCoordView, class YCoordView, class ZCoordView>
-[[nodiscard]] KOKKOS_FUNCTION double vector_potential_hodge_factor(
-        int component,
-        XCoordView x_coords,
-        YCoordView y_coords,
-        ZCoordView z_coords,
-        std::size_t i,
-        std::size_t j,
-        std::size_t k)
-{
-    if (component == 0) {
-        return vector_potential_hodge_factor<X>(x_coords, y_coords, z_coords, i, j, k);
-    }
-    if (component == 1) {
-        return vector_potential_hodge_factor<Y>(x_coords, y_coords, z_coords, i, j, k);
-    }
-    return vector_potential_hodge_factor<Z>(x_coords, y_coords, z_coords, i, j, k);
 }
 
 template <std::size_t NumSamples>
@@ -1152,51 +1026,125 @@ class MagnetostaticsOperator2D
     detail::coord_view_type<MemorySpace> m_x_coords, m_y_coords;
     solvers::Criterion m_criterion;
     std::size_t m_nx, m_ny;
-    Kokkos::View<double* [4][4][2], MemorySpace> m_gradients;
-    Kokkos::View<double* [4], MemorySpace> m_measures;
+    int m_order;
+    int m_columns;
+    bool m_galerkin;
+    Kokkos::View<double****, Kokkos::LayoutRight, MemorySpace> m_flux;
+    Kokkos::View<sil::basis_function::IndexedSpan*, MemorySpace> m_sx, m_sy;
+    Kokkos::View<double****, Kokkos::LayoutRight, MemorySpace> m_gradients;
+    Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace> m_measures;
 
 public:
     static constexpr bool IS_LINEAR = Equations::IS_LINEAR;
-    static constexpr bool IS_SYMMETRIC = true;
+    bool is_symmetric() const
+    {
+        return m_galerkin;
+    }
 
     MagnetostaticsOperator2D(
             Equations equations,
             detail::coord_view_type<MemorySpace> x_coords,
             detail::coord_view_type<MemorySpace> y_coords,
-            solvers::Criterion criterion)
+            solvers::Criterion criterion,
+            int order = 1,
+            sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation)
         : m_equations(std::move(equations))
         , m_x_coords(x_coords)
         , m_y_coords(y_coords)
         , m_criterion(criterion)
         , m_nx(x_coords.extent(0))
         , m_ny(y_coords.extent(0))
-        , m_gradients("similie_magnetic_cell_gradients", (m_nx - 1) * (m_ny - 1))
-        , m_measures("similie_magnetic_cell_measures", (m_nx - 1) * (m_ny - 1))
+        , m_order(order)
+        , m_galerkin(formulation == sil::exterior::Formulation::FEEC)
     {
         auto const x = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), x_coords);
         auto const y = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), y_coords);
-        auto gradients = Kokkos::create_mirror_view(m_gradients);
-        auto measures = Kokkos::create_mirror_view(m_measures);
-        for (std::size_t j = 0; j + 1 < m_ny; ++j) {
-            for (std::size_t i = 0; i + 1 < m_nx; ++i) {
-                std::array<std::array<double, 2>, 4> const positions {
-                        {{x(i), y(j)}, {x(i + 1), y(j)}, {x(i), y(j + 1)}, {x(i + 1), y(j + 1)}}};
-                sil::exterior::VertexReconstructedDerivative<1, X, Y> const reconstruction(
-                        positions);
-                std::size_t const cell = i + (m_nx - 1) * j;
-                for (std::size_t sample = 0; sample < 4; ++sample) {
-                    measures(cell, sample) = reconstruction.measures[sample];
-                    for (std::size_t basis = 0; basis < 4; ++basis)
-                        for (std::size_t axis = 0; axis < 2; ++axis)
-                            gradients(cell, sample, basis, axis)
-                                    = reconstruction.gradients[sample][basis][axis];
+        auto const sx = sil::basis_function::uniform_spans(m_nx - 1, order, x);
+        auto const sy = sil::basis_function::uniform_spans(m_ny - 1, order, y);
+        m_columns = m_nx - 1;
+        int const cells = m_columns * (m_ny - 1);
+        m_sx = decltype(m_sx)("x_spans", sx.size());
+        m_sy = decltype(m_sy)("y_spans", sy.size());
+        using SpanView = Kokkos::View<
+                sil::basis_function::IndexedSpan const*,
+                Kokkos::HostSpace,
+                Kokkos::MemoryUnmanaged>;
+        Kokkos::deep_copy(m_sx, SpanView(sx.data(), sx.size()));
+        Kokkos::deep_copy(m_sy, SpanView(sy.data(), sy.size()));
+        int const count = (order + 1) * (order + 1);
+        if (!m_galerkin) {
+            using Flux = sil::exterior::DualFlux;
+            m_gradients = decltype(m_gradients)("magnetic gradients", cells, Flux::count, count, 2);
+            m_flux = decltype(m_flux)("dual flux", cells, Flux::count, 4, 2);
+            auto gradients = Kokkos::create_mirror_view(m_gradients);
+            auto normals = Kokkos::create_mirror_view(m_flux);
+            for (int j = 0; j < m_ny - 1; ++j)
+                for (int i = 0; i < m_nx - 1; ++i) {
+                    sil::exterior::PatchGradient const patch {sx[i], sy[j]};
+                    int const cell = i + m_columns * j;
+                    for (int q = 0; q < Flux::count; ++q) {
+                        Flux const f(q);
+                        auto const sample = patch.rectilinear(
+                                i,
+                                j,
+                                x(i + 1) - x(i),
+                                y(j + 1) - y(j),
+                                f.point[0],
+                                f.point[1]);
+                        for (int d = 0; d < 2; ++d) {
+                            double const w = f.weight * sample.normal[f.axis][d];
+                            normals(cell, q, f.lower, d) = -w;
+                            normals(cell, q, f.upper, d) = w;
+                            for (int a = 0; a < patch.count(); ++a)
+                                gradients(cell, q, a, d) = sample.gradient[a][d];
+                        }
+                    }
                 }
-            }
+            Kokkos::deep_copy(m_gradients, gradients);
+            Kokkos::deep_copy(m_flux, normals);
+            return;
         }
-        Kokkos::deep_copy(m_gradients, gradients);
-        Kokkos::deep_copy(m_measures, measures);
+        // Integrate cell by cell, even when a quadratic element straddles a
+        // material interface. Products of cubic transverse factors reach degree six.
+        auto const assemble = [&]<sil::exterior::QuadratureConcept Rule>(Rule const& rule) {
+            m_gradients = decltype(m_gradients)("magnetic_gradients", cells, Rule::size, count, 2);
+            m_measures = decltype(m_measures)("magnetic_measures", cells, Rule::size);
+            auto gradients = Kokkos::create_mirror_view(m_gradients);
+            auto measures = Kokkos::create_mirror_view(m_measures);
+            for (int j = 0; j < m_ny - 1; ++j)
+                for (int i = 0; i < m_nx - 1; ++i) {
+                    sil::exterior::PatchGradient const patch {sx[i], sy[j]};
+                    int const cell = i + m_columns * j;
+                    for (std::size_t q = 0; q < Rule::size; ++q) {
+                        auto const point = rule.point(q);
+                        auto const data = patch.rectilinear(
+                                i,
+                                j,
+                                x(i + 1) - x(i),
+                                y(j + 1) - y(j),
+                                point[0],
+                                point[1]);
+                        measures(cell, q) = data.measure * rule.weight(q);
+                        for (int basis = 0; basis < patch.count(); ++basis)
+                            for (int axis = 0; axis < 2; ++axis)
+                                gradients(cell, q, basis, axis) = data.gradient[basis][axis];
+                    }
+                }
+            Kokkos::deep_copy(m_gradients, gradients);
+            Kokkos::deep_copy(m_measures, measures);
+        };
+        if (order == 3)
+            assemble(sil::exterior::GaussLegendreQuadrature<2, 4>());
+        else if (order == 2)
+            assemble(sil::exterior::GaussLegendreQuadrature<2, 3>());
+        else
+            assemble(sil::exterior::GaussLegendreQuadrature<2, 2>());
     }
 
+    int order() const
+    {
+        return m_order;
+    }
     [[nodiscard]] KOKKOS_FUNCTION std::size_t size() const
     {
         return m_nx * m_ny;
@@ -1214,8 +1162,8 @@ public:
         return m_y_coords;
     }
 
-    // Integrate virtual magnetic work using the same reconstructed basis for
-    // trial and test fields. Boundary values are homogeneous: eliminate both
+    // Reduce H along dual edges or pair it with the reconstructed test curl.
+    // Boundary values are homogeneous. Eliminate both
     // rows and columns, retaining identity only on constrained unknowns.
     template <bool Tangent, class StateView, class InputView>
     [[nodiscard]] KOKKOS_FUNCTION double row_action(
@@ -1229,47 +1177,63 @@ public:
         if (is_boundary_node(i, j))
             return basis_input ? double(row == basis_column) : input(row, 0);
         double result = 0.0;
-        for (std::size_t corner = 0; corner < 4; ++corner) {
-            std::size_t const ci = i - (corner & 1), cj = j - (corner >> 1);
-            std::size_t const cell = ci + (m_nx - 1) * cj;
-            result += sil::exterior::quadrature(
-                    sil::exterior::VertexQuadrature<2>(),
-                    [&](auto const&, std::size_t sample) {
-                        MagneticMoments induction {0.0, 0.0, 0.0};
-                        MagneticMoments variation {0.0, 0.0, 0.0};
-                        for (std::size_t basis = 0; basis < 4; ++basis) {
-                            std::size_t const ni = ci + (basis & 1), nj = cj + (basis >> 1);
-                            if (is_boundary_node(ni, nj))
-                                continue;
-                            std::size_t const column = ni + m_nx * nj;
-                            double const value = basis_input ? double(column == basis_column)
-                                                             : input(column, 0);
-                            induction.x += m_gradients(cell, sample, basis, 1) * state(column, 0);
-                            induction.y -= m_gradients(cell, sample, basis, 0) * state(column, 0);
-                            variation.x += m_gradients(cell, sample, basis, 1) * value;
-                            variation.y -= m_gradients(cell, sample, basis, 0) * value;
-                        }
-                        ddc::DiscreteElement<DDimX, DDimY> const
-                                element(ci + (sample & 1), cj + (sample >> 1));
-                        double hx, hy;
-                        if constexpr (Tangent) {
-                            hx = jacobian_component<X, X>(m_equations, induction, element)
-                                         * variation.x
-                                 + jacobian_component<X, Y>(m_equations, induction, element)
-                                           * variation.y;
-                            hy = jacobian_component<Y, X>(m_equations, induction, element)
-                                         * variation.x
-                                 + jacobian_component<Y, Y>(m_equations, induction, element)
-                                           * variation.y;
-                        } else {
-                            hx = dpotential_dt_component<X>(m_equations, induction, element);
-                            hy = dpotential_dt_component<Y>(m_equations, induction, element);
-                        }
-                        return m_gradients(cell, sample, corner, 1) * hx
-                               - m_gradients(cell, sample, corner, 0) * hy;
-                    },
-                    [&](auto const&, std::size_t sample) { return m_measures(cell, sample); });
-        }
+        int const radius = m_galerkin ? m_order : 1;
+        int const x0 = Kokkos::max(0, int(i) - radius), y0 = Kokkos::max(0, int(j) - radius);
+        int const x1 = Kokkos::min(int(m_nx) - 2, int(i) + radius - 1);
+        int const y1 = Kokkos::min(int(m_ny) - 2, int(j) + radius - 1);
+        for (int cj = y0; cj <= y1; ++cj)
+            for (int ci = x0; ci <= x1; ++ci) {
+                auto const sx = m_sx(ci), sy = m_sy(cj);
+                if (int(i) < sx.first || int(i) > sx.first + sx.degree || int(j) < sy.first
+                    || int(j) > sy.first + sy.degree)
+                    continue;
+                if (basis_input) {
+                    int const u = basis_column % m_nx, v = basis_column / m_nx;
+                    if (u < sx.first || u > sx.first + sx.degree || v < sy.first
+                        || v > sy.first + sy.degree)
+                        continue;
+                }
+                int const cell = ci + m_columns * cj;
+                int const width = sx.degree + 1, count = width * (sy.degree + 1);
+                int const corner = m_galerkin ? i - sx.first + width * (j - sy.first)
+                                              : i - ci + 2 * (j - cj);
+                for (int sample = 0; sample < m_gradients.extent_int(1); ++sample) {
+                    auto const& test = m_galerkin ? m_gradients : m_flux;
+                    if (test(cell, sample, corner, 0) == 0. && test(cell, sample, corner, 1) == 0.)
+                        continue;
+                    MagneticMoments induction {0.0, 0.0, 0.0};
+                    MagneticMoments variation {0.0, 0.0, 0.0};
+                    for (int basis = 0; basis < count; ++basis) {
+                        std::size_t const ni = sx.first + basis % width,
+                                          nj = sy.first + basis / width;
+                        if (is_boundary_node(ni, nj))
+                            continue;
+                        std::size_t const column = ni + m_nx * nj;
+                        double const value
+                                = basis_input ? double(column == basis_column) : input(column, 0);
+                        induction.x += m_gradients(cell, sample, basis, 1) * state(column, 0);
+                        induction.y -= m_gradients(cell, sample, basis, 0) * state(column, 0);
+                        variation.x += m_gradients(cell, sample, basis, 1) * value;
+                        variation.y -= m_gradients(cell, sample, basis, 0) * value;
+                    }
+                    ddc::DiscreteElement<DDimX, DDimY> const element(ci, cj);
+                    double hx, hy;
+                    if constexpr (Tangent) {
+                        hx = jacobian_component<X, X>(m_equations, induction, element) * variation.x
+                             + jacobian_component<X, Y>(m_equations, induction, element)
+                                       * variation.y;
+                        hy = jacobian_component<Y, X>(m_equations, induction, element) * variation.x
+                             + jacobian_component<Y, Y>(m_equations, induction, element)
+                                       * variation.y;
+                    } else {
+                        hx = dpotential_dt_component<X>(m_equations, induction, element);
+                        hy = dpotential_dt_component<Y>(m_equations, induction, element);
+                    }
+                    result += (m_galerkin ? m_measures(cell, sample) : 1.)
+                              * (test(cell, sample, corner, 1) * hx
+                                 - test(cell, sample, corner, 0) * hy);
+                }
+            }
         return (m_criterion == solvers::Criterion::PotentialAndMomentsTemporalDerivative ? 2.0
                                                                                          : 1.0)
                * result;
@@ -1288,144 +1252,70 @@ public:
     }
 };
 
+// A spanning tree on the solid cylinder consists of all radial spokes
+// and the single axial line. Only the solver eliminates these unknowns.
+KOKKOS_FUNCTION inline bool free_potential(sil::exterior::StructuredComplex3D const& grid, int row)
+{
+    if (!grid.active<1>(row))
+        return false;
+    return !grid.cylindrical() || (row % 3 != 0 && !(row % 3 == 1 && row / 3 % grid.nx == 0));
+}
+
+template <class MemorySpace, class PotentialCoboundary = PotentialCoboundary3D>
+auto potential_coboundary(sil::exterior::StructuredComplex3D const& grid, bool gauge = true)
+{
+    return sil::exterior::StructuredCoboundary<MemorySpace>(
+            grid,
+            [](int axis) {
+                ddc::DiscreteElement<DDimX, DDimY, DDimZ> const origin(0, 0, 0);
+                if (axis == 0)
+                    return magnetic_induction_stencil<X, PotentialCoboundary>(origin);
+                if (axis == 1)
+                    return magnetic_induction_stencil<Y, PotentialCoboundary>(origin);
+                return magnetic_induction_stencil<Z, PotentialCoboundary>(origin);
+            },
+            [&](int row) { return !gauge || free_potential(grid, row); });
+}
+
 template <class MemorySpace, class Equations, class PotentialCoboundary>
 class MagnetostaticsOperator3D
 {
 public:
     using coord_view_type = detail::coord_view_type<MemorySpace>;
-    using vector_potential_index = typename PotentialCoboundary::cochain_tag;
-    using magnetic_induction_index = sil::exterior::coboundary_index_t<
-            sil::tensor::Contravariant<sil::tensor::TensorNaturalIndex<X, Y, Z>>,
-            vector_potential_index>;
-    using matrix_free_vector_potential_alloc_type
-            = vector_potential_tensor_alloc_type_3d<MemorySpace, vector_potential_index>;
-    using matrix_free_vector_potential_tensor_type
-            = VectorPotentialTensor3D<MemorySpace, vector_potential_index>;
-    using matrix_free_magnetic_induction_alloc_type
-            = magnetic_induction_tensor_alloc_type_3d<MemorySpace, magnetic_induction_index>;
-    using matrix_free_magnetic_induction_tensor_type
-            = MagneticInductionTensor3D<MemorySpace, magnetic_induction_index>;
-    using matrix_free_scalar_alloc_type = scalar_tensor_alloc_type_3d<MemorySpace>;
-    using matrix_free_scalar_tensor_type = ScalarPotentialTensor3D<MemorySpace>;
-    using matrix_free_metric_alloc_type = metric_tensor_alloc_type_3d<MemorySpace>;
-    using matrix_free_metric_tensor_type = MetricTensor3D<MemorySpace>;
-    using matrix_free_position_alloc_type = position_tensor_alloc_type_3d<MemorySpace>;
-    using matrix_free_position_tensor_type = PositionTensor3D<MemorySpace>;
-    static constexpr int MATRIX_FREE_CODIFFERENTIAL_STENCIL_MAX_SIZE = 24;
-    template <class ExecSpace>
-    using matrix_free_staged_codifferential_type
-            = decltype(sil::exterior::make_staged_codifferential<
-                       MetricIndex3D,
-                       vector_potential_index,
-                       vector_potential_index>(
-                    std::declval<ExecSpace const&>(),
-                    std::declval<
-                            sil::exterior::Cochain<matrix_free_vector_potential_tensor_type>>(),
-                    std::declval<matrix_free_metric_tensor_type>(),
-                    std::declval<matrix_free_position_tensor_type>()));
-    template <class ExecSpace>
-    struct MatrixFreeWorkspace
-    {
-        matrix_free_vector_potential_alloc_type potential_alloc;
-        matrix_free_vector_potential_alloc_type gauge_output_alloc;
-        matrix_free_magnetic_induction_alloc_type magnetic_induction_alloc;
-        matrix_free_magnetic_induction_alloc_type magnetic_response_alloc;
-        matrix_free_scalar_alloc_type divergence_alloc;
-        matrix_free_metric_alloc_type metric_alloc;
-        matrix_free_position_alloc_type position_alloc;
-        matrix_free_vector_potential_tensor_type potential;
-        matrix_free_vector_potential_tensor_type gauge_output;
-        matrix_free_magnetic_induction_tensor_type magnetic_induction;
-        matrix_free_magnetic_induction_tensor_type magnetic_response;
-        matrix_free_scalar_tensor_type divergence;
-        matrix_free_metric_tensor_type metric;
-        matrix_free_position_tensor_type position;
-        Kokkos::View<int* [MATRIX_FREE_CODIFFERENTIAL_STENCIL_MAX_SIZE], MemorySpace>
-                codifferential_columns;
-        Kokkos::View<double* [MATRIX_FREE_CODIFFERENTIAL_STENCIL_MAX_SIZE], MemorySpace>
-                codifferential_coefficients;
-        Kokkos::View<int*, MemorySpace> codifferential_counts;
-        Kokkos::View<double*, MemorySpace> codifferential_weights;
-        std::optional<matrix_free_staged_codifferential_type<ExecSpace>> staged_codifferential;
-
-        MatrixFreeWorkspace(
-                matrix_free_vector_potential_alloc_type potential_alloc_in,
-                matrix_free_vector_potential_alloc_type gauge_output_alloc_in,
-                matrix_free_magnetic_induction_alloc_type magnetic_induction_alloc_in,
-                matrix_free_magnetic_induction_alloc_type magnetic_response_alloc_in,
-                matrix_free_scalar_alloc_type divergence_alloc_in,
-                matrix_free_metric_alloc_type metric_alloc_in,
-                matrix_free_position_alloc_type position_alloc_in,
-                std::size_t node_count)
-            : potential_alloc(std::move(potential_alloc_in))
-            , gauge_output_alloc(std::move(gauge_output_alloc_in))
-            , magnetic_induction_alloc(std::move(magnetic_induction_alloc_in))
-            , magnetic_response_alloc(std::move(magnetic_response_alloc_in))
-            , divergence_alloc(std::move(divergence_alloc_in))
-            , metric_alloc(std::move(metric_alloc_in))
-            , position_alloc(std::move(position_alloc_in))
-            , potential(potential_alloc)
-            , gauge_output(gauge_output_alloc)
-            , magnetic_induction(magnetic_induction_alloc)
-            , magnetic_response(magnetic_response_alloc)
-            , divergence(divergence_alloc)
-            , metric(metric_alloc)
-            , position(position_alloc)
-            , codifferential_columns(
-                      Kokkos::view_alloc(
-                              Kokkos::WithoutInitializing,
-                              "similie_3d_matrix_free_codifferential_columns"),
-                      node_count)
-            , codifferential_coefficients(
-                      Kokkos::view_alloc(
-                              Kokkos::WithoutInitializing,
-                              "similie_3d_matrix_free_codifferential_coefficients"),
-                      node_count)
-            , codifferential_counts(
-                      Kokkos::view_alloc(
-                              Kokkos::WithoutInitializing,
-                              "similie_3d_matrix_free_codifferential_counts"),
-                      node_count)
-            , codifferential_weights(
-                      Kokkos::view_alloc(
-                              Kokkos::WithoutInitializing,
-                              "similie_3d_matrix_free_codifferential_weights"),
-                      node_count)
-        {
-        }
-    };
+    using Reconstruction = sil::exterior::StructuredFormReconstruction<2>;
+    using Field = sil::exterior::MapSample3D::Field;
+    // At most p(p+1)^2 edges per direction for p <= 3.
+    using Stencil = sil::exterior::
+            QuadratureStencil<MemorySpace, sil::exterior::StructuredFormWeights<2>, 3 * 3 * 4 * 4>;
+    using Response = physics::magnetostatics::MagneticFormResponse<X, Y, Z>;
     static constexpr bool IS_LINEAR = Equations::IS_LINEAR;
-    static constexpr int MOMENT_STENCIL_MAX_SIZE = 24;
-    static constexpr int TRANSPOSED_MOMENT_STENCIL_MAX_SIZE = 24;
-    static constexpr int CODIFFERENTIAL_STENCIL_MAX_SIZE = 24;
-    static constexpr int TRANSPOSED_CODIFFERENTIAL_STENCIL_MAX_SIZE = 32;
+    KOKKOS_FUNCTION bool is_symmetric() const
+    {
+        return m_galerkin;
+    }
+    static constexpr int CODIFFERENTIAL_STENCIL_MAX_SIZE = 6;
 
 private:
     Equations m_equations;
-    coord_view_type m_x_coords;
-    coord_view_type m_y_coords;
-    coord_view_type m_z_coords;
+    coord_view_type m_x_coords, m_y_coords, m_z_coords;
     double m_gauge_penalty;
-    std::size_t m_nx;
-    std::size_t m_ny;
-    std::size_t m_nz;
-    bool m_has_precomputed_stencils;
-    NodeDomain3D m_node_domain;
-    Kokkos::View<int* [MOMENT_STENCIL_MAX_SIZE], MemorySpace> m_moment_columns;
-    Kokkos::View<double* [MOMENT_STENCIL_MAX_SIZE], MemorySpace> m_moment_coefficients;
-    Kokkos::View<int*, MemorySpace> m_moment_counts;
-    Kokkos::View<int**, Kokkos::LayoutRight, MemorySpace> m_transposed_moment_rows;
-    Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace> m_transposed_moment_coefficients;
-    Kokkos::View<int*, MemorySpace> m_transposed_moment_counts;
+    sil::exterior::LumpedHodge3D m_hodge;
+    int m_nx, m_ny, m_nz;
+    sil::exterior::FormQuadrature3D<MemorySpace> m_quadrature;
+    bool m_galerkin;
+    sil::exterior::StructuredCoboundary<MemorySpace> m_d;
+    Stencil m_stencil;
+
+    void stage()
+    {
+        int const p = m_hodge.order;
+        m_stencil.build(m_quadrature, m_d, 3 * p * (p + 1) * (p + 1));
+    }
     Kokkos::View<int* [CODIFFERENTIAL_STENCIL_MAX_SIZE], MemorySpace> m_codifferential_columns;
     Kokkos::View<double* [CODIFFERENTIAL_STENCIL_MAX_SIZE], MemorySpace>
             m_codifferential_coefficients;
     Kokkos::View<int*, MemorySpace> m_codifferential_counts;
     Kokkos::View<double*, MemorySpace> m_codifferential_weights;
-    Kokkos::View<int**, Kokkos::LayoutRight, MemorySpace> m_transposed_codifferential_rows;
-    Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace>
-            m_transposed_codifferential_coefficients;
-    Kokkos::View<int*, MemorySpace> m_transposed_codifferential_counts;
 
 public:
     MagnetostaticsOperator3D(
@@ -1434,1163 +1324,418 @@ public:
             coord_view_type y_coords,
             coord_view_type z_coords,
             double gauge_penalty,
-            bool precompute_stencils = true)
+            bool precompute_stencils = true,
+            sil::basis_function::TensorProductBasis<3> const& basis = 1,
+            std::array<std::vector<bool>, 3> const& cuts = {},
+            std::vector<sil::exterior::MappedCell3D> const& geometry = {},
+            sil::exterior::GridTopology3D topology = sil::exterior::GridTopology3D::Open,
+            int quadrature_points = 0,
+            sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation)
         : m_equations(std::move(equations))
         , m_x_coords(x_coords)
         , m_y_coords(y_coords)
         , m_z_coords(z_coords)
         , m_gauge_penalty(gauge_penalty)
+        , m_hodge(basis, x_coords, y_coords, z_coords, cuts)
         , m_nx(x_coords.extent(0))
         , m_ny(y_coords.extent(0))
         , m_nz(z_coords.extent(0))
-        , m_has_precomputed_stencils(precompute_stencils)
-        , m_node_domain(
-                  ddc::DiscreteElement<DDimX, DDimY, DDimZ>(0, 0, 0),
-                  ddc::DiscreteVector<DDimX, DDimY, DDimZ>(m_nx, m_ny, m_nz))
-        , m_moment_columns(
-                  Kokkos::view_alloc(Kokkos::WithoutInitializing, "similie_3d_moment_columns"),
-                  precompute_stencils ? 3 * m_nx * m_ny * m_nz : 0)
-        , m_moment_coefficients(
-                  Kokkos::view_alloc(Kokkos::WithoutInitializing, "similie_3d_moment_coefficients"),
-                  precompute_stencils ? 3 * m_nx * m_ny * m_nz : 0)
-        , m_moment_counts(
-                  Kokkos::view_alloc(Kokkos::WithoutInitializing, "similie_3d_moment_counts"),
-                  precompute_stencils ? 3 * m_nx * m_ny * m_nz : 0)
-        , m_transposed_moment_rows(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_transposed_moment_rows"),
-                  precompute_stencils ? 3 * m_nx * m_ny * m_nz : 0,
-                  TRANSPOSED_MOMENT_STENCIL_MAX_SIZE)
-        , m_transposed_moment_coefficients(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_transposed_moment_coefficients"),
-                  precompute_stencils ? 3 * m_nx * m_ny * m_nz : 0,
-                  TRANSPOSED_MOMENT_STENCIL_MAX_SIZE)
-        , m_transposed_moment_counts(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_transposed_moment_counts"),
-                  precompute_stencils ? 3 * m_nx * m_ny * m_nz : 0)
-        , m_codifferential_columns(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_codifferential_columns"),
-                  precompute_stencils ? m_nx * m_ny * m_nz : 0)
-        , m_codifferential_coefficients(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_codifferential_coefficients"),
-                  precompute_stencils ? m_nx * m_ny * m_nz : 0)
-        , m_codifferential_counts(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_codifferential_counts"),
-                  precompute_stencils ? m_nx * m_ny * m_nz : 0)
-        , m_codifferential_weights(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_codifferential_weights"),
-                  precompute_stencils ? m_nx * m_ny * m_nz : 0)
-        , m_transposed_codifferential_rows(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_transposed_codifferential_rows"),
-                  precompute_stencils ? 3 * m_nx * m_ny * m_nz : 0,
-                  TRANSPOSED_CODIFFERENTIAL_STENCIL_MAX_SIZE)
-        , m_transposed_codifferential_coefficients(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_transposed_codifferential_coefficients"),
-                  precompute_stencils ? 3 * m_nx * m_ny * m_nz : 0,
-                  TRANSPOSED_CODIFFERENTIAL_STENCIL_MAX_SIZE)
-        , m_transposed_codifferential_counts(
-                  Kokkos::view_alloc(
-                          Kokkos::WithoutInitializing,
-                          "similie_3d_transposed_codifferential_counts"),
-                  precompute_stencils ? 3 * m_nx * m_ny * m_nz : 0)
+        , m_quadrature(
+                  basis,
+                  x_coords,
+                  y_coords,
+                  z_coords,
+                  cuts,
+                  geometry,
+                  topology,
+                  quadrature_points)
+        , m_galerkin(formulation == sil::exterior::Formulation::FEEC)
+        , m_d(potential_coboundary<MemorySpace, PotentialCoboundary>(m_quadrature.grid()))
     {
-        initialize_precomputed_stencils();
+        if (precompute_stencils)
+            stage();
+        initialize_divergence();
     }
-
-    void initialize_precomputed_stencils()
+    void initialize_divergence()
     {
-        if (!m_has_precomputed_stencils) {
-            return;
-        }
         Kokkos::DefaultExecutionSpace exec_space;
-        Kokkos::deep_copy(exec_space, m_moment_counts, 0);
-        Kokkos::deep_copy(exec_space, m_transposed_moment_counts, 0);
-        Kokkos::deep_copy(exec_space, m_codifferential_counts, 0);
-        Kokkos::deep_copy(exec_space, m_transposed_codifferential_counts, 0);
-
-        [[maybe_unused]] sil::tensor::TensorAccessor<vector_potential_index>
-                vector_potential_accessor;
-        [[maybe_unused]] sil::tensor::TensorAccessor<MetricIndex3D> metric_accessor;
-        [[maybe_unused]] sil::tensor::TensorAccessor<PositionIndex3D> position_accessor;
-        using allocator_type = ddc::KokkosAllocator<double, MemorySpace>;
-        matrix_free_vector_potential_alloc_type vector_potential_alloc(
-                ddc::DiscreteDomain<
-                        DDimX,
-                        DDimY,
-                        DDimZ,
-                        vector_potential_index>(m_node_domain, vector_potential_accessor.domain()),
-                allocator_type());
-        matrix_free_metric_alloc_type metric_alloc(
-                ddc::DiscreteDomain<
-                        DDimX,
-                        DDimY,
-                        DDimZ,
-                        MetricIndex3D>(m_node_domain, metric_accessor.domain()),
-                allocator_type());
-        matrix_free_position_alloc_type position_alloc(
-                ddc::DiscreteDomain<
-                        DDimX,
-                        DDimY,
-                        DDimZ,
-                        PositionIndex3D>(m_node_domain, position_accessor.domain()),
-                allocator_type());
-        matrix_free_vector_potential_tensor_type vector_potential_tensor(vector_potential_alloc);
-        matrix_free_metric_tensor_type metric(metric_alloc);
-        matrix_free_position_tensor_type position(position_alloc);
-
-        auto const x_coords_view = m_x_coords;
-        auto const y_coords_view = m_y_coords;
-        auto const z_coords_view = m_z_coords;
-        auto const moment_columns = m_moment_columns;
-        auto const moment_coefficients = m_moment_coefficients;
-        auto const moment_counts = m_moment_counts;
-        auto const codifferential_columns = m_codifferential_columns;
-        auto const codifferential_coefficients = m_codifferential_coefficients;
-        auto const codifferential_counts = m_codifferential_counts;
-        auto const codifferential_weights = m_codifferential_weights;
-        std::size_t const nx = m_nx;
-        std::size_t const ny = m_ny;
-        std::size_t const nz = m_nz;
-        auto const node_domain = m_node_domain;
-        using DualVectorPotentialIndex = sil::misc::convert_type_seq_to_t<
-                sil::tensor::TensorAntisymmetricIndex,
-                sil::exterior::codifferential_hodge_output_indices_t<
-                        vector_potential_index::size() - vector_potential_index::rank(),
-                        vector_potential_index>>;
-        auto const codifferential_chain
-                = sil::exterior::tangent_basis<DualVectorPotentialIndex::rank() + 1, NodeDomain3D>(
-                        exec_space);
-        auto const lower_codifferential_chain
-                = sil::exterior::tangent_basis<DualVectorPotentialIndex::rank(), NodeDomain3D>(
-                        exec_space);
-        ddc::parallel_for_each(
-                "similie_3d_initialize_geometry",
-                exec_space,
-                node_domain,
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                    std::size_t const i
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimX>(elem).uid());
-                    std::size_t const j
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimY>(elem).uid());
-                    std::size_t const k
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimZ>(elem).uid());
-                    vector_potential_tensor(
-                            elem,
-                            vector_potential_accessor.template access_element<X>())
-                            = 0.0;
-                    vector_potential_tensor(
-                            elem,
-                            vector_potential_accessor.template access_element<Y>())
-                            = 0.0;
-                    vector_potential_tensor(
-                            elem,
-                            vector_potential_accessor.template access_element<Z>())
-                            = 0.0;
-                    position(elem, position_accessor.template access_element<X>())
-                            = x_coords_view(i);
-                    position(elem, position_accessor.template access_element<Y>())
-                            = y_coords_view(j);
-                    position(elem, position_accessor.template access_element<Z>())
-                            = z_coords_view(k);
-                    metric(elem, metric_accessor.template access_element<X, X>()) = 1.0;
-                    metric(elem, metric_accessor.template access_element<X, Y>()) = 0.0;
-                    metric(elem, metric_accessor.template access_element<X, Z>()) = 0.0;
-                    metric(elem, metric_accessor.template access_element<Y, Y>()) = 1.0;
-                    metric(elem, metric_accessor.template access_element<Y, Z>()) = 0.0;
-                    metric(elem, metric_accessor.template access_element<Z, Z>()) = 1.0;
-                });
-        // Stencils read neighboring geometry. All nodes must be initialized
-        // before any worker starts constructing an operator row.
-        exec_space.fence();
-        ddc::parallel_for_each(
-                "similie_3d_precompute_direct_stencils",
-                exec_space,
-                node_domain,
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                    std::size_t const i = ddc::DiscreteElement<DDimX>(elem).uid();
-                    std::size_t const j = ddc::DiscreteElement<DDimY>(elem).uid();
-                    std::size_t const k = ddc::DiscreteElement<DDimZ>(elem).uid();
-                    auto fill_component = [&](auto index_tag) {
-                        using index_type = decltype(index_tag);
-                        std::size_t const moment_row
-                                = 3 * (i + nx * (j + ny * k))
-                                  + static_cast<std::size_t>(component_id<index_type>());
-                        int count = 0;
-                        auto stencil
-                                = magnetic_induction_stencil<index_type, PotentialCoboundary>(elem);
-                        ddc::device_for_each(stencil.domain(), [&](auto stencil_elem) {
-                            double const coeff = stencil.mem(stencil_elem);
-                            if (coeff == 0.0) {
-                                return;
-                            }
-                            auto const potential_elem
-                                    = ddc::DiscreteElement<DDimX, DDimY, DDimZ>(stencil_elem);
-                            std::size_t const potential_i = static_cast<std::size_t>(
-                                    ddc::DiscreteElement<DDimX>(potential_elem).uid());
-                            std::size_t const potential_j = static_cast<std::size_t>(
-                                    ddc::DiscreteElement<DDimY>(potential_elem).uid());
-                            std::size_t const potential_k = static_cast<std::size_t>(
-                                    ddc::DiscreteElement<DDimZ>(potential_elem).uid());
-                            if (potential_i == 0 || potential_j == 0 || potential_k == 0
-                                || potential_i + 1 == nx || potential_j + 1 == ny
-                                || potential_k + 1 == nz) {
-                                return;
-                            }
-                            if (count >= MOMENT_STENCIL_MAX_SIZE) {
-                                Kokkos::abort("3D moment stencil capacity exceeded");
-                            }
-                            int const component = potential_component_id<vector_potential_index>(
-                                    ddc::DiscreteElement<vector_potential_index>(stencil_elem));
-                            moment_columns(moment_row, count) = static_cast<int>(
-                                    3 * (potential_i + nx * (potential_j + ny * potential_k))
-                                    + static_cast<std::size_t>(component));
-                            moment_coefficients(moment_row, count) = coeff;
-                            ++count;
-                        });
-                        moment_counts(moment_row) = count;
-                    };
-                    fill_component(X {});
-                    fill_component(Y {});
-                    fill_component(Z {});
-
-                    auto const scalar_elem = ddc::DiscreteElement<ScalarPotentialIndex>(0);
-                    std::size_t const codifferential_row = i + nx * (j + ny * k);
-                    codifferential_weights(codifferential_row) = local_spacing(x_coords_view, i)
-                                                                 * local_spacing(y_coords_view, j)
-                                                                 * local_spacing(z_coords_view, k);
+        m_codifferential_columns
+                = decltype(m_codifferential_columns)("divergence columns", size() / 3);
+        m_codifferential_coefficients
+                = decltype(m_codifferential_coefficients)("divergence coefficients", size() / 3);
+        m_codifferential_counts
+                = decltype(m_codifferential_counts)("divergence counts", size() / 3);
+        m_codifferential_weights
+                = decltype(m_codifferential_weights)("divergence weights", size() / 3);
+        if (m_quadrature.grid().cylindrical())
+            return;
+        // Coulomb gauge: G^T M1 A at all vertices, squared in the
+        // inverse lumped vertex mass. G is the oriented vertex-edge incidence.
+        auto const op = *this;
+        Kokkos::parallel_for(
+                "Coulomb gauge",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec_space, 0, size() / 3),
+                KOKKOS_LAMBDA(int n) {
+                    int const i = n % op.m_nx, j = n / op.m_nx % op.m_ny,
+                              k = n / (op.m_nx * op.m_ny);
                     int count = 0;
-                    auto const stencil = sil::exterior::Codifferential<
-                            MetricIndex3D,
-                            vector_potential_index,
-                            vector_potential_index,
-                            sil::exterior::Cochain<matrix_free_vector_potential_tensor_type>,
-                            matrix_free_metric_tensor_type,
-                            matrix_free_position_tensor_type>::
-                            value(sil::exterior::Cochain(vector_potential_tensor),
-                                  metric,
-                                  position,
-                                  codifferential_chain,
-                                  lower_codifferential_chain,
-                                  elem,
-                                  scalar_elem);
-                    ddc::device_for_each(stencil.domain(), [&](auto stencil_elem) {
-                        double const coeff = stencil.mem(stencil_elem);
-                        if (coeff == 0.0) {
-                            return;
-                        }
-                        auto const potential_elem
-                                = ddc::DiscreteElement<DDimX, DDimY, DDimZ>(stencil_elem);
-                        std::size_t const potential_i = static_cast<std::size_t>(
-                                ddc::DiscreteElement<DDimX>(potential_elem).uid());
-                        std::size_t const potential_j = static_cast<std::size_t>(
-                                ddc::DiscreteElement<DDimY>(potential_elem).uid());
-                        std::size_t const potential_k = static_cast<std::size_t>(
-                                ddc::DiscreteElement<DDimZ>(potential_elem).uid());
-                        if (potential_i == 0 || potential_j == 0 || potential_k == 0
-                            || potential_i + 1 == nx || potential_j + 1 == ny
-                            || potential_k + 1 == nz) {
-                            return;
-                        }
-                        if (count >= CODIFFERENTIAL_STENCIL_MAX_SIZE) {
-                            Kokkos::abort("3D codifferential stencil capacity exceeded");
-                        }
-                        int const component = potential_component_id<vector_potential_index>(
-                                ddc::DiscreteElement<vector_potential_index>(stencil_elem));
-                        codifferential_columns(codifferential_row, count) = static_cast<int>(
-                                3 * (potential_i + nx * (potential_j + ny * potential_k))
-                                + static_cast<std::size_t>(component));
-                        codifferential_coefficients(codifferential_row, count) = coeff;
-                        ++count;
-                    });
-                    codifferential_counts(codifferential_row) = count;
-                });
-        exec_space.fence();
-
-        auto const transposed_moment_rows = m_transposed_moment_rows;
-        auto const transposed_moment_coefficients = m_transposed_moment_coefficients;
-        auto const transposed_moment_counts = m_transposed_moment_counts;
-        Kokkos::parallel_for(
-                "similie_3d_precompute_transposed_moments",
-                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
-                        exec_space,
-                        0,
-                        static_cast<Kokkos::DefaultExecutionSpace::size_type>(m_nx * m_ny * m_nz)),
-                KOKKOS_LAMBDA(std::size_t sampled_node) {
-                    std::size_t const sampled_i = sampled_node % nx;
-                    std::size_t const sampled_j = (sampled_node / nx) % ny;
-                    std::size_t const sampled_k = sampled_node / (nx * ny);
-                    if (sampled_i == 0 || sampled_j == 0 || sampled_k == 0 || sampled_i + 1 == nx
-                        || sampled_j + 1 == ny || sampled_k + 1 == nz) {
-                        return;
-                    }
-                    for (int moment_component = 0; moment_component < 3; ++moment_component) {
-                        std::size_t const moment_row
-                                = 3 * sampled_node + static_cast<std::size_t>(moment_component);
-                        for (int slot = 0; slot < moment_counts(moment_row); ++slot) {
-                            std::size_t const potential_row
-                                    = static_cast<std::size_t>(moment_columns(moment_row, slot));
-                            int const count = Kokkos::
-                                    atomic_fetch_add(&transposed_moment_counts(potential_row), 1);
-                            if (count >= TRANSPOSED_MOMENT_STENCIL_MAX_SIZE) {
-                                Kokkos::abort("3D transposed moment stencil capacity exceeded");
-                            }
-                            transposed_moment_rows(potential_row, count)
-                                    = static_cast<int>(moment_row);
-                            transposed_moment_coefficients(potential_row, count)
-                                    = moment_coefficients(moment_row, slot);
+                    int const extent[] = {op.m_nx, op.m_ny, op.m_nz};
+                    int const strides[] = {1, op.m_nx, op.m_nx * op.m_ny};
+                    int const node[] = {i, j, k};
+                    double width[]
+                            = {local_spacing(op.m_x_coords, i),
+                               local_spacing(op.m_y_coords, j),
+                               local_spacing(op.m_z_coords, k)};
+                    for (int d = 0; d < 3; ++d)
+                        if (!node[d] || node[d] + 1 == extent[d])
+                            width[d] *= .5;
+                    op.m_codifferential_weights(n)
+                            = 1. / (op.m_hodge.volume(i, j, k) * width[0] * width[1] * width[2]);
+                    for (int d = 0; d < 3; ++d) {
+                        auto const& x = d == 0   ? op.m_x_coords
+                                        : d == 1 ? op.m_y_coords
+                                                 : op.m_z_coords;
+                        double const area = width[(d + 1) % 3] * width[(d + 2) % 3]
+                                            * op.m_hodge.edge(d, i, j, k);
+                        for (int back = 0; back < 2; ++back) {
+                            int const l = node[d] - back;
+                            if (l < 0 || l + 1 == extent[d])
+                                continue;
+                            int const a = count++;
+                            op.m_codifferential_columns(n, a) = 3 * (n - back * strides[d]) + d;
+                            op.m_codifferential_coefficients(n, a)
+                                    = (back ? area : -area) / (x(l + 1) - x(l));
                         }
                     }
-                });
-        auto const transposed_codifferential_rows = m_transposed_codifferential_rows;
-        auto const transposed_codifferential_coefficients
-                = m_transposed_codifferential_coefficients;
-        auto const transposed_codifferential_counts = m_transposed_codifferential_counts;
-        Kokkos::parallel_for(
-                "similie_3d_precompute_transposed_codifferential",
-                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
-                        exec_space,
-                        0,
-                        static_cast<Kokkos::DefaultExecutionSpace::size_type>(m_nx * m_ny * m_nz)),
-                KOKKOS_LAMBDA(std::size_t codifferential_row) {
-                    for (int slot = 0; slot < codifferential_counts(codifferential_row); ++slot) {
-                        std::size_t const potential_row = static_cast<std::size_t>(
-                                codifferential_columns(codifferential_row, slot));
-                        int const count = Kokkos::atomic_fetch_add(
-                                &transposed_codifferential_counts(potential_row),
-                                1);
-                        if (count >= TRANSPOSED_CODIFFERENTIAL_STENCIL_MAX_SIZE) {
-                            Kokkos::abort("3D transposed codifferential stencil capacity exceeded");
-                        }
-                        transposed_codifferential_rows(potential_row, count)
-                                = static_cast<int>(codifferential_row);
-                        transposed_codifferential_coefficients(potential_row, count)
-                                = codifferential_coefficients(codifferential_row, slot);
-                    }
+                    op.m_codifferential_counts(n) = count;
                 });
         exec_space.fence();
     }
-
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION std::size_t size() const
+    KOKKOS_FUNCTION int size() const
     {
         return 3 * m_nx * m_ny * m_nz;
     }
-
-    [[nodiscard]] bool has_precomputed_stencils() const
+    bool has_precomputed_stencils() const
     {
-        return m_has_precomputed_stencils;
+        return m_stencil.cached();
+    }
+    KOKKOS_FUNCTION double diagonal(int row) const
+    {
+        return free_potential(m_quadrature.grid(), row) ? 0. : 1.;
     }
 
-    template <class ExecSpace>
-    MatrixFreeWorkspace<ExecSpace> create_matrix_free_workspace(ExecSpace const& exec_space) const
+    template <class Exec, class State>
+    auto linearization(Exec const& exec, State const& state) const
     {
-        using allocator_type = ddc::KokkosAllocator<double, MemorySpace>;
-        ddc::DiscreteDomain<DDimX, DDimY, DDimZ> node_domain(
-                ddc::DiscreteElement<DDimX, DDimY, DDimZ>(0, 0, 0),
-                ddc::DiscreteVector<DDimX, DDimY, DDimZ>(m_nx, m_ny, m_nz));
-        [[maybe_unused]] sil::tensor::TensorAccessor<vector_potential_index>
-                vector_potential_accessor;
-        [[maybe_unused]] sil::tensor::TensorAccessor<magnetic_induction_index>
-                magnetic_induction_accessor;
-        [[maybe_unused]] sil::tensor::TensorAccessor<ScalarPotentialIndex> scalar_accessor;
-        [[maybe_unused]] sil::tensor::TensorAccessor<MetricIndex3D> metric_accessor;
-        [[maybe_unused]] sil::tensor::TensorAccessor<PositionIndex3D> position_accessor;
+        if constexpr (IS_LINEAR)
+            return Kokkos::View<double**, MemorySpace>();
+        else
+            return m_d(exec, state);
+    }
 
-        matrix_free_vector_potential_alloc_type potential_alloc(
-                ddc::DiscreteDomain<
-                        DDimX,
-                        DDimY,
-                        DDimZ,
-                        vector_potential_index>(node_domain, vector_potential_accessor.domain()),
-                allocator_type());
-        matrix_free_vector_potential_alloc_type gauge_output_alloc(
-                ddc::DiscreteDomain<
-                        DDimX,
-                        DDimY,
-                        DDimZ,
-                        vector_potential_index>(node_domain, vector_potential_accessor.domain()),
-                allocator_type());
-        matrix_free_magnetic_induction_alloc_type magnetic_induction_alloc(
-                ddc::DiscreteDomain<DDimX, DDimY, DDimZ, magnetic_induction_index>(
-                        node_domain,
-                        magnetic_induction_accessor.domain()),
-                allocator_type());
-        matrix_free_magnetic_induction_alloc_type magnetic_response_alloc(
-                ddc::DiscreteDomain<DDimX, DDimY, DDimZ, magnetic_induction_index>(
-                        node_domain,
-                        magnetic_induction_accessor.domain()),
-                allocator_type());
-        matrix_free_scalar_alloc_type divergence_alloc(
-                ddc::DiscreteDomain<
-                        DDimX,
-                        DDimY,
-                        DDimZ,
-                        ScalarPotentialIndex>(node_domain, scalar_accessor.domain()),
-                allocator_type());
-        matrix_free_metric_alloc_type metric_alloc(
-                ddc::DiscreteDomain<
-                        DDimX,
-                        DDimY,
-                        DDimZ,
-                        MetricIndex3D>(node_domain, metric_accessor.domain()),
-                allocator_type());
-        matrix_free_position_alloc_type position_alloc(
-                ddc::DiscreteDomain<
-                        DDimX,
-                        DDimY,
-                        DDimZ,
-                        PositionIndex3D>(node_domain, position_accessor.domain()),
-                allocator_type());
+    template <class View>
+    KOKKOS_FUNCTION auto tangent(int q, View const& state) const
+    {
+        typename Equations::State s {};
+        if constexpr (!IS_LINEAR)
+            s.moments = Reconstruction {}(m_quadrature.point(q), state);
+        return material_tangent(q, s.moments);
+    }
 
-        MatrixFreeWorkspace<ExecSpace> workspace(
-                std::move(potential_alloc),
-                std::move(gauge_output_alloc),
-                std::move(magnetic_induction_alloc),
-                std::move(magnetic_response_alloc),
-                std::move(divergence_alloc),
-                std::move(metric_alloc),
-                std::move(position_alloc),
-                m_nx * m_ny * m_nz);
+    KOKKOS_FUNCTION auto material_tangent(int q, Field const& b) const
+    {
+        typename Equations::State s {};
+        s.moments = b;
+        auto const point = m_quadrature.point(q);
+        return Response::euclidean().jacobian(
+                m_equations,
+                s,
+                ddc::DiscreteElement<DDimX, DDimY, DDimZ>(point.i, point.j, point.k));
+    }
 
-        auto metric_tensor = workspace.metric;
-        auto position_tensor = workspace.position;
-        auto const x_coords = m_x_coords;
-        auto const y_coords = m_y_coords;
-        auto const z_coords = m_z_coords;
-        ddc::parallel_for_each(
-                "similie_3d_matrix_free_initialize_metric_position",
-                exec_space,
-                node_domain,
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                    std::size_t const i
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimX>(elem).uid());
-                    std::size_t const j
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimY>(elem).uid());
-                    std::size_t const k
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimZ>(elem).uid());
-                    position_tensor(elem, position_accessor.template access_element<X>())
-                            = x_coords(i);
-                    position_tensor(elem, position_accessor.template access_element<Y>())
-                            = y_coords(j);
-                    position_tensor(elem, position_accessor.template access_element<Z>())
-                            = z_coords(k);
-                    metric_tensor(elem, metric_accessor.template access_element<X, X>()) = 1.0;
-                    metric_tensor(elem, metric_accessor.template access_element<X, Y>()) = 0.0;
-                    metric_tensor(elem, metric_accessor.template access_element<X, Z>()) = 0.0;
-                    metric_tensor(elem, metric_accessor.template access_element<Y, Y>()) = 1.0;
-                    metric_tensor(elem, metric_accessor.template access_element<Y, Z>()) = 0.0;
-                    metric_tensor(elem, metric_accessor.template access_element<Z, Z>()) = 1.0;
+    KOKKOS_FUNCTION Field
+    field(typename sil::exterior::FormQuadrature3D<MemorySpace>::Point const& point,
+          Field const& b) const
+    {
+        typename Equations::State s {};
+        s.moments = b;
+        return Response::euclidean()
+                .field(m_equations,
+                       s,
+                       ddc::DiscreteElement<DDimX, DDimY, DDimZ>(point.i, point.j, point.k));
+    }
+
+    // GetDP's 3D secant inductance uses integral B.H, which differs from
+    // twice the stored energy for a nonlinear constitutive law.
+    template <class View>
+    double induction_field_integral(View const& state) const
+    {
+        auto const op = *this;
+        double integral = 0.;
+        auto const faces = m_d(typename MemorySpace::execution_space(), state);
+        Kokkos::parallel_reduce(
+                "B dot H",
+                m_quadrature.size(),
+                KOKKOS_LAMBDA(int q, double& sum) {
+                    auto const b = Reconstruction {}(op.m_quadrature.point(q), faces);
+                    auto const h = op.field(op.m_quadrature.point(q), b);
+                    for (int d = 0; d < 3; ++d)
+                        sum += op.m_quadrature.point(q).weight() * b[d] * h[d];
+                },
+                integral);
+        return integral;
+    }
+
+    template <class ExecSpace, class InputView, class OutputView>
+    void apply(ExecSpace const& exec, InputView input, OutputView output) const
+    {
+        action<false>(exec, input, input, output);
+    }
+
+    // Differentiate the selected reduction of the material response.
+    // Only the material response changes between residual and tangent.
+    template <bool Tangent, class ExecSpace, class State, class InputView, class OutputView>
+    void action(ExecSpace const& exec, State const& state, InputView input, OutputView output) const
+    {
+        auto const op = *this;
+        Kokkos::parallel_for(
+                "gauge diagonal",
+                Kokkos::RangePolicy<ExecSpace>(exec, 0, size()),
+                KOKKOS_LAMBDA(int row) { output(row, 0) = op.diagonal(row) * input(row, 0); });
+        Kokkos::parallel_for(
+                "divergence gauge",
+                Kokkos::RangePolicy<ExecSpace>(exec, 0, size() / 3),
+                KOKKOS_LAMBDA(int n) {
+                    double div = 0.;
+                    for (int a = 0; a < op.m_codifferential_counts(n); ++a)
+                        div += op.m_codifferential_coefficients(n, a)
+                               * input(op.m_codifferential_columns(n, a), 0);
+                    div *= op.m_gauge_penalty * op.m_codifferential_weights(n);
+                    for (int a = 0; a < op.m_codifferential_counts(n); ++a)
+                        Kokkos::atomic_add(
+                                &output(op.m_codifferential_columns(n, a), 0),
+                                div * op.m_codifferential_coefficients(n, a));
                 });
-        exec_space.fence();
-        workspace.staged_codifferential.emplace(
-                sil::exterior::make_staged_codifferential<
-                        MetricIndex3D,
-                        vector_potential_index,
-                        vector_potential_index>(
-                        exec_space,
-                        sil::exterior::Cochain(workspace.potential),
-                        workspace.metric,
-                        workspace.position));
+        // The transpose incidence is the oriented dual coboundary.
+        auto const faces = m_d(exec, input);
+        auto const base
+                = Tangent ? linearization(exec, state) : Kokkos::View<double**, MemorySpace>();
+        bool const galerkin = m_galerkin;
+        auto const dual = sil::exterior::factored_face_hodge(
+                exec,
+                m_quadrature,
+                faces,
+                base,
+                KOKKOS_LAMBDA(int q, Field const& b0, Field const& b) {
+                    static_cast<void>(op);
+                    if constexpr (Tangent) {
+                        auto const jac = op.material_tangent(q, b0);
+                        Field h {};
+                        for (int i = 0; i < 3; ++i)
+                            for (int j = 0; j < 3; ++j)
+                                h[i] += jac[3 * i + j] * b[j];
+                        return h;
+                    } else
+                        return op.field(op.m_quadrature.point(q), b);
+                },
+                galerkin);
+        m_d.adjoint(exec, output, dual);
+    }
 
-        auto codifferential_columns_host
-                = Kokkos::create_mirror_view(workspace.codifferential_columns);
-        auto codifferential_coefficients_host
-                = Kokkos::create_mirror_view(workspace.codifferential_coefficients);
-        auto codifferential_counts_host
-                = Kokkos::create_mirror_view(workspace.codifferential_counts);
-        auto codifferential_weights_host
-                = Kokkos::create_mirror_view(workspace.codifferential_weights);
-        auto x_coords_host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), m_x_coords);
-        auto y_coords_host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), m_y_coords);
-        auto z_coords_host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), m_z_coords);
-
-        using DualVectorPotentialIndex = sil::misc::convert_type_seq_to_t<
-                sil::tensor::TensorAntisymmetricIndex,
-                sil::exterior::codifferential_hodge_output_indices_t<
-                        vector_potential_index::size() - vector_potential_index::rank(),
-                        vector_potential_index>>;
-        auto codifferential_chain
-                = sil::exterior::tangent_basis<DualVectorPotentialIndex::rank() + 1, NodeDomain3D>(
-                        Kokkos::DefaultHostExecutionSpace());
-        auto lower_codifferential_chain
-                = sil::exterior::tangent_basis<DualVectorPotentialIndex::rank(), NodeDomain3D>(
-                        Kokkos::DefaultHostExecutionSpace());
-        auto const scalar_elem = ddc::DiscreteElement<ScalarPotentialIndex>(0);
-        for (std::size_t k = 0; k < m_nz; ++k) {
-            for (std::size_t j = 0; j < m_ny; ++j) {
-                for (std::size_t i = 0; i < m_nx; ++i) {
-                    auto const elem = ddc::DiscreteElement<DDimX, DDimY, DDimZ>(i, j, k);
-                    std::size_t const codifferential_row = flat_node_index(i, j, k);
-                    codifferential_weights_host(codifferential_row)
-                            = local_spacing(x_coords_host, i) * local_spacing(y_coords_host, j)
-                              * local_spacing(z_coords_host, k);
-                    int count = 0;
-                    auto const stencil = sil::exterior::Codifferential<
-                            MetricIndex3D,
-                            vector_potential_index,
-                            vector_potential_index,
-                            sil::exterior::Cochain<matrix_free_vector_potential_tensor_type>,
-                            matrix_free_metric_tensor_type,
-                            matrix_free_position_tensor_type>::
-                            value(sil::exterior::Cochain(workspace.potential),
-                                  workspace.metric,
-                                  workspace.position,
-                                  codifferential_chain,
-                                  lower_codifferential_chain,
-                                  elem,
-                                  scalar_elem);
-                    ddc::device_for_each(stencil.domain(), [&](auto stencil_elem) {
-                        double const coeff = stencil.mem(stencil_elem);
-                        if (coeff == 0.0) {
-                            return;
-                        }
-                        auto const potential_elem
-                                = ddc::DiscreteElement<DDimX, DDimY, DDimZ>(stencil_elem);
-                        std::size_t const potential_i = static_cast<std::size_t>(
-                                ddc::DiscreteElement<DDimX>(potential_elem).uid());
-                        std::size_t const potential_j = static_cast<std::size_t>(
-                                ddc::DiscreteElement<DDimY>(potential_elem).uid());
-                        std::size_t const potential_k = static_cast<std::size_t>(
-                                ddc::DiscreteElement<DDimZ>(potential_elem).uid());
-                        if (is_boundary_node(potential_i, potential_j, potential_k)) {
-                            return;
-                        }
-                        int const component = potential_component_id<vector_potential_index>(
-                                ddc::DiscreteElement<vector_potential_index>(stencil_elem));
-                        if (count >= MATRIX_FREE_CODIFFERENTIAL_STENCIL_MAX_SIZE) {
-                            throw std::runtime_error(
-                                    "3D matrix-free codifferential stencil capacity exceeded");
-                        }
-                        codifferential_columns_host(codifferential_row, count) = static_cast<int>(
-                                dof_index(potential_i, potential_j, potential_k, component));
-                        codifferential_coefficients_host(codifferential_row, count) = coeff;
-                        ++count;
+    template <class Action>
+    KOKKOS_FUNCTION void dual_rows(int q, Action const& action) const
+    {
+        sil::exterior::
+                for_each_dual_edge(m_quadrature.point(q), [&](int face, Field const& weight) {
+                    m_d.for_each(face, [&](int row, double sign) {
+                        Field w = weight;
+                        for (double& v : w)
+                            v *= sign;
+                        action(row, w);
                     });
-                    codifferential_counts_host(codifferential_row) = count;
-                }
-            }
-        }
-        Kokkos::deep_copy(workspace.codifferential_columns, codifferential_columns_host);
-        Kokkos::deep_copy(workspace.codifferential_coefficients, codifferential_coefficients_host);
-        Kokkos::deep_copy(workspace.codifferential_counts, codifferential_counts_host);
-        Kokkos::deep_copy(workspace.codifferential_weights, codifferential_weights_host);
-        return workspace;
+                });
     }
 
-    template <class ExecSpace, class InputView, class OutputView>
-    void apply(ExecSpace const& exec_space, InputView input, OutputView output) const
+    // Scalar Jacobi only needs the diagonal of the material tangent.
+    // Avoid materializing either the curl table or the full tangent.
+    template <class State>
+    gko::matrix_data<double, gko::int32> assemble_diagonal(State const& state) const
     {
-        if (!m_has_precomputed_stencils) {
-            throw std::logic_error("3D matrix-free apply requires an explicit MatrixFreeWorkspace");
-        }
-        apply_with_precomputed_stencils(exec_space, input, output);
+        auto const op = *this;
+        auto const base = linearization(typename MemorySpace::execution_space(), state);
+        Kokkos::View<double*, MemorySpace> values("Jacobi diagonal", size());
+        Kokkos::parallel_for(
+                "gauge diagonal",
+                size() / 3,
+                KOKKOS_LAMBDA(int n) {
+                    double const factor = op.m_gauge_penalty * op.m_codifferential_weights(n);
+                    for (int a = 0; a < op.m_codifferential_counts(n); ++a) {
+                        double const v = op.m_codifferential_coefficients(n, a);
+                        Kokkos::atomic_add(
+                                &values(op.m_codifferential_columns(n, a)),
+                                factor * v * v);
+                    }
+                });
+        m_stencil.for_each_batch(
+                m_quadrature,
+                m_d,
+                [&](Stencil const& stencil, int begin, int length) {
+                    Kokkos::parallel_for(
+                            "magnetic diagonal",
+                            Kokkos::RangePolicy<
+                                    typename MemorySpace::execution_space>(begin, begin + length),
+                            KOKKOS_LAMBDA(int q) {
+                                auto const jac = op.tangent(q, base);
+                                double const w
+                                        = op.m_galerkin ? op.m_quadrature.point(q).weight() : 1.;
+                                stencil.for_each(
+                                        q,
+                                        op.m_quadrature,
+                                        op.m_d,
+                                        [&](typename Stencil::Entry const& e) {
+                                            auto const accumulate = [&](int row,
+                                                                        Field const& test) {
+                                                if (row != e.row)
+                                                    return;
+                                                double v = 0.;
+                                                for (int i = 0; i < 3; ++i)
+                                                    for (int j = 0; j < 3; ++j)
+                                                        v += test[i] * jac[3 * i + j] * e.weight[j];
+                                                Kokkos::atomic_add(&values(row), w * v);
+                                            };
+                                            if (op.m_galerkin)
+                                                accumulate(e.row, e.weight);
+                                            else
+                                                op.dual_rows(q, accumulate);
+                                        });
+                            });
+                });
+        auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), values);
+        gko::matrix_data<double, gko::int32> matrix(gko::dim<2>(size(), size()));
+        matrix.nonzeros.reserve(size());
+        for (int row = 0; row < size(); ++row)
+            matrix.nonzeros.emplace_back(row, row, host(row) + diagonal(row));
+        return matrix;
     }
 
-    template <class ExecSpace, class InputView, class OutputView>
-    void apply(
-            ExecSpace const& exec_space,
-            InputView input,
-            OutputView output,
-            MatrixFreeWorkspace<ExecSpace>& workspace) const
+    template <class State>
+    gko::matrix_data<double, gko::int32> assemble(State const& state) const
     {
-        if (!m_has_precomputed_stencils) {
-            apply_with_library_operators(exec_space, input, output, workspace);
-            return;
-        }
-        apply_with_precomputed_stencils(exec_space, input, output);
-    }
-
-public:
-    template <class ExecSpace, class InputView, class OutputView>
-    void apply_with_precomputed_stencils(
-            ExecSpace const& exec_space,
-            InputView input,
-            OutputView output) const
-    {
-        std::size_t const nx = m_nx;
-        std::size_t const ny = m_ny;
-        std::size_t const nz = m_nz;
-        auto const x_coords = m_x_coords;
-        auto const y_coords = m_y_coords;
-        auto const z_coords = m_z_coords;
-        auto const equations = m_equations;
-        auto const moment_columns = m_moment_columns;
-        auto const moment_coefficients = m_moment_coefficients;
-        auto const moment_counts = m_moment_counts;
-        auto const transposed_moment_rows = m_transposed_moment_rows;
-        auto const transposed_moment_coefficients = m_transposed_moment_coefficients;
-        auto const transposed_moment_counts = m_transposed_moment_counts;
-        auto const codifferential_columns = m_codifferential_columns;
-        auto const codifferential_coefficients = m_codifferential_coefficients;
-        auto const codifferential_counts = m_codifferential_counts;
-        auto const codifferential_weights = m_codifferential_weights;
-        auto const transposed_codifferential_rows = m_transposed_codifferential_rows;
-        auto const transposed_codifferential_coefficients
-                = m_transposed_codifferential_coefficients;
-        auto const transposed_codifferential_counts = m_transposed_codifferential_counts;
-        double const gauge_penalty = m_gauge_penalty;
-        double const divergence_gauge_factor = gauge_penalty * vector_potential_gauge_sign_3d();
-        double const magnetic_y_response_sign = magnetic_y_response_sign_3d();
-        bool const use_divergence_gauge = use_divergence_gauge_3d();
-        ddc::parallel_for_each(
-                exec_space,
-                m_node_domain,
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                    std::size_t const i
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimX>(elem).uid());
-                    std::size_t const j
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimY>(elem).uid());
-                    std::size_t const k
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimZ>(elem).uid());
-                    for (int component = 0; component < 3; ++component) {
-                        std::size_t const row = dof_index_static(nx, ny, i, j, k, component);
-                        if (i == 0 || j == 0 || k == 0 || i + 1 == nx || j + 1 == ny
-                            || k + 1 == nz) {
-                            output(row, 0) = input(row, 0);
-                            continue;
-                        }
-                        double residual = 0.0;
-                        for (int slot = 0; slot < transposed_moment_counts(row); ++slot) {
-                            std::size_t const moment_row
-                                    = static_cast<std::size_t>(transposed_moment_rows(row, slot));
-                            double const row_coefficient
-                                    = transposed_moment_coefficients(row, slot);
-                            std::size_t const sampled_node = moment_row / 3;
-                            std::size_t const sampled_i = sampled_node % nx;
-                            std::size_t const sampled_j = (sampled_node / nx) % ny;
-                            std::size_t const sampled_k = sampled_node / (nx * ny);
-                            auto const sampled_elem = ddc::DiscreteElement<
-                                    DDimX,
-                                    DDimY,
-                                    DDimZ>(sampled_i, sampled_j, sampled_k);
-                            MagneticMoments const cochain_moments {
-                                    compute_moment(
-                                            moment_columns,
-                                            moment_coefficients,
-                                            moment_counts,
-                                            input,
-                                            3 * sampled_node),
-                                    compute_moment(
-                                            moment_columns,
-                                            moment_coefficients,
-                                            moment_counts,
-                                            input,
-                                            3 * sampled_node + 1),
-                                    compute_moment(
-                                            moment_columns,
-                                            moment_coefficients,
-                                            moment_counts,
-                                            input,
-                                            3 * sampled_node + 2),
-                            };
-                            MagneticMoments const moments = reconstruct_magnetic_induction_3d(
-                                    cochain_moments,
-                                    x_coords,
-                                    y_coords,
-                                    z_coords,
-                                    sampled_i,
-                                    sampled_j,
-                                    sampled_k);
-                            if (moment_row % 3 == 0) {
-                                residual += row_coefficient
-                                            * magnetic_field_dual_edge_measure_3d<X>(
-                                                    x_coords,
-                                                    y_coords,
-                                                    z_coords,
-                                                    sampled_i,
-                                                    sampled_j,
-                                                    sampled_k)
-                                            * dpotential_dt_component<
-                                                    X>(equations, moments, sampled_elem);
-                            } else if (moment_row % 3 == 1) {
-                                residual += row_coefficient * magnetic_y_response_sign
-                                            * magnetic_field_dual_edge_measure_3d<Y>(
-                                                    x_coords,
-                                                    y_coords,
-                                                    z_coords,
-                                                    sampled_i,
-                                                    sampled_j,
-                                                    sampled_k)
-                                            * dpotential_dt_component<
-                                                    Y>(equations, moments, sampled_elem);
-                            } else {
-                                residual += row_coefficient
-                                            * magnetic_field_dual_edge_measure_3d<Z>(
-                                                    x_coords,
-                                                    y_coords,
-                                                    z_coords,
-                                                    sampled_i,
-                                                    sampled_j,
-                                                    sampled_k)
-                                            * dpotential_dt_component<
-                                                    Z>(equations, moments, sampled_elem);
-                            }
-                        }
-                        double gauge_residual = gauge_penalty
-                                                * vector_potential_hodge_factor(
-                                                        component,
-                                                        x_coords,
-                                                        y_coords,
-                                                        z_coords,
-                                                        i,
-                                                        j,
-                                                        k)
-                                                * input(row, 0);
-                        if (use_divergence_gauge) {
-                            gauge_residual = 0.0;
-                            for (int transposed_slot = 0;
-                                 transposed_slot < transposed_codifferential_counts(row);
-                                 ++transposed_slot) {
-                                std::size_t const codifferential_row = static_cast<std::size_t>(
-                                        transposed_codifferential_rows(row, transposed_slot));
-                                double const row_coefficient
-                                        = transposed_codifferential_coefficients(
-                                                row,
-                                                transposed_slot);
-                                double codifferential_value = 0.0;
-                                for (int column_slot = 0;
-                                     column_slot < codifferential_counts(codifferential_row);
-                                     ++column_slot) {
-                                    codifferential_value
-                                            += codifferential_coefficients(
-                                                       codifferential_row,
-                                                       column_slot)
-                                               * input(static_cast<std::size_t>(
-                                                               codifferential_columns(
-                                                                       codifferential_row,
-                                                                       column_slot)),
-                                                       0);
+        auto op = *this;
+        op.stage();
+        auto const base = linearization(typename MemorySpace::execution_space(), state);
+        int const radius = m_hodge.order;
+        int const width = 2 * radius + 1;
+        int const depth = m_quadrature.global(2) ? m_nz - 1 : width;
+        int const slots = 3 * width * width * depth;
+        int const nx = m_nx, ny = m_ny;
+        Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace>
+                entries("magnetic tangent", size(), slots);
+        int const period = m_quadrature.grid().cylindrical() ? m_nz - 1 : 0;
+        auto const add = KOKKOS_LAMBDA(int row, int col, double value)
+        {
+            if ((op.is_symmetric() && col < row) || value == 0.)
+                return;
+            int const u = row / 3, v = col / 3;
+            int const dx = v % nx - u % nx + radius, dy = v / nx % ny - u / nx % ny + radius;
+            int dz = v / (nx * ny) - u / (nx * ny) + radius;
+            if (period && dz >= depth)
+                dz -= period;
+            if (period && dz < 0)
+                dz += period;
+            KOKKOS_ASSERT(dx >= 0 && dx < width && dy >= 0 && dy < width && dz >= 0 && dz < depth);
+            Kokkos::atomic_add(
+                    &entries(row, 3 * (dx + width * (dy + width * dz)) + col % 3),
+                    value);
+        };
+        Kokkos::parallel_for(
+                "gauge matrix",
+                size(),
+                KOKKOS_LAMBDA(int row) {
+                    add(row, row, op.diagonal(row));
+                    if (row % 3 == 0) {
+                        int const n = row / 3;
+                        double const factor = op.m_gauge_penalty * op.m_codifferential_weights(n);
+                        for (int a = 0; a < op.m_codifferential_counts(n); ++a)
+                            for (int b = 0; b < op.m_codifferential_counts(n); ++b)
+                                add(op.m_codifferential_columns(n, a),
+                                    op.m_codifferential_columns(n, b),
+                                    factor * op.m_codifferential_coefficients(n, a)
+                                            * op.m_codifferential_coefficients(n, b));
+                    }
+                });
+        Kokkos::View<double* [9], MemorySpace> jac("material tangent", m_quadrature.size());
+        Kokkos::parallel_for(
+                "material tangent",
+                m_quadrature.size(),
+                KOKKOS_LAMBDA(int q) {
+                    auto const t = op.tangent(q, base);
+                    double const w = op.m_galerkin ? op.m_quadrature.point(q).weight() : 1.;
+                    for (int i = 0; i < 9; ++i)
+                        jac(q, i) = w * t[i];
+                });
+        op.m_stencil
+                .for_each_batch(m_quadrature, m_d, [&](Stencil const& stencil, int begin, int nq) {
+                    Kokkos::parallel_for(
+                            "magnetic tangent assembly",
+                            nq * stencil.capacity(),
+                            KOKKOS_LAMBDA(int index) {
+                                int const q = begin + index % nq, a = index / nq;
+                                if (a >= stencil.count(q))
+                                    return;
+                                auto const& e = stencil.entry(q, a);
+                                if (!op.m_galerkin) {
+                                    op.dual_rows(q, [&](int row, Field const& test) {
+                                        double value = 0.;
+                                        for (int i = 0; i < 3; ++i)
+                                            for (int j = 0; j < 3; ++j)
+                                                value += test[i] * jac(q, 3 * i + j) * e.weight[j];
+                                        add(row, e.row, value);
+                                    });
+                                    return;
                                 }
-                                gauge_residual += divergence_gauge_factor
-                                                  * codifferential_weights(codifferential_row)
-                                                  * row_coefficient * codifferential_value;
-                            }
-                        }
-                        output(row, 0) = residual + gauge_residual;
-                    }
+                                std::array<double, 3> h {};
+                                for (int i = 0; i < 3; ++i)
+                                    for (int j = 0; j < 3; ++j)
+                                        h[j] += e.weight[i] * jac(q, 3 * i + j);
+                                for (int b = 0; b < stencil.count(q); ++b) {
+                                    auto const& f = stencil.entry(q, b);
+                                    if (f.row < e.row)
+                                        continue;
+                                    double v = 0.;
+                                    for (int j = 0; j < 3; ++j)
+                                        v += h[j] * f.weight[j];
+                                    add(e.row, f.row, v);
+                                }
+                            });
                 });
-    }
-
-    template <class ExecSpace, class InputView, class OutputView>
-    void apply_with_library_operators(
-            ExecSpace const& exec_space,
-            InputView input,
-            OutputView output,
-            MatrixFreeWorkspace<ExecSpace>& workspace) const
-    {
-        ddc::DiscreteDomain<DDimX, DDimY, DDimZ> node_domain(
-                ddc::DiscreteElement<DDimX, DDimY, DDimZ>(0, 0, 0),
-                ddc::DiscreteVector<DDimX, DDimY, DDimZ>(m_nx, m_ny, m_nz));
-        [[maybe_unused]] sil::tensor::TensorAccessor<vector_potential_index>
-                vector_potential_accessor;
-        [[maybe_unused]] sil::tensor::TensorAccessor<magnetic_induction_index>
-                magnetic_induction_accessor;
-        [[maybe_unused]] sil::tensor::TensorAccessor<ScalarPotentialIndex> scalar_accessor;
-
-        auto potential_tensor = workspace.potential;
-        auto gauge_output_tensor = workspace.gauge_output;
-        auto magnetic_induction_tensor = workspace.magnetic_induction;
-        auto magnetic_response_tensor = workspace.magnetic_response;
-        auto divergence_tensor = workspace.divergence;
-        auto metric_tensor = workspace.metric;
-        auto position_tensor = workspace.position;
-        auto const codifferential_columns = workspace.codifferential_columns;
-        auto const codifferential_coefficients = workspace.codifferential_coefficients;
-        auto const codifferential_counts = workspace.codifferential_counts;
-        auto const codifferential_weights = workspace.codifferential_weights;
-
-        auto const x_coords = m_x_coords;
-        auto const y_coords = m_y_coords;
-        auto const z_coords = m_z_coords;
-        auto const equations = m_equations;
-        std::size_t const nx = m_nx;
-        std::size_t const ny = m_ny;
-        std::size_t const nz = m_nz;
-        double const magnetic_y_response_sign = magnetic_y_response_sign_3d();
-        ddc::parallel_for_each(
-                "similie_3d_matrix_free_prepare_tensors",
-                exec_space,
-                node_domain,
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                    std::size_t const i
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimX>(elem).uid());
-                    std::size_t const j
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimY>(elem).uid());
-                    std::size_t const k
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimZ>(elem).uid());
-                    bool const boundary = i == 0 || j == 0 || k == 0 || i + 1 == nx || j + 1 == ny
-                                          || k + 1 == nz;
-                    for (int component = 0; component < 3; ++component) {
-                        auto potential_component
-                                = vector_potential_accessor.domain().front()
-                                  + ddc::DiscreteVector<vector_potential_index>(component);
-                        potential_tensor(elem, potential_component)
-                                = boundary ? 0.0
-                                           : input(dof_index_static(nx, ny, i, j, k, component), 0);
-                        gauge_output_tensor(elem, potential_component) = 0.0;
-                    }
-                    divergence_tensor(elem, scalar_accessor.domain().front()) = 0.0;
-                });
-
-        sil::exterior::coboundary<CoboundaryIndex3D, vector_potential_index>(
-                exec_space,
-                sil::exterior::Cochain(magnetic_induction_tensor),
-                sil::exterior::Cochain(potential_tensor));
-
-        ddc::parallel_for_each(
-                "similie_3d_matrix_free_magnetic_response",
-                exec_space,
-                node_domain,
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                    std::size_t const i
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimX>(elem).uid());
-                    std::size_t const j
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimY>(elem).uid());
-                    std::size_t const k
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimZ>(elem).uid());
-                    auto const x_component
-                            = magnetic_induction_accessor.template access_element<Y, Z>();
-                    auto const y_component
-                            = magnetic_induction_accessor.template access_element<X, Z>();
-                    auto const z_component
-                            = magnetic_induction_accessor.template access_element<X, Y>();
-                    if (i == 0 || j == 0 || k == 0 || i + 1 == nx || j + 1 == ny || k + 1 == nz) {
-                        magnetic_response_tensor(elem, x_component) = 0.0;
-                        magnetic_response_tensor(elem, y_component) = 0.0;
-                        magnetic_response_tensor(elem, z_component) = 0.0;
-                        return;
-                    }
-                    MagneticMoments const cochain_moments {
-                            magnetic_induction_tensor(elem, x_component),
-                            -magnetic_induction_tensor(elem, y_component),
-                            magnetic_induction_tensor(elem, z_component)};
-                    MagneticMoments const moments = reconstruct_magnetic_induction_3d(
-                            cochain_moments,
-                            x_coords,
-                            y_coords,
-                            z_coords,
-                            i,
-                            j,
-                            k);
-                    magnetic_response_tensor(elem, x_component)
-                            = magnetic_field_dual_edge_measure_3d<
-                                      X>(x_coords, y_coords, z_coords, i, j, k)
-                              * dpotential_dt_component<X>(equations, moments, elem);
-                    magnetic_response_tensor(elem, y_component)
-                            = magnetic_y_response_sign
-                              * magnetic_field_dual_edge_measure_3d<
-                                      Y>(x_coords, y_coords, z_coords, i, j, k)
-                              * dpotential_dt_component<Y>(equations, moments, elem);
-                    magnetic_response_tensor(elem, z_component)
-                            = magnetic_field_dual_edge_measure_3d<
-                                      Z>(x_coords, y_coords, z_coords, i, j, k)
-                              * dpotential_dt_component<Z>(equations, moments, elem);
-                });
-
-        bool const use_divergence_gauge = use_divergence_gauge_3d();
-        if (use_divergence_gauge) {
-            (*workspace.staged_codifferential)(
-                    sil::exterior::Cochain(divergence_tensor),
-                    sil::exterior::Cochain(potential_tensor));
-        }
-
-        double const gauge_penalty = m_gauge_penalty;
-        double const divergence_gauge_factor = gauge_penalty * vector_potential_gauge_sign_3d();
-        ddc::parallel_for_each(
-                "similie_3d_matrix_free_initialize_output",
-                exec_space,
-                node_domain,
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                    std::size_t const i
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimX>(elem).uid());
-                    std::size_t const j
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimY>(elem).uid());
-                    std::size_t const k
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimZ>(elem).uid());
-                    for (int component = 0; component < 3; ++component) {
-                        std::size_t const row = dof_index_static(nx, ny, i, j, k, component);
-                        if (i == 0 || j == 0 || k == 0 || i + 1 == nx || j + 1 == ny
-                            || k + 1 == nz) {
-                            output(row, 0) = input(row, 0);
-                            continue;
-                        }
-                        double gauge_value = gauge_penalty
-                                             * vector_potential_hodge_factor(
-                                                     component,
-                                                     x_coords,
-                                                     y_coords,
-                                                     z_coords,
-                                                     i,
-                                                     j,
-                                                     k)
-                                             * input(row, 0);
-                        if (use_divergence_gauge) {
-                            gauge_value = 0.0;
-                        }
-                        output(row, 0) = gauge_value;
-                    }
-                });
-
-        exec_space.fence();
-        if (use_divergence_gauge) {
-            ddc::parallel_for_each(
-                    "similie_3d_matrix_free_scatter_divergence_gauge",
-                    exec_space,
-                    node_domain,
-                    KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                        std::size_t const i
-                                = static_cast<std::size_t>(ddc::DiscreteElement<DDimX>(elem).uid());
-                        std::size_t const j
-                                = static_cast<std::size_t>(ddc::DiscreteElement<DDimY>(elem).uid());
-                        std::size_t const k
-                                = static_cast<std::size_t>(ddc::DiscreteElement<DDimZ>(elem).uid());
-                        double const divergence_value
-                                = divergence_tensor(elem, scalar_accessor.domain().front());
-                        if (divergence_value == 0.0) {
-                            return;
-                        }
-                        std::size_t const codifferential_row
-                                = flat_node_index_static(nx, ny, i, j, k);
-                        double const codifferential_weight
-                                = codifferential_weights(codifferential_row);
-                        for (int slot = 0; slot < codifferential_counts(codifferential_row);
-                             ++slot) {
-                            double const coefficient
-                                    = codifferential_coefficients(codifferential_row, slot);
-                            if (coefficient == 0.0) {
-                                continue;
-                            }
-                            std::size_t const row = static_cast<std::size_t>(
-                                    codifferential_columns(codifferential_row, slot));
-                            Kokkos::atomic_add(
-                                    &output(row, 0),
-                                    divergence_gauge_factor * codifferential_weight * coefficient
-                                            * divergence_value);
-                        }
-                    });
-            exec_space.fence();
-        }
-        ddc::parallel_for_each(
-                "similie_3d_matrix_free_scatter_magnetic_response",
-                exec_space,
-                node_domain,
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                    std::size_t const i
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimX>(elem).uid());
-                    std::size_t const j
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimY>(elem).uid());
-                    std::size_t const k
-                            = static_cast<std::size_t>(ddc::DiscreteElement<DDimZ>(elem).uid());
-                    if (i == 0 || j == 0 || k == 0 || i + 1 == nx || j + 1 == ny || k + 1 == nz) {
-                        return;
-                    }
-                    auto const x_response_component
-                            = magnetic_induction_accessor.template access_element<Y, Z>();
-                    auto const y_response_component
-                            = magnetic_induction_accessor.template access_element<X, Z>();
-                    auto const z_response_component
-                            = magnetic_induction_accessor.template access_element<X, Y>();
-                    auto scatter_component = [&](auto index_tag, auto response_component) {
-                        using index_type = decltype(index_tag);
-                        double const response = magnetic_response_tensor(elem, response_component);
-                        if (response == 0.0) {
-                            return;
-                        }
-                        auto const stencil
-                                = magnetic_induction_stencil<index_type, PotentialCoboundary>(elem);
-                        ddc::device_for_each(stencil.domain(), [&](auto stencil_elem) {
-                            double const coefficient = stencil.mem(stencil_elem);
-                            if (coefficient == 0.0) {
-                                return;
-                            }
-                            auto const stencil_node
-                                    = ddc::DiscreteElement<DDimX, DDimY, DDimZ>(stencil_elem);
-                            std::size_t const stencil_i = static_cast<std::size_t>(
-                                    ddc::DiscreteElement<DDimX>(stencil_node).uid());
-                            std::size_t const stencil_j = static_cast<std::size_t>(
-                                    ddc::DiscreteElement<DDimY>(stencil_node).uid());
-                            std::size_t const stencil_k = static_cast<std::size_t>(
-                                    ddc::DiscreteElement<DDimZ>(stencil_node).uid());
-                            if (stencil_i == 0 || stencil_j == 0 || stencil_k == 0
-                                || stencil_i + 1 == nx || stencil_j + 1 == ny
-                                || stencil_k + 1 == nz) {
-                                return;
-                            }
-                            int const stencil_component
-                                    = potential_component_id<vector_potential_index>(
-                                            ddc::DiscreteElement<vector_potential_index>(
-                                                    stencil_elem));
-                            std::size_t const row = dof_index_static(
-                                    nx,
-                                    ny,
-                                    stencil_i,
-                                    stencil_j,
-                                    stencil_k,
-                                    stencil_component);
-                            Kokkos::atomic_add(&output(row, 0), coefficient * response);
-                        });
-                    };
-                    scatter_component(X {}, x_response_component);
-                    scatter_component(Y {}, y_response_component);
-                    scatter_component(Z {}, z_response_component);
-                });
-        exec_space.fence();
-    }
-
-public:
-    [[nodiscard]] Equations const& equations() const
-    {
-        return m_equations;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION coord_view_type x_coords() const
-    {
-        return m_x_coords;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION coord_view_type y_coords() const
-    {
-        return m_y_coords;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION coord_view_type z_coords() const
-    {
-        return m_z_coords;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION double gauge_penalty() const
-    {
-        return m_gauge_penalty;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto moment_columns() const
-    {
-        return m_moment_columns;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto moment_coefficients() const
-    {
-        return m_moment_coefficients;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto moment_counts() const
-    {
-        return m_moment_counts;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto transposed_moment_rows() const
-    {
-        return m_transposed_moment_rows;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto transposed_moment_coefficients() const
-    {
-        return m_transposed_moment_coefficients;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto transposed_moment_counts() const
-    {
-        return m_transposed_moment_counts;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto codifferential_columns() const
-    {
-        return m_codifferential_columns;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto codifferential_coefficients() const
-    {
-        return m_codifferential_coefficients;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto codifferential_counts() const
-    {
-        return m_codifferential_counts;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto codifferential_weights() const
-    {
-        return m_codifferential_weights;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto transposed_codifferential_rows() const
-    {
-        return m_transposed_codifferential_rows;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto transposed_codifferential_coefficients() const
-    {
-        return m_transposed_codifferential_coefficients;
-    }
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION auto transposed_codifferential_counts() const
-    {
-        return m_transposed_codifferential_counts;
-    }
-
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION bool is_boundary_node(
-            std::size_t i,
-            std::size_t j,
-            std::size_t k) const
-    {
-        return i == 0 || j == 0 || k == 0 || i + 1 == m_nx || j + 1 == m_ny || k + 1 == m_nz;
-    }
-
-private:
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION std::size_t dof_index(
-            std::size_t i,
-            std::size_t j,
-            std::size_t k,
-            int component) const
-    {
-        return dof_index_static(m_nx, m_ny, i, j, k, component);
-    }
-
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION std::size_t flat_node_index(
-            std::size_t i,
-            std::size_t j,
-            std::size_t k) const
-    {
-        return i + m_nx * (j + m_ny * k);
-    }
-
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION static std::size_t flat_node_index_static(
-            std::size_t nx,
-            std::size_t ny,
-            std::size_t i,
-            std::size_t j,
-            std::size_t k)
-    {
-        return i + nx * (j + ny * k);
-    }
-
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION static std::size_t dof_index_static(
-            std::size_t nx,
-            std::size_t ny,
-            std::size_t i,
-            std::size_t j,
-            std::size_t k,
-            int component)
-    {
-        return 3 * (i + nx * (j + ny * k)) + static_cast<std::size_t>(component);
-    }
-
-    template <class Columns, class Coefficients, class Counts, class View>
-    [[nodiscard]] KOKKOS_INLINE_FUNCTION static double compute_moment(
-            Columns columns,
-            Coefficients coefficients,
-            Counts counts,
-            View const& values,
-            std::size_t moment_row)
-    {
-        double moment = 0.0;
-        for (int slot = 0; slot < counts(moment_row); ++slot) {
-            moment += coefficients(moment_row, slot)
-                      * values(static_cast<std::size_t>(columns(moment_row, slot)), 0);
-        }
-        return moment;
+        auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), entries);
+        gko::matrix_data<double, gko::int32> matrix(gko::dim<2>(size(), size()));
+        for (int row = 0; row < size(); ++row)
+            for (int slot = 0; slot < slots; ++slot) {
+                double const v = host(row, slot);
+                if (v == 0.)
+                    continue;
+                int const offset = slot / 3;
+                int col = 3
+                                  * (row / 3 + offset % width - radius
+                                     + nx
+                                               * (offset / width % width - radius
+                                                  + ny * (offset / (width * width) - radius)))
+                          + slot % 3;
+                // Keep identity rows on the duplicate seam. Only physical
+                // rows wrap their off-diagonal entries across the period.
+                if (period && row != col) {
+                    int const stride = 3 * period * nx * ny;
+                    col = (col + stride) % stride;
+                }
+                matrix.nonzeros.emplace_back(row, col, v);
+                if (is_symmetric() && row != col)
+                    matrix.nonzeros.emplace_back(col, row, v);
+            }
+        return matrix;
     }
 };
-
 template <
         class ExecSpace,
         class MemorySpace,
@@ -2629,676 +1774,15 @@ void apply_jacobian(
         InputView input,
         OutputView output)
 {
-    std::size_t const nx = operator_model.x_coords().extent(0);
-    std::size_t const ny = operator_model.y_coords().extent(0);
-    std::size_t const nz = operator_model.z_coords().extent(0);
-    auto const x_coords = operator_model.x_coords();
-    auto const y_coords = operator_model.y_coords();
-    auto const z_coords = operator_model.z_coords();
-    auto const equations = operator_model.equations();
-    double const magnetic_y_response_sign = magnetic_y_response_sign_3d();
-    auto const moment_columns = operator_model.moment_columns();
-    auto const moment_coefficients = operator_model.moment_coefficients();
-    auto const moment_counts = operator_model.moment_counts();
-    auto const transposed_moment_rows = operator_model.transposed_moment_rows();
-    auto const transposed_moment_coefficients = operator_model.transposed_moment_coefficients();
-    auto const transposed_moment_counts = operator_model.transposed_moment_counts();
-    auto const codifferential_columns = operator_model.codifferential_columns();
-    auto const codifferential_coefficients = operator_model.codifferential_coefficients();
-    auto const codifferential_counts = operator_model.codifferential_counts();
-    auto const codifferential_weights = operator_model.codifferential_weights();
-    auto const transposed_codifferential_rows = operator_model.transposed_codifferential_rows();
-    auto const transposed_codifferential_coefficients
-            = operator_model.transposed_codifferential_coefficients();
-    auto const transposed_codifferential_counts = operator_model.transposed_codifferential_counts();
-    double const gauge_penalty = operator_model.gauge_penalty();
-    double const divergence_gauge_factor = gauge_penalty * vector_potential_gauge_sign_3d();
-    bool const use_divergence_gauge = use_divergence_gauge_3d();
-    auto node_domain = ddc::DiscreteDomain<DDimX, DDimY, DDimZ>(
-            ddc::DiscreteElement<DDimX, DDimY, DDimZ>(0, 0, 0),
-            ddc::DiscreteVector<DDimX, DDimY, DDimZ>(nx, ny, nz));
-
-    ddc::parallel_for_each(
-            exec_space,
-            node_domain,
-            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DDimZ> elem) {
-                std::size_t const i
-                        = static_cast<std::size_t>(ddc::DiscreteElement<DDimX>(elem).uid());
-                std::size_t const j
-                        = static_cast<std::size_t>(ddc::DiscreteElement<DDimY>(elem).uid());
-                std::size_t const k
-                        = static_cast<std::size_t>(ddc::DiscreteElement<DDimZ>(elem).uid());
-                for (int component = 0; component < 3; ++component) {
-                    std::size_t const row
-                            = 3 * (i + nx * (j + ny * k)) + static_cast<std::size_t>(component);
-                    if (i == 0 || j == 0 || k == 0 || i + 1 == nx || j + 1 == ny || k + 1 == nz) {
-                        output(row, 0) = input(row, 0);
-                        continue;
-                    }
-                    double residual = 0.0;
-                    for (int slot = 0; slot < transposed_moment_counts(row); ++slot) {
-                        std::size_t const moment_row
-                                = static_cast<std::size_t>(transposed_moment_rows(row, slot));
-                        double const row_coefficient = transposed_moment_coefficients(row, slot);
-                        std::size_t const sampled_node = moment_row / 3;
-                        std::size_t const sampled_i = sampled_node % nx;
-                        std::size_t const sampled_j = (sampled_node / nx) % ny;
-                        std::size_t const sampled_k = sampled_node / (nx * ny);
-                        auto const sampled_elem = ddc::DiscreteElement<
-                                DDimX,
-                                DDimY,
-                                DDimZ>(sampled_i, sampled_j, sampled_k);
-                        std::array<double, 3> state_moments {};
-                        std::array<double, 3> delta_moments {};
-                        for (int moment_component = 0; moment_component < 3; ++moment_component) {
-                            std::size_t const current_moment_row
-                                    = 3 * sampled_node + static_cast<std::size_t>(moment_component);
-                            for (int moment_slot = 0;
-                                 moment_slot < moment_counts(current_moment_row);
-                                 ++moment_slot) {
-                                std::size_t const column = static_cast<std::size_t>(
-                                        moment_columns(current_moment_row, moment_slot));
-                                double const coefficient
-                                        = moment_coefficients(current_moment_row, moment_slot);
-                                state_moments[moment_component] += coefficient * state(column, 0);
-                                delta_moments[moment_component] += coefficient * input(column, 0);
-                            }
-                        }
-                        MagneticMoments const moments = reconstruct_magnetic_induction_3d(
-                                MagneticMoments {
-                                        state_moments[0],
-                                        state_moments[1],
-                                        state_moments[2],
-                                },
-                                x_coords,
-                                y_coords,
-                                z_coords,
-                                sampled_i,
-                                sampled_j,
-                                sampled_k);
-                        delta_moments[0] /= magnetic_induction_primal_face_measure_3d<
-                                X>(x_coords, y_coords, z_coords, sampled_i, sampled_j, sampled_k);
-                        delta_moments[1] /= magnetic_induction_primal_face_measure_3d<
-                                Y>(x_coords, y_coords, z_coords, sampled_i, sampled_j, sampled_k);
-                        delta_moments[2] /= magnetic_induction_primal_face_measure_3d<
-                                Z>(x_coords, y_coords, z_coords, sampled_i, sampled_j, sampled_k);
-                        if (moment_row % 3 == 0) {
-                            residual
-                                    += row_coefficient
-                                       * magnetic_field_dual_edge_measure_3d<X>(
-                                               x_coords,
-                                               y_coords,
-                                               z_coords,
-                                               sampled_i,
-                                               sampled_j,
-                                               sampled_k)
-                                       * (jacobian_component<X, X>(equations, moments, sampled_elem)
-                                                  * delta_moments[0]
-                                          + jacobian_component<
-                                                    X,
-                                                    Y>(equations, moments, sampled_elem)
-                                                    * delta_moments[1]
-                                          + jacobian_component<
-                                                    X,
-                                                    Z>(equations, moments, sampled_elem)
-                                                    * delta_moments[2]);
-                        } else if (moment_row % 3 == 1) {
-                            residual
-                                    += row_coefficient * magnetic_y_response_sign
-                                       * magnetic_field_dual_edge_measure_3d<Y>(
-                                               x_coords,
-                                               y_coords,
-                                               z_coords,
-                                               sampled_i,
-                                               sampled_j,
-                                               sampled_k)
-                                       * (jacobian_component<Y, X>(equations, moments, sampled_elem)
-                                                  * delta_moments[0]
-                                          + jacobian_component<
-                                                    Y,
-                                                    Y>(equations, moments, sampled_elem)
-                                                    * delta_moments[1]
-                                          + jacobian_component<
-                                                    Y,
-                                                    Z>(equations, moments, sampled_elem)
-                                                    * delta_moments[2]);
-                        } else {
-                            residual
-                                    += row_coefficient
-                                       * magnetic_field_dual_edge_measure_3d<Z>(
-                                               x_coords,
-                                               y_coords,
-                                               z_coords,
-                                               sampled_i,
-                                               sampled_j,
-                                               sampled_k)
-                                       * (jacobian_component<Z, X>(equations, moments, sampled_elem)
-                                                  * delta_moments[0]
-                                          + jacobian_component<
-                                                    Z,
-                                                    Y>(equations, moments, sampled_elem)
-                                                    * delta_moments[1]
-                                          + jacobian_component<
-                                                    Z,
-                                                    Z>(equations, moments, sampled_elem)
-                                                    * delta_moments[2]);
-                        }
-                    }
-                    double gauge_residual = gauge_penalty
-                                            * vector_potential_hodge_factor(
-                                                    component,
-                                                    x_coords,
-                                                    y_coords,
-                                                    z_coords,
-                                                    i,
-                                                    j,
-                                                    k)
-                                            * input(row, 0);
-                    if (use_divergence_gauge) {
-                        gauge_residual = 0.0;
-                        for (int transposed_slot = 0;
-                             transposed_slot < transposed_codifferential_counts(row);
-                             ++transposed_slot) {
-                            std::size_t const codifferential_row = static_cast<std::size_t>(
-                                    transposed_codifferential_rows(row, transposed_slot));
-                            double const row_coefficient
-                                    = transposed_codifferential_coefficients(row, transposed_slot);
-                            double codifferential_value = 0.0;
-                            for (int column_slot = 0;
-                                 column_slot < codifferential_counts(codifferential_row);
-                                 ++column_slot) {
-                                codifferential_value
-                                        += codifferential_coefficients(
-                                                   codifferential_row,
-                                                   column_slot)
-                                           * input(static_cast<std::size_t>(codifferential_columns(
-                                                           codifferential_row,
-                                                           column_slot)),
-                                                   0);
-                            }
-                            gauge_residual += divergence_gauge_factor
-                                              * codifferential_weights(codifferential_row)
-                                              * row_coefficient * codifferential_value;
-                        }
-                    }
-                    output(row, 0) = residual + gauge_residual;
-                }
-            });
+    operator_model.template action<true>(exec_space, state, input, output);
 }
 
-template <class MemorySpace, class Equations, class PotentialCoboundary, class StateView>
+template <class MemorySpace, class Equations, class PotentialCoboundary, class State>
 gko::matrix_data<double, gko::int32> assemble_matrix_data(
-        MagnetostaticsOperator3D<MemorySpace, Equations, PotentialCoboundary> const& operator_model,
-        StateView const& state)
+        MagnetostaticsOperator3D<MemorySpace, Equations, PotentialCoboundary> const& op,
+        State const& state)
 {
-    if (!operator_model.has_precomputed_stencils()) {
-        auto const stencil_operator
-                = MagnetostaticsOperator3D<MemorySpace, Equations, PotentialCoboundary>(
-                        operator_model.equations(),
-                        operator_model.x_coords(),
-                        operator_model.y_coords(),
-                        operator_model.z_coords(),
-                        operator_model.gauge_penalty(),
-                        true);
-        return assemble_matrix_data(stencil_operator, state);
-    }
-    std::size_t const size = operator_model.size();
-    std::size_t const nx = operator_model.x_coords().extent(0);
-    std::size_t const ny = operator_model.y_coords().extent(0);
-    std::size_t const nz = operator_model.z_coords().extent(0);
-    Kokkos::DefaultExecutionSpace exec_space;
-    static constexpr int MATRIX_ROW_MAX_SIZE = 128;
-    Kokkos::View<int*> counts("similie_3d_magnetostatics_matrix_counts", size);
-
-    auto const equations = operator_model.equations();
-    auto const moment_columns = operator_model.moment_columns();
-    auto const moment_coefficients = operator_model.moment_coefficients();
-    auto const moment_counts = operator_model.moment_counts();
-    auto const transposed_moment_rows = operator_model.transposed_moment_rows();
-    auto const transposed_moment_coefficients = operator_model.transposed_moment_coefficients();
-    auto const transposed_moment_counts = operator_model.transposed_moment_counts();
-    auto const codifferential_columns = operator_model.codifferential_columns();
-    auto const codifferential_coefficients = operator_model.codifferential_coefficients();
-    auto const codifferential_counts = operator_model.codifferential_counts();
-    auto const codifferential_weights = operator_model.codifferential_weights();
-    auto const transposed_codifferential_rows = operator_model.transposed_codifferential_rows();
-    auto const transposed_codifferential_coefficients
-            = operator_model.transposed_codifferential_coefficients();
-    auto const transposed_codifferential_counts = operator_model.transposed_codifferential_counts();
-    auto const x_coords = operator_model.x_coords();
-    auto const y_coords = operator_model.y_coords();
-    auto const z_coords = operator_model.z_coords();
-    double const magnetic_y_response_sign = magnetic_y_response_sign_3d();
-    double const gauge_penalty = operator_model.gauge_penalty();
-    double const divergence_gauge_factor = gauge_penalty * vector_potential_gauge_sign_3d();
-    bool const use_divergence_gauge = use_divergence_gauge_3d();
-
-    Kokkos::parallel_for(
-            "similie_count_3d_magnetostatics_jacobian",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
-                    exec_space,
-                    0,
-                    static_cast<Kokkos::DefaultExecutionSpace::size_type>(size)),
-            KOKKOS_LAMBDA(std::size_t row) {
-                int local_columns[MATRIX_ROW_MAX_SIZE] {};
-                auto add_entry = [&](int& count, std::size_t column, double value) {
-                    if (value == 0.0) {
-                        return;
-                    }
-                    for (int slot = 0; slot < count; ++slot) {
-                        if (local_columns[slot] == static_cast<int>(column)) {
-                            return;
-                        }
-                    }
-                    if (count >= MATRIX_ROW_MAX_SIZE) {
-                        Kokkos::abort("3D magnetostatics matrix row capacity exceeded");
-                    }
-                    local_columns[count] = static_cast<int>(column);
-                    ++count;
-                };
-
-                std::size_t const node = row / 3;
-                std::size_t const i = node % nx;
-                std::size_t const j = (node / nx) % ny;
-                std::size_t const k = node / (nx * ny);
-                if (i == 0 || j == 0 || k == 0 || i + 1 == nx || j + 1 == ny || k + 1 == nz) {
-                    counts(row) = 1;
-                    return;
-                }
-
-                int count = 0;
-                if (use_divergence_gauge) {
-                    for (int transposed_slot = 0;
-                         transposed_slot < transposed_codifferential_counts(row);
-                         ++transposed_slot) {
-                        std::size_t const codifferential_row = static_cast<std::size_t>(
-                                transposed_codifferential_rows(row, transposed_slot));
-                        double const row_coefficient
-                                = transposed_codifferential_coefficients(row, transposed_slot);
-                        for (int column_slot = 0;
-                             column_slot < codifferential_counts(codifferential_row);
-                             ++column_slot) {
-                            add_entry(
-                                    count,
-                                    static_cast<std::size_t>(codifferential_columns(
-                                            codifferential_row,
-                                            column_slot)),
-                                    divergence_gauge_factor
-                                            * codifferential_weights(codifferential_row)
-                                            * row_coefficient
-                                            * codifferential_coefficients(
-                                                    codifferential_row,
-                                                    column_slot));
-                        }
-                    }
-                } else {
-                    add_entry(
-                            count,
-                            row,
-                            gauge_penalty
-                                    * vector_potential_hodge_factor(
-                                            static_cast<int>(row % 3),
-                                            x_coords,
-                                            y_coords,
-                                            z_coords,
-                                            i,
-                                            j,
-                                            k));
-                }
-                for (int slot = 0; slot < transposed_moment_counts(row); ++slot) {
-                    std::size_t const moment_row
-                            = static_cast<std::size_t>(transposed_moment_rows(row, slot));
-                    double const row_coefficient = transposed_moment_coefficients(row, slot);
-                    std::size_t const sampled_node = moment_row / 3;
-                    std::size_t const sampled_i = sampled_node % nx;
-                    std::size_t const sampled_j = (sampled_node / nx) % ny;
-                    std::size_t const sampled_k = sampled_node / (nx * ny);
-                    auto const sampled_elem = ddc::
-                            DiscreteElement<DDimX, DDimY, DDimZ>(sampled_i, sampled_j, sampled_k);
-                    std::array<double, 3> state_moments {};
-                    for (int moment_component = 0; moment_component < 3; ++moment_component) {
-                        std::size_t const current_moment_row
-                                = 3 * sampled_node + static_cast<std::size_t>(moment_component);
-                        for (int moment_slot = 0; moment_slot < moment_counts(current_moment_row);
-                             ++moment_slot) {
-                            state_moments[moment_component]
-                                    += moment_coefficients(current_moment_row, moment_slot)
-                                       * state(static_cast<std::size_t>(moment_columns(
-                                                       current_moment_row,
-                                                       moment_slot)),
-                                               0);
-                        }
-                    }
-                    MagneticMoments const moments = reconstruct_magnetic_induction_3d(
-                            MagneticMoments {
-                                    state_moments[0],
-                                    state_moments[1],
-                                    state_moments[2],
-                            },
-                            x_coords,
-                            y_coords,
-                            z_coords,
-                            sampled_i,
-                            sampled_j,
-                            sampled_k);
-                    std::array<double, 3> const primal_face_measures {
-                            magnetic_induction_primal_face_measure_3d<X>(
-                                    x_coords,
-                                    y_coords,
-                                    z_coords,
-                                    sampled_i,
-                                    sampled_j,
-                                    sampled_k),
-                            magnetic_induction_primal_face_measure_3d<Y>(
-                                    x_coords,
-                                    y_coords,
-                                    z_coords,
-                                    sampled_i,
-                                    sampled_j,
-                                    sampled_k),
-                            magnetic_induction_primal_face_measure_3d<Z>(
-                                    x_coords,
-                                    y_coords,
-                                    z_coords,
-                                    sampled_i,
-                                    sampled_j,
-                                    sampled_k),
-                    };
-                    std::array<double, 3> jacobian_row {};
-                    double hodge_factor = 1.0;
-                    if (moment_row % 3 == 0) {
-                        jacobian_row
-                                = {jacobian_component<X, X>(equations, moments, sampled_elem),
-                                   jacobian_component<X, Y>(equations, moments, sampled_elem),
-                                   jacobian_component<X, Z>(equations, moments, sampled_elem)};
-                        hodge_factor = magnetic_field_dual_edge_measure_3d<
-                                X>(x_coords, y_coords, z_coords, sampled_i, sampled_j, sampled_k);
-                    } else if (moment_row % 3 == 1) {
-                        jacobian_row
-                                = {jacobian_component<Y, X>(equations, moments, sampled_elem),
-                                   jacobian_component<Y, Y>(equations, moments, sampled_elem),
-                                   jacobian_component<Y, Z>(equations, moments, sampled_elem)};
-                        hodge_factor = magnetic_y_response_sign
-                                       * magnetic_field_dual_edge_measure_3d<Y>(
-                                               x_coords,
-                                               y_coords,
-                                               z_coords,
-                                               sampled_i,
-                                               sampled_j,
-                                               sampled_k);
-                    } else {
-                        jacobian_row
-                                = {jacobian_component<Z, X>(equations, moments, sampled_elem),
-                                   jacobian_component<Z, Y>(equations, moments, sampled_elem),
-                                   jacobian_component<Z, Z>(equations, moments, sampled_elem)};
-                        hodge_factor = magnetic_field_dual_edge_measure_3d<
-                                Z>(x_coords, y_coords, z_coords, sampled_i, sampled_j, sampled_k);
-                    }
-                    for (int moment_component = 0; moment_component < 3; ++moment_component) {
-                        double const jacobian_coefficient
-                                = hodge_factor * jacobian_row[moment_component]
-                                  / primal_face_measures[moment_component];
-                        if (jacobian_coefficient == 0.0) {
-                            continue;
-                        }
-                        std::size_t const current_moment_row
-                                = 3 * sampled_node + static_cast<std::size_t>(moment_component);
-                        for (int moment_slot = 0; moment_slot < moment_counts(current_moment_row);
-                             ++moment_slot) {
-                            add_entry(
-                                    count,
-                                    static_cast<std::size_t>(
-                                            moment_columns(current_moment_row, moment_slot)),
-                                    row_coefficient * jacobian_coefficient
-                                            * moment_coefficients(current_moment_row, moment_slot));
-                        }
-                    }
-                }
-                counts(row) = count;
-            });
-    exec_space.fence();
-
-    auto counts_host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), counts);
-
-    std::vector<std::size_t> row_offsets(size + 1, 0);
-    for (std::size_t row = 0; row < size; ++row) {
-        row_offsets[row + 1] = row_offsets[row] + static_cast<std::size_t>(counts_host(row));
-    }
-    std::size_t const nonzeros = row_offsets.back();
-    Kokkos::View<std::size_t*>
-            row_offsets_device("similie_3d_magnetostatics_matrix_row_offsets", row_offsets.size());
-    auto row_offsets_device_host = Kokkos::create_mirror_view(row_offsets_device);
-    for (std::size_t row = 0; row < row_offsets.size(); ++row) {
-        row_offsets_device_host(row) = row_offsets[row];
-    }
-    Kokkos::deep_copy(row_offsets_device, row_offsets_device_host);
-    Kokkos::View<double*> coefficients("similie_3d_magnetostatics_matrix_coefficients", nonzeros);
-    Kokkos::View<int*> columns("similie_3d_magnetostatics_matrix_columns", nonzeros);
-    Kokkos::parallel_for(
-            "similie_fill_3d_magnetostatics_jacobian",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
-                    exec_space,
-                    0,
-                    static_cast<Kokkos::DefaultExecutionSpace::size_type>(size)),
-            KOKKOS_LAMBDA(std::size_t row) {
-                int local_columns[MATRIX_ROW_MAX_SIZE] {};
-                double local_coefficients[MATRIX_ROW_MAX_SIZE] {};
-                auto add_entry = [&](int& count, std::size_t column, double value) {
-                    if (value == 0.0) {
-                        return;
-                    }
-                    for (int slot = 0; slot < count; ++slot) {
-                        if (local_columns[slot] == static_cast<int>(column)) {
-                            local_coefficients[slot] += value;
-                            return;
-                        }
-                    }
-                    if (count >= MATRIX_ROW_MAX_SIZE) {
-                        Kokkos::abort("3D magnetostatics matrix row capacity exceeded");
-                    }
-                    local_columns[count] = static_cast<int>(column);
-                    local_coefficients[count] = value;
-                    ++count;
-                };
-
-                std::size_t const node = row / 3;
-                std::size_t const i = node % nx;
-                std::size_t const j = (node / nx) % ny;
-                std::size_t const k = node / (nx * ny);
-                if (i == 0 || j == 0 || k == 0 || i + 1 == nx || j + 1 == ny || k + 1 == nz) {
-                    std::size_t const offset = row_offsets_device(row);
-                    columns(offset) = static_cast<int>(row);
-                    coefficients(offset) = 1.0;
-                    return;
-                }
-
-                int count = 0;
-                if (use_divergence_gauge) {
-                    for (int transposed_slot = 0;
-                         transposed_slot < transposed_codifferential_counts(row);
-                         ++transposed_slot) {
-                        std::size_t const codifferential_row = static_cast<std::size_t>(
-                                transposed_codifferential_rows(row, transposed_slot));
-                        double const row_coefficient
-                                = transposed_codifferential_coefficients(row, transposed_slot);
-                        for (int column_slot = 0;
-                             column_slot < codifferential_counts(codifferential_row);
-                             ++column_slot) {
-                            add_entry(
-                                    count,
-                                    static_cast<std::size_t>(codifferential_columns(
-                                            codifferential_row,
-                                            column_slot)),
-                                    divergence_gauge_factor
-                                            * codifferential_weights(codifferential_row)
-                                            * row_coefficient
-                                            * codifferential_coefficients(
-                                                    codifferential_row,
-                                                    column_slot));
-                        }
-                    }
-                } else {
-                    add_entry(
-                            count,
-                            row,
-                            gauge_penalty
-                                    * vector_potential_hodge_factor(
-                                            static_cast<int>(row % 3),
-                                            x_coords,
-                                            y_coords,
-                                            z_coords,
-                                            i,
-                                            j,
-                                            k));
-                }
-                for (int slot = 0; slot < transposed_moment_counts(row); ++slot) {
-                    std::size_t const moment_row
-                            = static_cast<std::size_t>(transposed_moment_rows(row, slot));
-                    double const row_coefficient = transposed_moment_coefficients(row, slot);
-                    std::size_t const sampled_node = moment_row / 3;
-                    std::size_t const sampled_i = sampled_node % nx;
-                    std::size_t const sampled_j = (sampled_node / nx) % ny;
-                    std::size_t const sampled_k = sampled_node / (nx * ny);
-                    auto const sampled_elem = ddc::
-                            DiscreteElement<DDimX, DDimY, DDimZ>(sampled_i, sampled_j, sampled_k);
-                    std::array<double, 3> state_moments {};
-                    for (int moment_component = 0; moment_component < 3; ++moment_component) {
-                        std::size_t const current_moment_row
-                                = 3 * sampled_node + static_cast<std::size_t>(moment_component);
-                        for (int moment_slot = 0; moment_slot < moment_counts(current_moment_row);
-                             ++moment_slot) {
-                            state_moments[moment_component]
-                                    += moment_coefficients(current_moment_row, moment_slot)
-                                       * state(static_cast<std::size_t>(moment_columns(
-                                                       current_moment_row,
-                                                       moment_slot)),
-                                               0);
-                        }
-                    }
-                    MagneticMoments const moments = reconstruct_magnetic_induction_3d(
-                            MagneticMoments {
-                                    state_moments[0],
-                                    state_moments[1],
-                                    state_moments[2],
-                            },
-                            x_coords,
-                            y_coords,
-                            z_coords,
-                            sampled_i,
-                            sampled_j,
-                            sampled_k);
-                    std::array<double, 3> const primal_face_measures {
-                            magnetic_induction_primal_face_measure_3d<X>(
-                                    x_coords,
-                                    y_coords,
-                                    z_coords,
-                                    sampled_i,
-                                    sampled_j,
-                                    sampled_k),
-                            magnetic_induction_primal_face_measure_3d<Y>(
-                                    x_coords,
-                                    y_coords,
-                                    z_coords,
-                                    sampled_i,
-                                    sampled_j,
-                                    sampled_k),
-                            magnetic_induction_primal_face_measure_3d<Z>(
-                                    x_coords,
-                                    y_coords,
-                                    z_coords,
-                                    sampled_i,
-                                    sampled_j,
-                                    sampled_k),
-                    };
-                    std::array<double, 3> jacobian_row {};
-                    double hodge_factor = 1.0;
-                    if (moment_row % 3 == 0) {
-                        jacobian_row
-                                = {jacobian_component<X, X>(equations, moments, sampled_elem),
-                                   jacobian_component<X, Y>(equations, moments, sampled_elem),
-                                   jacobian_component<X, Z>(equations, moments, sampled_elem)};
-                        hodge_factor = magnetic_field_dual_edge_measure_3d<
-                                X>(x_coords, y_coords, z_coords, sampled_i, sampled_j, sampled_k);
-                    } else if (moment_row % 3 == 1) {
-                        jacobian_row
-                                = {jacobian_component<Y, X>(equations, moments, sampled_elem),
-                                   jacobian_component<Y, Y>(equations, moments, sampled_elem),
-                                   jacobian_component<Y, Z>(equations, moments, sampled_elem)};
-                        hodge_factor = magnetic_y_response_sign
-                                       * magnetic_field_dual_edge_measure_3d<Y>(
-                                               x_coords,
-                                               y_coords,
-                                               z_coords,
-                                               sampled_i,
-                                               sampled_j,
-                                               sampled_k);
-                    } else {
-                        jacobian_row
-                                = {jacobian_component<Z, X>(equations, moments, sampled_elem),
-                                   jacobian_component<Z, Y>(equations, moments, sampled_elem),
-                                   jacobian_component<Z, Z>(equations, moments, sampled_elem)};
-                        hodge_factor = magnetic_field_dual_edge_measure_3d<
-                                Z>(x_coords, y_coords, z_coords, sampled_i, sampled_j, sampled_k);
-                    }
-                    for (int moment_component = 0; moment_component < 3; ++moment_component) {
-                        double const jacobian_coefficient
-                                = hodge_factor * jacobian_row[moment_component]
-                                  / primal_face_measures[moment_component];
-                        if (jacobian_coefficient == 0.0) {
-                            continue;
-                        }
-                        std::size_t const current_moment_row
-                                = 3 * sampled_node + static_cast<std::size_t>(moment_component);
-                        for (int moment_slot = 0; moment_slot < moment_counts(current_moment_row);
-                             ++moment_slot) {
-                            add_entry(
-                                    count,
-                                    static_cast<std::size_t>(
-                                            moment_columns(current_moment_row, moment_slot)),
-                                    row_coefficient * jacobian_coefficient
-                                            * moment_coefficients(current_moment_row, moment_slot));
-                        }
-                    }
-                }
-                std::size_t const offset = row_offsets_device(row);
-                for (int slot = 0; slot < count; ++slot) {
-                    columns(offset + static_cast<std::size_t>(slot)) = local_columns[slot];
-                    coefficients(offset + static_cast<std::size_t>(slot))
-                            = local_coefficients[slot];
-                }
-            });
-    exec_space.fence();
-
-    auto coefficients_host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), coefficients);
-    auto columns_host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), columns);
-
-    gko::matrix_data<double, gko::int32> matrix_data(gko::dim<2>(size, size));
-    matrix_data.nonzeros.reserve(nonzeros);
-    matrix_data.nonzeros.resize(nonzeros);
-    using nonzero_type = typename decltype(matrix_data.nonzeros)::value_type;
-    auto const row_offsets_view = Kokkos::
-            View<std::size_t const*, Kokkos::HostSpace>(row_offsets.data(), row_offsets.size());
-    auto* const nonzeros_data = matrix_data.nonzeros.data();
-    Kokkos::parallel_for(
-            "similie_pack_3d_magnetostatics_matrix_data",
-            Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(
-                    Kokkos::DefaultHostExecutionSpace(),
-                    0,
-                    static_cast<Kokkos::DefaultHostExecutionSpace::size_type>(size)),
-            KOKKOS_LAMBDA(std::size_t row) {
-                for (int slot = 0; slot < counts_host(row); ++slot) {
-                    std::size_t const nonzero_index
-                            = row_offsets_view(row) + static_cast<std::size_t>(slot);
-                    double const coefficient = coefficients_host(nonzero_index);
-                    nonzeros_data[row_offsets_view(row) + static_cast<std::size_t>(slot)]
-                            = nonzero_type(
-                                    static_cast<gko::int32>(row),
-                                    static_cast<gko::int32>(columns_host(nonzero_index)),
-                                    coefficient);
-                }
-            });
-    Kokkos::DefaultHostExecutionSpace().fence();
-    return matrix_data;
+    return op.assemble(state);
 }
 
 template <class MemorySpace, class Equations, class PotentialCoboundary>
@@ -3318,14 +1802,17 @@ gko::matrix_data<double, gko::int32> assemble_matrix_data(
     std::size_t const size = operator_model.size();
     std::size_t const nx = operator_model.x_coords().extent(0);
     std::size_t const ny = operator_model.y_coords().extent(0);
-    Kokkos::View<double* [9], MemorySpace> coefficients("similie_magnetic_tangent_entries", size);
+    int const radius = operator_model.order();
+    int const width = 2 * radius + 1;
+    Kokkos::View<double**, Kokkos::LayoutRight, MemorySpace>
+            coefficients("similie_magnetic_tangent_entries", size, width * width);
     Kokkos::parallel_for(
             "similie_assemble_magnetic_virtual_work_tangent",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, size),
             KOKKOS_LAMBDA(std::size_t row) {
-                for (int slot = 0; slot < 9; ++slot) {
-                    int const i = static_cast<int>(row % nx) + slot % 3 - 1;
-                    int const j = static_cast<int>(row / nx) + slot / 3 - 1;
+                for (int slot = 0; slot < width * width; ++slot) {
+                    int const i = static_cast<int>(row % nx) + slot % width - radius;
+                    int const j = static_cast<int>(row / nx) + slot / width - radius;
                     coefficients(row, slot)
                             = (i < 0 || j < 0 || i >= nx || j >= ny)
                                       ? 0.0
@@ -3335,14 +1822,14 @@ gko::matrix_data<double, gko::int32> assemble_matrix_data(
             });
     auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), coefficients);
     gko::matrix_data<double, gko::int32> matrix(gko::dim<2>(size, size));
-    matrix.nonzeros.reserve(9 * size);
+    matrix.nonzeros.reserve(width * width * size);
     for (std::size_t row = 0; row < size; ++row)
-        for (int slot = 0; slot < 9; ++slot)
+        for (int slot = 0; slot < width * width; ++slot)
             if (host(row, slot) != 0.0)
                 matrix.nonzeros.emplace_back(
                         row,
-                        static_cast<int>(row % nx) + slot % 3 - 1
-                                + nx * (static_cast<int>(row / nx) + slot / 3 - 1),
+                        static_cast<int>(row % nx) + slot % width - radius
+                                + nx * (static_cast<int>(row / nx) + slot / width - radius),
                         host(row, slot));
     return matrix;
 }
@@ -3399,45 +1886,6 @@ double magnetic_induction_moment_from_potential_z(
     return apply_stencil(magnetic_induction_stencil<Index, PotentialCoboundary>(elem));
 }
 
-template <class Index, class NodeValueGetter>
-double magnetic_induction_moment_from_vector_potential_3d(
-        ddc::DiscreteElement<
-                magnetostatics_local::DDimX,
-                magnetostatics_local::DDimY,
-                magnetostatics_local::DDimZ> elem,
-        NodeValueGetter&& node_value)
-{
-    using namespace magnetostatics_local;
-    using VectorPotentialIndex = typename PotentialCoboundary3D::cochain_tag;
-
-    [[maybe_unused]] sil::tensor::TensorAccessor<VectorPotentialIndex> potential_accessor;
-    auto const potential_x = potential_accessor.template access_element<X>();
-    auto const potential_y = potential_accessor.template access_element<Y>();
-
-    double value = 0.0;
-    auto stencil = magnetic_induction_stencil<Index, PotentialCoboundary3D>(elem);
-    ddc::host_for_each(stencil.domain(), [&](auto stencil_elem) {
-        auto const potential_elem = ddc::DiscreteElement<DDimX, DDimY, DDimZ>(stencil_elem);
-        auto const potential_component = ddc::DiscreteElement<VectorPotentialIndex>(stencil_elem);
-        int component = 2;
-        if (potential_component == potential_x) {
-            component = 0;
-        } else if (potential_component == potential_y) {
-            component = 1;
-        }
-        value += stencil.mem(stencil_elem)
-                 * node_value(
-                         static_cast<std::size_t>(
-                                 ddc::DiscreteElement<DDimX>(potential_elem).uid()),
-                         static_cast<std::size_t>(
-                                 ddc::DiscreteElement<DDimY>(potential_elem).uid()),
-                         static_cast<std::size_t>(
-                                 ddc::DiscreteElement<DDimZ>(potential_elem).uid()),
-                         component);
-    });
-    return value;
-}
-
 template <
         class ReadNodePosition,
         class ReadMu,
@@ -3455,7 +1903,8 @@ void fill_post_process_fields_on_cell_domain(
         ReadNonlinearMaterial&& read_nonlinear_material,
         NonlinearConstitutiveLaw const& nonlinear_constitutive_law,
         NodeValueGetter&& node_value_z,
-        WriteCellOutput&& write_cell_output)
+        WriteCellOutput&& write_cell_output,
+        int order = 1)
 {
     [[maybe_unused]] sil::tensor::TensorAccessor<PositionIndex2D> position_accessor;
     ddc::DiscreteDomain<magnetostatics_local::DDimX, magnetostatics_local::DDimY, PositionIndex2D>
@@ -3469,6 +1918,15 @@ void fill_post_process_fields_on_cell_domain(
     ddc::Chunk metric_alloc(metric_dom, ddc::HostAllocator<double>());
     sil::tensor::Tensor metric(metric_alloc);
 
+    using namespace magnetostatics_local;
+    auto const sx
+            = sil::basis_function::uniform_spans(cell_domain.extent<DDimX>(), order, [&](int i) {
+                  return read_node_position(ddc::DiscreteElement<DDimX, DDimY>(i, 0))[0];
+              });
+    auto const sy
+            = sil::basis_function::uniform_spans(cell_domain.extent<DDimY>(), order, [&](int j) {
+                  return read_node_position(ddc::DiscreteElement<DDimX, DDimY>(0, j))[1];
+              });
     ddc::host_for_each(node_domain, [&](auto node_elem) {
         std::array<double, 2> const coordinates = read_node_position(node_elem);
         position(node_elem, position.accessor().template access_element<X>()) = coordinates[0];
@@ -3524,61 +1982,26 @@ void fill_post_process_fields_on_cell_domain(
                 position,
                 elem);
 
-        std::array<double, 3> const magnetic_induction {
+        std::array<double, 3> magnetic_induction {
                 reconstructed_induction(
                         reconstructed_induction.accessor().template access_element<Y>()),
                 reconstructed_induction(
                         reconstructed_induction.accessor().template access_element<X>()),
                 0.0,
         };
-        std::array<double, 3> magnetic_field {0.0, 0.0, 0.0};
-        if (read_nonlinear_material(elem)) {
-            magnetic_field = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean()
-                                     .constitutive_field(
-                                             nonlinear_constitutive_law,
-                                             physics::magnetostatics::NonlinearMagneticState {
-                                                     sil::exterior::Form(magnetic_induction)},
-                                             elem);
-        } else {
-            magnetic_field
-                    = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean()
-                              .field(sil::exterior::Form(magnetic_induction), 1.0 / read_mu(elem));
+        if (order > 1) {
+            int const i = elem.template uid<DDimX>(), j = elem.template uid<DDimY>();
+            sil::exterior::PatchGradient const patch {sx[i], sy[j]};
+            auto const p = read_node_position(ddc::DiscreteElement<DDimX, DDimY>(i, j));
+            auto const q = read_node_position(ddc::DiscreteElement<DDimX, DDimY>(i + 1, j + 1));
+            auto const sample = patch.rectilinear(i, j, q[0] - p[0], q[1] - p[1], .5, .5);
+            magnetic_induction = {};
+            for (int a = 0; a < patch.count(); ++a) {
+                double const value = node_value_z(patch.i(a), patch.j(a));
+                magnetic_induction[0] += value * sample.gradient[a][1];
+                magnetic_induction[1] -= value * sample.gradient[a][0];
+            }
         }
-
-        write_cell_output(elem, magnetic_induction, magnetic_field);
-    });
-}
-
-template <
-        class ReadCellWidths,
-        class ReadMu,
-        class ReadNonlinearMaterial,
-        class NonlinearConstitutiveLaw,
-        class NodeValueGetter,
-        class WriteCellOutput>
-void fill_post_process_fields_on_cell_domain_3d(
-        ddc::DiscreteDomain<
-                magnetostatics_local::DDimX,
-                magnetostatics_local::DDimY,
-                magnetostatics_local::DDimZ> const& cell_domain,
-        ReadCellWidths&& read_cell_widths,
-        ReadMu&& read_mu,
-        ReadNonlinearMaterial&& read_nonlinear_material,
-        NonlinearConstitutiveLaw const& nonlinear_constitutive_law,
-        NodeValueGetter&& node_value,
-        WriteCellOutput&& write_cell_output)
-{
-    ddc::host_for_each(cell_domain, [&](auto elem) {
-        std::array<double, 3> const cell_widths = read_cell_widths(elem);
-
-        std::array<double, 3> const magnetic_induction {
-                magnetic_induction_moment_from_vector_potential_3d<X>(elem, node_value)
-                        / (cell_widths[1] * cell_widths[2]),
-                magnetic_induction_moment_from_vector_potential_3d<Y>(elem, node_value)
-                        / (cell_widths[0] * cell_widths[2]),
-                magnetic_induction_moment_from_vector_potential_3d<Z>(elem, node_value)
-                        / (cell_widths[0] * cell_widths[1]),
-        };
         std::array<double, 3> magnetic_field {0.0, 0.0, 0.0};
         if (read_nonlinear_material(elem)) {
             magnetic_field = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean()
@@ -3866,7 +2289,8 @@ void integrate_diagnostics(
         Inputs const& inputs,
         std::vector<CellInputFields> const& cell_inputs,
         std::vector<CellPostProcessFields> const& cell_outputs,
-        Result& result)
+        Result& result,
+        std::vector<sil::exterior::MappedCell3D> const& geometry = {})
 {
     using DDimX = magnetostatics_local::DDimX;
     using DDimY = magnetostatics_local::DDimY;
@@ -3940,13 +2364,29 @@ void integrate_diagnostics(
                         return grid.cell_index(i, j, k);
                 }();
                 int const tag = grid.ordered_cells[cell].physical_tag;
+                // Pull the diagnostic two-forms back to the logical faces.
+                double cross_section = 1., surface_scale = 1.;
+                double sample_x = grid.cell_center_x(i),
+                       sample_z = planar ? z_coords.front() : .5 * (z_coords[k] + z_coords[k + 1]);
+                if (!geometry.empty()) {
+                    auto const face_map = geometry
+                            [cell]({.5, 1., .5}, {1., grid.y_coords[j + 1] - grid.y_coords[j], 1.});
+                    sample_x = face_map.position[0];
+                    sample_z = face_map.position[2];
+                    surface_scale = face_map.cofactor[1][1];
+                    cross_section
+                            = -geometry
+                                       [cell]({.5, .5, 0.},
+                                              {1., grid.y_coords[j + 1] - grid.y_coords[j], 1.})
+                                               .cofactor[2][2];
+                }
                 ddc::DiscreteElement<DDimX, DDimY, DDimZ> const origin(i, j, k);
                 if (k == current_k && has_tag(inputs.positive_electrical_conductor_tags, tag)) {
                     current += Face(origin, ddc::DiscreteVector<DDimX, DDimY, DDimZ>(1, 1, 0));
                     forms(origin,
                           ddc::DiscreteElement<DiagnosticQuantity>(0),
                           forms.accessor().template access_element<X, Y>())
-                            = cell_inputs[cell].current_density[2];
+                            = cross_section * cell_inputs[cell].current_density[2];
                 }
                 if (!has_tag(inputs.diagnostic_region_tags, tag))
                     continue;
@@ -3973,7 +2413,7 @@ void integrate_diagnostics(
                     forms(upper,
                           ddc::DiscreteElement<DiagnosticQuantity>(quantity),
                           forms.accessor().template access_element<X, Z>())
-                            = -value;
+                            = -surface_scale * value;
                 };
                 set_density(1, cell_outputs[cell].magnetic_induction[1]);
                 set_density(2, 1.0);
@@ -3987,9 +2427,8 @@ void integrate_diagnostics(
                                 + traction[2] * traction[2]));
                 face_samples.push_back(
                         DiagnosticFaceSample {
-                                .x = grid.cell_center_x(i),
-                                .z
-                                = planar ? z_coords.front() : 0.5 * (z_coords[k] + z_coords[k + 1]),
+                                .x = sample_x,
+                                .z = sample_z,
                                 .measure = sil::exterior::integrate<ddc::TypeSeq<First, Second>>(
                                         sil::exterior::Form(
                                                 forms[ddc::DiscreteElement<DiagnosticQuantity>(2)]),
@@ -4115,6 +2554,32 @@ inline void write_results_view(
     stream << "};\n";
 }
 
+// Signed integral of J_z against each trial function. Pairing these weights
+// with the potential coefficients gives the winding integral for either formulation.
+inline std::vector<double> winding_load(
+        sil::onelab_interface::gmsh::StructuredGrid2D const& grid,
+        std::vector<CellInputFields> const& cell_inputs,
+        std::vector<sil::basis_function::IndexedSpan> const& sx,
+        std::vector<sil::basis_function::IndexedSpan> const& sy)
+{
+    std::vector<double> load(grid.nx() * grid.ny(), 0.);
+    for (int j = 0; j < grid.ncell_y(); ++j)
+        for (int i = 0; i < grid.ncell_x(); ++i) {
+            double const current = cell_inputs[grid.cell_index(i, j)].current_density[2];
+            if (current == 0.)
+                continue;
+            double const area = (grid.x_coords[i + 1] - grid.x_coords[i])
+                                * (grid.y_coords[j + 1] - grid.y_coords[j]);
+            auto const wx = sx[i].mean(i), wy = sy[j].mean(j);
+            for (int b = 0; b <= sy[j].degree; ++b)
+                for (int a = 0; a <= sx[i].degree; ++a) {
+                    int const u = sx[i].first + a, v = sy[j].first + b;
+                    load[grid.node_index(u, v)] += area * current * wx[a] * wy[b];
+                }
+        }
+    return load;
+}
+
 template <class Logger>
 Result run_on_quadrilateral_grid(
         std::filesystem::path const& output_view_file,
@@ -4178,42 +2643,35 @@ Result run_on_quadrilateral_grid(
     std::size_t const num_nodes = grid.nx() * grid.ny();
     Kokkos::View<double**> rhs("similie_rhs", num_nodes, 1);
     Kokkos::View<double**> magnetic_vector_potential_z_view("similie_Az", num_nodes, 1);
+    int const order = sil::basis_function::degree(inputs.reconstruction);
+    auto const sx = sil::basis_function::uniform_spans(grid.ncell_x(), order, x_coords_host);
+    auto const sy = sil::basis_function::uniform_spans(grid.ncell_y(), order, y_coords_host);
+    std::vector<double> const load = winding_load(grid, cell_inputs, sx, sy);
     auto rhs_host = Kokkos::create_mirror_view(rhs);
-    for (std::size_t j = 0; j < grid.ny(); ++j) {
-        for (std::size_t i = 0; i < grid.nx(); ++i) {
-            std::size_t const node_index = grid.node_index(i, j);
-            bool const boundary = (i == 0 || j == 0 || i + 1 == grid.nx() || j + 1 == grid.ny());
-            if (boundary) {
-                rhs_host(node_index, 0) = 0.0;
-                continue;
-            }
-            if (solver_settings.criterion == solvers::Criterion::PotentialTemporalDerivative) {
-                rhs_host(node_index, 0) = 0.0;
-                continue;
-            }
-            double accumulated_current_density_z = 0.0;
-            for (int dj = -1; dj <= 0; ++dj) {
-                for (int di = -1; di <= 0; ++di) {
-                    std::ptrdiff_t const ci = static_cast<std::ptrdiff_t>(i) + di;
-                    std::ptrdiff_t const cj = static_cast<std::ptrdiff_t>(j) + dj;
-                    if (ci < 0 || cj < 0 || ci >= static_cast<std::ptrdiff_t>(grid.ncell_x())
-                        || cj >= static_cast<std::ptrdiff_t>(grid.ncell_y())) {
+    if (solver_settings.criterion != solvers::Criterion::PotentialTemporalDerivative) {
+        if (inputs.formulation == sil::exterior::Formulation::StrongFormulation) {
+            for (int j = 0; j < grid.ncell_y(); ++j)
+                for (int i = 0; i < grid.ncell_x(); ++i) {
+                    double const current = cell_inputs[grid.cell_index(i, j)].current_density[2];
+                    if (current == 0.)
                         continue;
-                    }
-                    std::size_t const cell_i = static_cast<std::size_t>(ci);
-                    std::size_t const cell_j = static_cast<std::size_t>(cj);
-                    double const cell_area = (grid.x_coords[cell_i + 1] - grid.x_coords[cell_i])
-                                             * (grid.y_coords[cell_j + 1] - grid.y_coords[cell_j]);
-                    accumulated_current_density_z
-                            += 0.25 * cell_area
-                               * cell_inputs[grid.cell_index(cell_i, cell_j)].current_density[2];
+                    double const area = (grid.x_coords[i + 1] - grid.x_coords[i])
+                                        * (grid.y_coords[j + 1] - grid.y_coords[j]);
+                    for (int v = j; v <= j + 1; ++v)
+                        for (int u = i; u <= i + 1; ++u)
+                            if (u > 0 && u < grid.ncell_x() && v > 0 && v < grid.ncell_y())
+                                rhs_host(grid.node_index(u, v), 0) += .25 * area * current;
                 }
-            }
-            rhs_host(node_index, 0) = accumulated_current_density_z;
+        } else {
+            for (int j = 1; j < grid.ncell_y(); ++j)
+                for (int i = 1; i < grid.ncell_x(); ++i) {
+                    std::size_t const node = grid.node_index(i, j);
+                    rhs_host(node, 0) = load[node];
+                }
         }
     }
     Kokkos::deep_copy(rhs, rhs_host);
-    log_info(logger, "SimiLie right-hand side assembled on rectilinear nodes");
+    log_info(logger, "SimiLie right-hand side assembled");
 
     using memory_space = typename Kokkos::DefaultExecutionSpace::memory_space;
     magnetostatics_local::scalar_tensor_alloc_type<memory_space> mu_alloc(
@@ -4254,31 +2712,10 @@ Result run_on_quadrilateral_grid(
             = Kokkos::create_mirror_view(ferromagnetic_material_alloc.allocation_kokkos_view());
     for (std::size_t j = 0; j < grid.ny(); ++j) {
         for (std::size_t i = 0; i < grid.nx(); ++i) {
-            double accumulated_mu = 0.0;
-            double accumulated_ferromagnetic_material = 0.0;
-            std::size_t count = 0;
-            for (int dj = -1; dj <= 0; ++dj) {
-                for (int di = -1; di <= 0; ++di) {
-                    std::ptrdiff_t const ci = static_cast<std::ptrdiff_t>(i) + di;
-                    std::ptrdiff_t const cj = static_cast<std::ptrdiff_t>(j) + dj;
-                    if (ci < 0 || cj < 0 || ci >= static_cast<std::ptrdiff_t>(grid.ncell_x())
-                        || cj >= static_cast<std::ptrdiff_t>(grid.ncell_y())) {
-                        continue;
-                    }
-                    CellInputFields const& cell_input = cell_inputs[grid.cell_index(
-                            static_cast<std::size_t>(ci),
-                            static_cast<std::size_t>(cj))];
-                    accumulated_mu += cell_input.mu;
-                    accumulated_ferromagnetic_material
-                            += (cell_input.nonlinear_material ? 1.0 : 0.0);
-                    ++count;
-                }
-            }
-            mu_host(i, j, 0)
-                    = count == 0 ? inputs.mu0 : accumulated_mu / static_cast<double>(count);
-            ferromagnetic_material_host(i, j, 0)
-                    = count == 0 ? 0.0
-                                 : accumulated_ferromagnetic_material / static_cast<double>(count);
+            auto const& cell = cell_inputs
+                    [grid.cell_index(std::min(i, grid.nx() - 2), std::min(j, grid.ny() - 2))];
+            mu_host(i, j, 0) = cell.mu;
+            ferromagnetic_material_host(i, j, 0) = cell.nonlinear_material ? 1. : 0.;
         }
     }
     Kokkos::deep_copy(mu_alloc.allocation_kokkos_view(), mu_host);
@@ -4295,14 +2732,20 @@ Result run_on_quadrilateral_grid(
                 equations,
                 x_coords,
                 y_coords,
-                solver_settings.criterion);
+                solver_settings.criterion,
+                order,
+                inputs.formulation);
         log_info(logger, solve_start_message(solver_settings.use_matrix_free));
+        auto settings = solver_settings;
+        // Higher-degree stiffness matrices have a wider normalized spectrum.
+        if (order > 1)
+            settings.multigrid_relaxation_factor = 0.4;
         result.solver_diagnostics = solvers::minimize_strong_formulation_residual(
                 Kokkos::DefaultExecutionSpace(),
                 operator_model,
                 rhs,
                 magnetic_vector_potential_z_view,
-                solver_settings);
+                settings);
         log_info(
                 logger,
                 solve_finished_message(
@@ -4334,8 +2777,18 @@ Result run_on_quadrilateral_grid(
     for (std::size_t j = 0; j < grid.ny(); ++j) {
         for (std::size_t i = 0; i < grid.nx(); ++i) {
             std::size_t const node_index = grid.node_index(i, j);
-            magnetic_vector_potential[3 * node_index + 2]
-                    = magnetic_vector_potential_z_host(node_index, 0);
+            result.potential_current_integral += inputs.length_z * load[node_index]
+                                                 * magnetic_vector_potential_z_host(node_index, 0);
+            int const u = std::min(i, grid.ncell_x() - 1), v = std::min(j, grid.ncell_y() - 1);
+            sil::exterior::PatchGradient const patch {sx[u], sy[v]};
+            magnetic_vector_potential[3 * node_index + 2] = patch.interpolate(
+                    [&](int a, int b) {
+                        return magnetic_vector_potential_z_host(grid.node_index(a, b), 0);
+                    },
+                    u,
+                    v,
+                    i - u,
+                    j - v);
         }
     }
 
@@ -4345,7 +2798,7 @@ Result run_on_quadrilateral_grid(
     log_info(logger, "SimiLie starting magnetostatics post-processing");
 
     auto node_value_z = [&](std::size_t i, std::size_t j) {
-        return magnetic_vector_potential[3 * grid.node_index(i, j) + 2];
+        return magnetic_vector_potential_z_host(grid.node_index(i, j), 0);
     };
 
     auto const node_domain = ddc::DiscreteDomain<
@@ -4403,7 +2856,8 @@ Result run_on_quadrilateral_grid(
                     std::size_t const cell_index = grid.cell_index(i, j);
                     cell_outputs[cell_index]
                             = make_cell_post_process_fields(magnetic_induction, magnetic_field);
-                });
+                },
+                sil::basis_function::degree(inputs.reconstruction));
     };
     if (inputs.use_nonlinear_magnetic_material) {
         auto const nonlinear_constitutive_law
@@ -4456,13 +2910,17 @@ inline void write_results_view(
         throw std::runtime_error("failed to open output view file: " + output_view_file.string());
     }
 
+    if (grid.cylindrical)
+        stream << std::setprecision(16) << "// Cylindrical grid " << grid.nx() << " " << grid.ny()
+               << " " << grid.nz() << "\n";
     stream << "View \"SimiLie linear magnetostatics permeability\" {\n";
     for (std::size_t k = 0; k < grid.ncell_z(); ++k) {
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_input = cell_inputs[grid.cell_index(i, j, k)];
-                stream << "SP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_input.mu << "};\n";
+                auto const p = grid.center(i, j, k);
+                stream << "SP(" << p.x << "," << p.y << "," << p.z << "){" << cell_input.mu
+                       << "};\n";
             }
         }
     }
@@ -4473,10 +2931,10 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_input = cell_inputs[grid.cell_index(i, j, k)];
-                stream << "VP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_input.current_density[0] << ","
-                       << cell_input.current_density[1] << "," << cell_input.current_density[2]
-                       << "};\n";
+                auto const p = grid.center(i, j, k);
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << cell_input.current_density[0] << "," << cell_input.current_density[1]
+                       << "," << cell_input.current_density[2] << "};\n";
             }
         }
     }
@@ -4487,8 +2945,9 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_output = cell_outputs[grid.cell_index(i, j, k)];
-                stream << "VP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_output.magnetic_induction[0] << ","
+                auto const p = grid.center(i, j, k);
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << cell_output.magnetic_induction[0] << ","
                        << cell_output.magnetic_induction[1] << ","
                        << cell_output.magnetic_induction[2] << "};\n";
             }
@@ -4501,10 +2960,10 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_output = cell_outputs[grid.cell_index(i, j, k)];
-                stream << "VP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_output.magnetic_field[0] << ","
-                       << cell_output.magnetic_field[1] << "," << cell_output.magnetic_field[2]
-                       << "};\n";
+                auto const p = grid.center(i, j, k);
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << cell_output.magnetic_field[0] << "," << cell_output.magnetic_field[1]
+                       << "," << cell_output.magnetic_field[2] << "};\n";
             }
         }
     }
@@ -4516,9 +2975,9 @@ inline void write_results_view(
             for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
                 for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                     auto const& cell_output = cell_outputs[grid.cell_index(i, j, k)];
-                    stream << "SP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                           << grid.cell_center_z(k) << "){" << cell_output.maxwell_stress[component]
-                           << "};\n";
+                    auto const p = grid.center(i, j, k);
+                    stream << "SP(" << p.x << "," << p.y << "," << p.z << "){"
+                           << cell_output.maxwell_stress[component] << "};\n";
                 }
             }
         }
@@ -4536,10 +2995,10 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ncell_y(); ++j) {
             for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
                 auto const& cell_output = cell_outputs[grid.cell_index(i, j, k)];
-                stream << "VP(" << grid.cell_center_x(i) << "," << grid.cell_center_y(j) << ","
-                       << grid.cell_center_z(k) << "){" << cell_output.force_density[0] << ","
-                       << cell_output.force_density[1] << "," << cell_output.force_density[2]
-                       << "};\n";
+                auto const p = grid.center(i, j, k);
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << cell_output.force_density[0] << "," << cell_output.force_density[1] << ","
+                       << cell_output.force_density[2] << "};\n";
             }
         }
     }
@@ -4550,9 +3009,10 @@ inline void write_results_view(
         for (std::size_t j = 0; j < grid.ny(); ++j) {
             for (std::size_t i = 0; i < grid.nx(); ++i) {
                 std::size_t const node_index = grid.node_index(i, j, k);
-                stream << "VP(" << grid.x_coords[i] << "," << grid.y_coords[j] << ","
-                       << grid.z_coords[k] << "){" << magnetic_vector_potential[3 * node_index]
-                       << "," << magnetic_vector_potential[3 * node_index + 1] << ","
+                auto const& p = grid.ordered_nodes[node_index];
+                stream << "VP(" << p.x << "," << p.y << "," << p.z << "){"
+                       << magnetic_vector_potential[3 * node_index] << ","
+                       << magnetic_vector_potential[3 * node_index + 1] << ","
                        << magnetic_vector_potential[3 * node_index + 2] << "};\n";
             }
         }
@@ -4573,14 +3033,16 @@ Result run_on_hexahedral_grid(
             = sil::onelab_interface::gmsh::build_structured_grid(mesh);
     log_info(
             logger,
-            "SimiLie structured rectilinear hexahedral mesh validated ("
-                    + std::to_string(grid.ordered_nodes.size())
+            std::string(
+                    grid.cylindrical ? "SimiLie cylindrical mesh validated ("
+                                     : "SimiLie structured rectilinear hexahedral mesh validated (")
+                    + std::to_string(mesh.nodes.size())
                     + " nodes, dimensions=" + std::to_string(grid.nx()) + "x"
                     + std::to_string(grid.ny()) + "x" + std::to_string(grid.nz()) + ")");
 
     Result result;
-    result.topology = "hexahedral";
-    result.node_count = grid.ordered_nodes.size();
+    result.topology = grid.cylindrical ? "cylindrical" : "hexahedral";
+    result.node_count = mesh.nodes.size();
     result.mesh_dimensions = {grid.nx(), grid.ny(), grid.nz()};
     result.num_cells = grid.ncell_x() * grid.ncell_y() * grid.ncell_z();
 
@@ -4636,61 +3098,144 @@ Result run_on_hexahedral_grid(
     std::size_t const num_nodes = grid.nx() * grid.ny() * grid.nz();
     Kokkos::View<double**> rhs("similie_rhs", 3 * num_nodes, 1);
     Kokkos::View<double**> magnetic_vector_potential_view("similie_A", 3 * num_nodes, 1);
-    auto rhs_host = Kokkos::create_mirror_view(rhs);
-    for (std::size_t k = 0; k < grid.nz(); ++k) {
-        for (std::size_t j = 0; j < grid.ny(); ++j) {
-            for (std::size_t i = 0; i < grid.nx(); ++i) {
-                std::size_t const node_index = i + grid.nx() * (j + grid.ny() * k);
-                bool const boundary = i == 0 || j == 0 || k == 0 || i + 1 == grid.nx()
-                                      || j + 1 == grid.ny() || k + 1 == grid.nz();
-                for (int component = 0; component < 3; ++component) {
-                    std::size_t const row = 3 * node_index + static_cast<std::size_t>(component);
-                    rhs_host(row, 0) = 0.0;
-                    if (boundary
-                        || solver_settings.criterion
-                                   == solvers::Criterion::PotentialTemporalDerivative) {
+    sil::basis_function::TensorProductBasis<3> basis_methods(1);
+    for (int axis = 0; axis < 3; ++axis)
+        basis_methods.axes[axis] = inputs.reconstruction_axes[axis].value_or(inputs.reconstruction);
+    std::string methods = "SimiLie 3D reconstruction (r, y, theta):";
+    for (auto method : basis_methods.axes)
+        methods += " "
+                   + std::string(
+                           std::
+                                   array {"cell-local-constant-form",
+                                          "lagrange-1",
+                                          "lagrange-2",
+                                          "splines-1",
+                                          "splines-3",
+                                          "fourier"}[static_cast<int>(method)]);
+    log_info(logger, methods);
+    // Break the tensor basis at permeability jumps. Normal flux stays
+    // continuous while the tangential induction may jump across a material.
+    std::array<std::vector<bool>, 3> cuts;
+    std::size_t const cells[] = {grid.nx() - 1, grid.ny() - 1, grid.nz() - 1};
+    for (int d = 0; d < 3; ++d)
+        cuts[d].resize(cells[d]);
+    for (std::size_t k = 0; k < cells[2]; ++k)
+        for (std::size_t j = 0; j < cells[1]; ++j)
+            for (std::size_t i = 0; i < cells[0]; ++i) {
+                auto const& cell = cell_inputs_3d[grid.cell_index(i, j, k)];
+                for (int d = 0; d < 3; ++d) {
+                    std::size_t const n = d == 0 ? i : d == 1 ? j : k;
+                    if (!n && !(grid.cylindrical && d == 2))
                         continue;
-                    }
-                    for (int dk = -1; dk <= 0; ++dk) {
-                        for (int dj = -1; dj <= 0; ++dj) {
-                            for (int di = -1; di <= 0; ++di) {
-                                std::ptrdiff_t const ci = static_cast<std::ptrdiff_t>(i) + di;
-                                std::ptrdiff_t const cj = static_cast<std::ptrdiff_t>(j) + dj;
-                                std::ptrdiff_t const ck = static_cast<std::ptrdiff_t>(k) + dk;
-                                if (ci < 0 || cj < 0 || ck < 0
-                                    || ci >= static_cast<std::ptrdiff_t>(grid.ncell_x())
-                                    || cj >= static_cast<std::ptrdiff_t>(grid.ncell_y())
-                                    || ck >= static_cast<std::ptrdiff_t>(grid.ncell_z())) {
-                                    continue;
-                                }
-                                std::size_t const cell_i = static_cast<std::size_t>(ci);
-                                std::size_t const cell_j = static_cast<std::size_t>(cj);
-                                std::size_t const cell_k = static_cast<std::size_t>(ck);
-                                double const cell_width_x
-                                        = grid.x_coords[cell_i + 1] - grid.x_coords[cell_i];
-                                double const cell_width_y
-                                        = grid.y_coords[cell_j + 1] - grid.y_coords[cell_j];
-                                double const cell_width_z
-                                        = grid.z_coords[cell_k + 1] - grid.z_coords[cell_k];
-                                double cell_dual_face_measure = cell_width_x * cell_width_y;
-                                if (component == 0) {
-                                    cell_dual_face_measure = cell_width_y * cell_width_z;
-                                } else if (component == 1) {
-                                    cell_dual_face_measure = cell_width_x * cell_width_z;
-                                }
-                                rhs_host(row, 0)
-                                        += 0.125 * cell_dual_face_measure
-                                           * cell_inputs_3d[grid.cell_index(cell_i, cell_j, cell_k)]
-                                                     .current_density[component];
-                            }
+                    auto const& prev = cell_inputs_3d[grid.cell_index(
+                            i - (d == 0),
+                            j - (d == 1),
+                            d == 2 ? (k + cells[2] - 1) % cells[2] : k)];
+                    if (cell.mu != prev.mu || cell.nonlinear_material != prev.nonlinear_material)
+                        cuts[d][n] = true;
+                }
+            }
+    std::vector<sil::exterior::MappedCell3D> geometry;
+    auto const topology = grid.cylindrical ? sil::exterior::GridTopology3D::Cylindrical
+                                           : sil::exterior::GridTopology3D::Open;
+    physics::magnetostatics::RoundedWinding winding {};
+    if (grid.cylindrical) {
+        geometry.resize(result.num_cells);
+        double inner = std::numeric_limits<double>::max(), outer = 0., back = 0.,
+               bottom = grid.y_coords.back(), top = grid.y_coords.front();
+        for (std::size_t k = 0; k < cells[2]; ++k)
+            for (std::size_t j = 0; j < cells[1]; ++j)
+                for (std::size_t i = 0; i < cells[0]; ++i) {
+                    auto const index = grid.cell_index(i, j, k);
+                    for (int n = 0; n < 8; ++n) {
+                        auto const& p = grid.ordered_nodes[grid.node_index(
+                                i + (n & 1),
+                                j + ((n >> 1) & 1),
+                                k + (n >> 2))];
+                        geometry[index].vertices[n] = {p.x, p.y, p.z};
+                        if (has_tag(inputs.positive_electrical_conductor_tags,
+                                    grid.ordered_cells[index].physical_tag)) {
+                            inner = std::min(inner, std::abs(p.x));
+                            outer = std::max(outer, std::abs(p.x));
+                            back = std::max(back, std::abs(p.z));
+                            bottom = std::min(bottom, p.y);
+                            top = std::max(top, p.y);
                         }
                     }
                 }
+        if (!(outer > inner && top > bottom && back > 0.)
+            || inputs.current_density_magnitude_x != inputs.current_density_magnitude_z)
+            throw std::invalid_argument(
+                    "Rounded winding requires a tagged straight leg and equal x and z current "
+                    "magnitudes");
+        winding = {inner, back, outer - inner, bottom, top, inputs.current_density_magnitude_z};
+        for (std::size_t c = 0; c < geometry.size(); ++c)
+            cell_inputs_3d[c].current_density
+                    = winding.current(geometry[c]({.5, .5, .5}, {1., 1., 1.}).position);
+    }
+    using Quadrature = sil::exterior::FormQuadrature3D<Kokkos::HostSpace>;
+    using Faces = sil::exterior::StructuredFormReconstruction<2>;
+    using Edges = sil::exterior::StructuredFormReconstruction<1>;
+    Quadrature const
+            basis(basis_methods,
+                  x_coords_host,
+                  y_coords_host,
+                  z_coords_host,
+                  cuts,
+                  geometry,
+                  topology,
+                  inputs.quadrature_points);
+    log_info(
+            logger,
+            "SimiLie 3D Gauss-Legendre quadrature: " + std::to_string(basis.points_per_cell())
+                    + " points per cell");
+    auto const d = magnetostatics_local::potential_coboundary<Kokkos::HostSpace>(basis.grid());
+    if (solver_settings.criterion != solvers::Criterion::PotentialTemporalDerivative) {
+        auto rhs_host = Kokkos::create_mirror_view(rhs);
+        Kokkos::View<double**, Kokkos::HostSpace>
+                stream("dual face load", grid.cylindrical ? 3 * num_nodes : 0, 1);
+        if (inputs.formulation == sil::exterior::Formulation::StrongFormulation) {
+            if (grid.cylindrical) {
+                for (int q = 0; q < basis.size(); ++q) {
+                    auto const point = basis.point(q);
+                    sil::exterior::
+                            reduce_dual_edges(stream, point, winding.stream(point.map->position));
+                }
+            } else {
+                for (int q = 0; q < basis.size(); q += basis.points_per_cell()) {
+                    auto const point = basis.point(q);
+                    sil::exterior::reduce_dual_faces(
+                            rhs_host,
+                            point,
+                            sil::exterior::MapSample3D::Field(
+                                    cell_inputs_3d[grid.cell_index(point.i, point.j, point.k)]
+                                            .current_density));
+                }
+            }
+        } else {
+            for (int q = 0; q < basis.size(); ++q) {
+                auto const point = basis.point(q);
+                if (grid.cylindrical)
+                    sil::feec::integrate_test_form(
+                            Faces {},
+                            stream,
+                            point,
+                            winding.stream(point.map->position));
+                else
+                    sil::feec::integrate_test_form(
+                            Edges {},
+                            rhs_host,
+                            point,
+                            sil::exterior::MapSample3D::Field(
+                                    cell_inputs_3d[grid.cell_index(point.i, point.j, point.k)]
+                                            .current_density));
             }
         }
+        if (grid.cylindrical)
+            d.adjoint(Kokkos::DefaultHostExecutionSpace(), rhs_host, stream);
+        Kokkos::deep_copy(rhs, rhs_host);
     }
-    Kokkos::deep_copy(rhs, rhs_host);
-    log_info(logger, "SimiLie right-hand side assembled on rectilinear nodes");
+    log_info(logger, "SimiLie right-hand side assembled");
 
     auto const material_preparation_start = std::chrono::steady_clock::now();
     log_info(logger, "SimiLie starting 3D material field preparation");
@@ -4743,44 +3288,14 @@ Result run_on_hexahedral_grid(
     auto mu_host = Kokkos::create_mirror_view(mu_alloc.allocation_kokkos_view());
     auto ferromagnetic_material_host
             = Kokkos::create_mirror_view(ferromagnetic_material_alloc.allocation_kokkos_view());
-    for (std::size_t k = 0; k < grid.nz(); ++k) {
-        for (std::size_t j = 0; j < grid.ny(); ++j) {
-            for (std::size_t i = 0; i < grid.nx(); ++i) {
-                double accumulated_mu = 0.0;
-                double accumulated_ferromagnetic_material = 0.0;
-                std::size_t count = 0;
-                for (int dk = -1; dk <= 0; ++dk) {
-                    for (int dj = -1; dj <= 0; ++dj) {
-                        for (int di = -1; di <= 0; ++di) {
-                            std::ptrdiff_t const ci = static_cast<std::ptrdiff_t>(i) + di;
-                            std::ptrdiff_t const cj = static_cast<std::ptrdiff_t>(j) + dj;
-                            std::ptrdiff_t const ck = static_cast<std::ptrdiff_t>(k) + dk;
-                            if (ci < 0 || cj < 0 || ck < 0
-                                || ci >= static_cast<std::ptrdiff_t>(grid.ncell_x())
-                                || cj >= static_cast<std::ptrdiff_t>(grid.ncell_y())
-                                || ck >= static_cast<std::ptrdiff_t>(grid.ncell_z())) {
-                                continue;
-                            }
-                            CellInputFields const& cell_input = cell_inputs_3d[grid.cell_index(
-                                    static_cast<std::size_t>(ci),
-                                    static_cast<std::size_t>(cj),
-                                    static_cast<std::size_t>(ck))];
-                            accumulated_mu += cell_input.mu;
-                            accumulated_ferromagnetic_material
-                                    += (cell_input.nonlinear_material ? 1.0 : 0.0);
-                            ++count;
-                        }
-                    }
-                }
-                mu_host(i, j, k, 0)
-                        = count == 0 ? inputs.mu0 : accumulated_mu / static_cast<double>(count);
-                ferromagnetic_material_host(i, j, k, 0)
-                        = count == 0
-                                  ? 0.0
-                                  : accumulated_ferromagnetic_material / static_cast<double>(count);
+    // Material laws are cell-local. A quadrature point never straddles an interface.
+    for (std::size_t k = 0; k < grid.ncell_z(); ++k)
+        for (std::size_t j = 0; j < grid.ncell_y(); ++j)
+            for (std::size_t i = 0; i < grid.ncell_x(); ++i) {
+                auto const& cell = cell_inputs_3d[grid.cell_index(i, j, k)];
+                mu_host(i, j, k, 0) = cell.mu;
+                ferromagnetic_material_host(i, j, k, 0) = cell.nonlinear_material ? 1. : 0.;
             }
-        }
-    }
     Kokkos::deep_copy(mu_alloc.allocation_kokkos_view(), mu_host);
     Kokkos::deep_copy(
             ferromagnetic_material_alloc.allocation_kokkos_view(),
@@ -4805,7 +3320,14 @@ Result run_on_hexahedral_grid(
                 x_coords,
                 y_coords,
                 z_coords,
-                solver_settings.vector_potential_gauge_penalty);
+                solver_settings.vector_potential_gauge_penalty,
+                !solver_settings.use_matrix_free,
+                basis_methods,
+                cuts,
+                geometry,
+                topology,
+                inputs.quadrature_points,
+                inputs.formulation);
         auto const operator_setup_duration = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - operator_setup_start);
         log_info(
@@ -4818,6 +3340,8 @@ Result run_on_hexahedral_grid(
                 rhs,
                 magnetic_vector_potential_view,
                 solver_settings);
+        result.induction_field_integral
+                = operator_model.induction_field_integral(magnetic_vector_potential_view);
         log_info(
                 logger,
                 solve_finished_message(
@@ -4846,95 +3370,67 @@ Result run_on_hexahedral_grid(
     auto magnetic_vector_potential_host = Kokkos::
             create_mirror_view_and_copy(Kokkos::HostSpace(), magnetic_vector_potential_view);
     std::vector<double> magnetic_vector_potential(3 * grid.ordered_nodes.size(), 0.0);
-    for (std::size_t k = 0; k < grid.nz(); ++k) {
-        for (std::size_t j = 0; j < grid.ny(); ++j) {
-            for (std::size_t i = 0; i < grid.nx(); ++i) {
-                std::size_t const solver_node_index = i + grid.nx() * (j + grid.ny() * k);
-                std::size_t const grid_node_index = grid.node_index(i, j, k);
-                for (int component = 0; component < 3; ++component) {
-                    magnetic_vector_potential
-                            [3 * grid_node_index + static_cast<std::size_t>(component)]
-                            = magnetic_vector_potential_host(
-                                    3 * solver_node_index + static_cast<std::size_t>(component),
-                                    0);
-                }
-            }
-        }
-    }
-
-    for (double value : magnetic_vector_potential) {
-        result.max_abs_potential = std::max(result.max_abs_potential, std::abs(value));
-    }
     log_info(logger, "SimiLie starting magnetostatics post-processing");
 
-    auto const cell_domain = ddc::DiscreteDomain<
-            magnetostatics_local::DDimX,
-            magnetostatics_local::DDimY,
-            magnetostatics_local::DDimZ>(
-            ddc::DiscreteElement<
-                    magnetostatics_local::DDimX,
-                    magnetostatics_local::DDimY,
-                    magnetostatics_local::DDimZ>(0, 0, 0),
-            ddc::DiscreteVector<
-                    magnetostatics_local::DDimX,
-                    magnetostatics_local::DDimY,
-                    magnetostatics_local::DDimZ>(grid.ncell_x(), grid.ncell_y(), grid.ncell_z()));
+    // Reconstruct from the same edge coefficients and face coboundary used
+    // by the solve, including on unmapped Cartesian grids.
     std::vector<CellPostProcessFields> cell_outputs(result.num_cells);
     auto fill_cell_outputs = [&](auto const& nonlinear_constitutive_law) {
-        auto node_value
-                = [&](std::size_t node_i, std::size_t node_j, std::size_t node_k, int component) {
-                      return magnetic_vector_potential
-                              [3 * grid.node_index(node_i, node_j, node_k)
-                               + static_cast<std::size_t>(component)];
-                  };
-        fill_post_process_fields_on_cell_domain_3d(
-                cell_domain,
-                [&](auto elem) {
-                    std::size_t const i = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimX>(elem).uid());
-                    std::size_t const j = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimY>(elem).uid());
-                    std::size_t const k = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimZ>(elem).uid());
-                    return std::array<double, 3> {
-                            grid.x_coords[i + 1] - grid.x_coords[i],
-                            grid.y_coords[j + 1] - grid.y_coords[j],
-                            grid.z_coords[k + 1] - grid.z_coords[k],
-                    };
-                },
-                [&](auto elem) {
-                    std::size_t const i = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimX>(elem).uid());
-                    std::size_t const j = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimY>(elem).uid());
-                    std::size_t const k = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimZ>(elem).uid());
-                    return cell_inputs_3d[grid.cell_index(i, j, k)].mu;
-                },
-                [&](auto elem) {
-                    std::size_t const i = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimX>(elem).uid());
-                    std::size_t const j = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimY>(elem).uid());
-                    std::size_t const k = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimZ>(elem).uid());
-                    return cell_inputs_3d[grid.cell_index(i, j, k)].nonlinear_material;
-                },
-                nonlinear_constitutive_law,
-                node_value,
-                [&](auto elem,
-                    std::array<double, 3> const& magnetic_induction,
-                    std::array<double, 3> const& magnetic_field) {
-                    std::size_t const i = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimX>(elem).uid());
-                    std::size_t const j = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimY>(elem).uid());
-                    std::size_t const k = static_cast<std::size_t>(
-                            ddc::DiscreteElement<magnetostatics_local::DDimZ>(elem).uid());
-                    std::size_t const cell_index = grid.cell_index(i, j, k);
-                    cell_outputs[cell_index]
-                            = make_cell_post_process_fields(magnetic_induction, magnetic_field);
-                });
+        using namespace magnetostatics_local;
+        auto const response = physics::magnetostatics::MagneticFormResponse<X, Y, Z>::euclidean();
+        auto const fluxes = d(Kokkos::DefaultHostExecutionSpace(), magnetic_vector_potential_host);
+        std::vector<double> volume(result.num_cells);
+        std::map<std::size_t, std::array<double, 4>> potentials;
+        for (int q = 0; q < basis.size(); ++q) {
+            auto const point = basis.point(q);
+            auto const c = grid.cell_index(point.i, point.j, point.k);
+            auto const b = Faces {}(point, fluxes);
+            auto const h = cell_inputs_3d[c].nonlinear_material
+                                   ? response.constitutive_field(
+                                             nonlinear_constitutive_law,
+                                             physics::magnetostatics::NonlinearMagneticState {b},
+                                             ddc::DiscreteElement<
+                                                     DDimX,
+                                                     DDimY,
+                                                     DDimZ>(point.i, point.j, point.k))
+                                   : response.field(b, 1. / cell_inputs_3d[c].mu);
+            auto const physical = Edges {}(point, magnetic_vector_potential_host);
+            auto const u = basis.reference_point(q);
+            for (int n = 0; n < 8; ++n) {
+                auto const tag = grid.ordered_nodes[grid.node_index(
+                                                            point.i + (n & 1),
+                                                            point.j + ((n >> 1) & 1),
+                                                            point.k + (n >> 2))]
+                                         .tag;
+                double w = point.weight();
+                for (int d = 0; d < 3; ++d)
+                    w *= n & (1 << d) ? u[d] : 1. - u[d];
+                auto& sample = potentials[tag];
+                for (int d = 0; d < 3; ++d)
+                    sample[d] += w * physical[d];
+                sample[3] += w;
+            }
+            volume[c] += point.weight();
+            for (int d = 0; d < 3; ++d) {
+                cell_outputs[c].magnetic_induction[d] += point.weight() * b[d];
+                cell_outputs[c].magnetic_field[d] += point.weight() * h[d];
+            }
+        }
+        for (std::size_t c = 0; c < result.num_cells; ++c) {
+            auto& fields = cell_outputs[c];
+            for (int d = 0; d < 3; ++d) {
+                fields.magnetic_induction[d] /= volume[c];
+                fields.magnetic_field[d] /= volume[c];
+            }
+            fields = make_cell_post_process_fields(
+                    fields.magnetic_induction,
+                    fields.magnetic_field);
+        }
+        for (std::size_t i = 0; i < grid.ordered_nodes.size(); ++i) {
+            auto const& a = potentials.at(grid.ordered_nodes[i].tag);
+            for (int d = 0; d < 3; ++d)
+                magnetic_vector_potential[3 * i + d] = a[d] / a[3];
+        }
     };
     if (inputs.use_nonlinear_magnetic_material) {
         auto const nonlinear_constitutive_law
@@ -4954,6 +3450,9 @@ Result run_on_hexahedral_grid(
                                 std::array<double, 2> {0.0, 1.0}));
         fill_cell_outputs(dummy_nonlinear_constitutive_law);
     }
+    for (double value : magnetic_vector_potential) {
+        result.max_abs_potential = std::max(result.max_abs_potential, std::abs(value));
+    }
     for (CellPostProcessFields const& cell_output : cell_outputs) {
         for (double value : cell_output.magnetic_induction) {
             result.max_abs_induction = std::max(result.max_abs_induction, std::abs(value));
@@ -4962,8 +3461,23 @@ Result run_on_hexahedral_grid(
             result.max_abs_field = std::max(result.max_abs_field, std::abs(value));
         }
     }
-    fill_force_density_on_hexahedral_grid(grid, cell_outputs);
-    integrate_diagnostics(grid, inputs, cell_inputs_3d, cell_outputs, result);
+    if (grid.cylindrical) {
+        for (std::size_t k = 0; k < cells[2]; ++k)
+            for (std::size_t j = 0; j < cells[1]; ++j)
+                for (std::size_t i = 0; i < cells[0]; ++i) {
+                    auto const c = grid.cell_index(i, j, k);
+                    cell_outputs[c].force_density = sil::exterior::cylindrical_divergence(
+                            geometry[c],
+                            {i, j, k},
+                            {cells[0], cells[1], cells[2]},
+                            [&](auto const& index) -> auto const& {
+                                return cell_outputs[grid.cell_index(index[0], index[1], index[2])]
+                                        .maxwell_stress;
+                            });
+                }
+    } else
+        fill_force_density_on_hexahedral_grid(grid, cell_outputs);
+    integrate_diagnostics(grid, inputs, cell_inputs_3d, cell_outputs, result, geometry);
 
     write_results_view(
             output_view_file,

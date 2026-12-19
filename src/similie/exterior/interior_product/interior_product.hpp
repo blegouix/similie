@@ -7,7 +7,9 @@
 #include <array>
 
 #include <similie/exterior/form.hpp>
+#include <similie/exterior/reduction_and_reconstruction/reduction_and_reconstruction.hpp>
 #include <similie/tensor/metric.hpp>
+#include <similie/tensor/tensor_indices/dummy_index.hpp>
 #include <similie/tensor/tensor_indices/full_tensor.hpp>
 #include <similie/tensor/tensor_prod.hpp>
 
@@ -108,4 +110,74 @@ struct InteriorProduct
     }
 };
 
+namespace detail {
+template <class Slots>
+struct ArrayInsertion;
+
+template <class First, class... Rest>
+struct ArrayInsertion<ddc::DiscreteDomain<First, Rest...>>
+{
+    using Vector = tensor::Contravariant<First>;
+    using Input
+            = reduction_index_t<ddc::TypeSeq<tensor::Covariant<First>, tensor::Covariant<Rest>...>>;
+    using Output = reduction_index_t<ddc::TypeSeq<tensor::Covariant<Rest>...>>;
+
+    template <class Index, class Memory>
+    KOKKOS_FUNCTION static auto view(double* data)
+    {
+        return tensor::Tensor(
+                ddc::ChunkSpan<
+                        double,
+                        ddc::DiscreteDomain<Index>,
+                        Kokkos::layout_right,
+                        Memory>(data, tensor::TensorAccessor<Index>::domain()));
+    }
+
+    template <class Memory>
+    KOKKOS_FUNCTION static auto apply(
+            std::array<double, Vector::mem_size()> vector,
+            std::array<double, Input::mem_size()> coefficients)
+    {
+        // The array representation of a 3D two-form uses cyclic order
+        // (yz,zx,xy). Tensor storage orders the slots as (xy,xz,yz).
+        if constexpr (Vector::mem_size() == 3 && Input::rank() == 2)
+            coefficients = {coefficients[2], -coefficients[1], coefficients[0]};
+        Form<std::array<double, Output::mem_size()>> result {};
+        InteriorProduct<Vector, Input> {}(
+                Form(view<Output, Memory>(result.data())),
+                view<tensor::TensorFullIndex<Vector>, Memory>(vector.data()),
+                Form(view<Input, Memory>(coefficients.data())));
+        if constexpr (Output::rank() == 0)
+            return Form<double>(result[0]);
+        else if constexpr (Vector::mem_size() == 3 && Output::rank() == 2)
+            return Form<std::array<double, 3>> {result[2], -result[1], result[0]};
+        else
+            return result;
+    }
+};
+} // namespace detail
+
+/** Insert a contravariant vector into an array-backed k-form. The vector
+ * components must already be raised. Specify k explicitly since the number
+ * of coefficients alone cannot distinguish complementary degrees.
+ * Coefficients follow increasing multi-indices, except for the cyclic
+ * (yz,zx,xy) convention used by the physics models for 3D two-forms.
+ * \important This operator and documentation is fully AI-generated.
+ */
+template <std::size_t Degree, std::size_t Dimension, std::size_t Size>
+    requires(
+            Degree > 0 && Degree <= Dimension
+            && Size == misc::binomial_coefficient(Dimension, Degree))
+KOKKOS_FUNCTION auto interior_product(
+        std::array<double, Dimension> const& vector,
+        Form<std::array<double, Size>> const& form)
+{
+    using Insertion = detail::ArrayInsertion<
+            tensor::natural_domain_t<tensor::dummy_index_t<Dimension, Degree>>>;
+    KOKKOS_IF_ON_HOST(
+            (return Insertion::template apply<Kokkos::HostSpace>(vector, form.coefficients());))
+    KOKKOS_IF_ON_DEVICE(
+            (return Insertion::template apply<Kokkos::DefaultExecutionSpace::
+                                                      memory_space>(vector, form.coefficients());))
+}
 } // namespace sil::exterior
