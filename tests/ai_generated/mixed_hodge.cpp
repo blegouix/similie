@@ -5,6 +5,8 @@
 #include <array>
 
 #include <gtest/gtest.h>
+#include <similie/exterior/discrete_hodge_star/periodic_mapping.hpp>
+#include <similie/feec/hodge_laplacian.hpp>
 #include <similie/feec/mixed_hodge.hpp>
 
 namespace {
@@ -66,11 +68,15 @@ struct Complex
     }
 };
 
-template <int K, std::size_t N>
+template <int K, bool Direct = false, std::size_t N>
 void check(std::size_t primal, std::size_t lower, std::size_t upper, double const (&matrix)[N][N])
 {
     Complex complex;
-    sil::feec::MixedHodgeSystem<K, 2, Complex, Kokkos::DefaultExecutionSpace::memory_space>
+    using Space = Kokkos::DefaultExecutionSpace::memory_space;
+    std::conditional_t<
+            Direct,
+            sil::feec::HodgeLaplacian<K, 2, Complex, Space>,
+            sil::feec::MixedHodgeSystem<K, 2, Complex, Space>>
             op(complex, primal, lower, upper);
     ASSERT_EQ(op.size(), N);
     Kokkos::View<double**> input("trial", N, 1), output("result", N, 1);
@@ -94,6 +100,47 @@ TEST(MixedHodge, BothFluxesAndEndpointDegrees)
     check<0>(1, 0, 2, zero);
     check<1>(2, 1, 1, one);
     check<2>(1, 2, 0, two);
+}
+
+TEST(MixedHodge, ObliqueMetricAndComplementaryDegrees)
+{
+    // x = 2 xi + eta, y = eta, z = zeta. det J = 2.
+    sil::exterior::PeriodicMapping::Jacobian map {};
+    map.j[0][0] = 2.;
+    map.j[0][1] = map.j[1][1] = map.j[2][2] = 1.;
+    map.factor();
+    EXPECT_DOUBLE_EQ(map.volume, 2.);
+    double one[] = {1., 2., 3.};
+    map.star<1>(one);
+    EXPECT_DOUBLE_EQ(one[0], -1.);
+    EXPECT_DOUBLE_EQ(one[1], 3.);
+    EXPECT_DOUBLE_EQ(one[2], 6.);
+    map.star<1>(one, true);
+    double two[] = {1., 2., 3.};
+    map.star<2>(two);
+    EXPECT_DOUBLE_EQ(two[0], .5);
+    EXPECT_DOUBLE_EQ(two[1], -1.);
+    EXPECT_DOUBLE_EQ(two[2], 4.);
+    map.star<2>(two, true);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_DOUBLE_EQ(one[i], i + 1.);
+        EXPECT_DOUBLE_EQ(two[i], i + 1.);
+    }
+    double scalar = 1.;
+    map.star<0>(&scalar);
+    EXPECT_DOUBLE_EQ(scalar, 2.);
+    map.star<3>(&scalar);
+    EXPECT_DOUBLE_EQ(scalar, 1.);
+}
+
+TEST(MixedHodge, WeakLaplacianEliminatesBothFluxes)
+{
+    double const zero[1][1] = {{23}};
+    double const one[2][2] = {{32.5, 1}, {1, 57}};
+    double const two[1][1] = {{196. / 3 + 49. / 5}};
+    check<0, true>(1, 0, 2, zero);
+    check<1, true>(2, 1, 1, one);
+    check<2, true>(1, 2, 0, two);
 }
 
 TEST(MixedHodge, BlockRieszMaps)

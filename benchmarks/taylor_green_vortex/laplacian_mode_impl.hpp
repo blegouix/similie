@@ -11,6 +11,7 @@
 #include <similie/exterior/continuous_hodge_star/levi_civita_continuous_hodge_star.hpp>
 #include <similie/exterior/discrete_hodge_star/weighted_levi_civita_discrete_hodge_star.hpp>
 #include <similie/exterior/exterior.hpp>
+#include <similie/exterior/laplacian/staged_codifferential.hpp>
 #include <similie/tensor/periodic_extrapolation_rule.hpp>
 
 #include "laplacian_mode.hpp"
@@ -153,18 +154,35 @@ class SelectedLaplacian final : public LaplacianOperator<Tensor>
             Mode == 33,
             StagedLaplacian,
             std::conditional_t<
-                    Mode == 36 || Mode == 37,
+                    Mode == 36,
                     StagedConfiguredLaplacian,
-                    ConfiguredLaplacian>>;
+                    std::conditional_t<
+                            Mode == 37,
+                            sil::exterior::LaplacianWithStagedCodifferential<
+                                    DirectionIndex,
+                                    Form,
+                                    Tensor,
+                                    Kokkos::DefaultExecutionSpace,
+                                    HodgePolicies<Mode>::template Discrete>,
+                            ConfiguredLaplacian>>>;
     Operation m_operation;
 
     static Operation make_operation(
             Tensor const& output,
             Tensor const& input,
             MetricTensor const& metric,
-            PositionTensor const& position)
+            PositionTensor const& position,
+            sil::exterior::StencilVariation variation)
     {
-        if constexpr (Mode == 33 || Mode == 36 || Mode == 37)
+        if constexpr (Mode == 37)
+            return Operation(
+                    Kokkos::DefaultExecutionSpace(),
+                    input,
+                    metric,
+                    position,
+                    sil::tensor::PeriodicExtrapolationRule {},
+                    variation);
+        else if constexpr (Mode == 33 || Mode == 36)
             return Operation(
                     Kokkos::DefaultExecutionSpace(),
                     output,
@@ -173,7 +191,7 @@ class SelectedLaplacian final : public LaplacianOperator<Tensor>
                     position,
                     sil::tensor::PeriodicExtrapolationRule {},
                     sil::tensor::PeriodicExtrapolationRule {},
-                    sil::exterior::StencilVariation::TranslationInvariant);
+                    variation);
         else
             return Operation(Kokkos::DefaultExecutionSpace(), output, input, metric, position);
     }
@@ -183,13 +201,16 @@ public:
             Tensor const& output,
             Tensor const& input,
             MetricTensor const& metric,
-            PositionTensor const& position)
-        : m_operation(make_operation(output, input, metric, position))
+            PositionTensor const& position,
+            sil::exterior::StencilVariation variation = sil::exterior::StencilVariation::Spatial)
+        : m_operation(make_operation(output, input, metric, position, variation))
     {
     }
     void apply(Tensor const& output, Tensor const& input) override
     {
-        if constexpr (Mode == 33 || Mode == 36 || Mode == 37)
+        if constexpr (Mode == 37)
+            m_operation(output, input, sil::tensor::PeriodicExtrapolationRule {});
+        else if constexpr (Mode == 33 || Mode == 36)
             m_operation(output, input);
         else
             m_operation(
@@ -207,7 +228,14 @@ std::unique_ptr<LaplacianOperator<Tensor>> make_laplacian_mode(
         MetricTensor const& metric,
         PositionTensor const& position)
 {
-    return std::make_unique<SelectedLaplacian<Mode, Tensor>>(output, input, metric, position);
+    // The TGV mesh has constant spacing and metric, with periodic closure
+    // on every axis. Only the storage of equal stencil rows is shared.
+    return std::make_unique<SelectedLaplacian<Mode, Tensor>>(
+            output,
+            input,
+            metric,
+            position,
+            sil::exterior::StencilVariation::TranslationInvariant);
 }
 
 template <int First, int Last, class Tensor>

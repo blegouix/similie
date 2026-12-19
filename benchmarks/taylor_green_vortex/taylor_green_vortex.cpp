@@ -48,6 +48,26 @@ using taylor_green_vortex::VorticityDEC;
 using Clock = std::chrono::steady_clock;
 int nodes = 64;
 Configuration configuration;
+std::filesystem::path mesh_path;
+
+sil::exterior::PeriodicMapping::Vertices read_displacement(int n)
+{
+    if (mesh_path.empty())
+        return {};
+    std::ifstream file(mesh_path);
+    sil::exterior::PeriodicMapping::Vertices result("periodic displacement", n * n * n);
+    auto host = Kokkos::create_mirror_view(result);
+    for (int i = 0; i < n * n * n; ++i)
+        for (int a = 0; a < 3; ++a)
+            if (!(file >> host(i, a)) || !std::isfinite(host(i, a)))
+                throw std::invalid_argument(
+                        "Expected N^3 finite displacement triples in " + mesh_path.string());
+    std::string extra;
+    if (file >> extra)
+        throw std::invalid_argument("Extra data in " + mesh_path.string());
+    Kokkos::deep_copy(result, host);
+    return result;
+}
 Physics physics = Physics::Incompressible;
 std::filesystem::path output_directory = "taylor_green_vortex_results";
 bool verify = false;
@@ -143,7 +163,7 @@ public:
     std::unique_ptr<CompressibleSolver> compressible;
     std::unique_ptr<ElectromagneticSolver> electromagnetic;
     explicit Simulation(int n, Physics selected)
-        : dec(n, configuration)
+        : dec(n, configuration, read_displacement(n))
         , forms(selected == Physics::Incompressible || configuration.coupling != Coupling::HD
                         ? std::make_unique<VorticityDEC>(dec)
                         : nullptr)
@@ -195,15 +215,12 @@ public:
         }
         Field const q = state;
         bool const gas = kind == Physics::Compressible;
-        int const n = dec.n;
-        double const h = dec.h;
+        auto const map = dec.mapping;
         Kokkos::parallel_for(
                 "taylor_green_initial_condition",
                 dec.cells,
                 KOKKOS_LAMBDA(int i) {
-                    double const x = -std::numbers::pi + (i / (n * n)) * h;
-                    double const y = -std::numbers::pi + ((i / n) % n) * h;
-                    double const z = -std::numbers::pi + (i % n) * h;
+                    auto const [x, y, z] = map.position(i);
                     double const u = sin(x) * cos(y) * cos(z), v = -cos(x) * sin(y) * cos(z);
                     double const p = Reference::reference_pressure
                                      + (cos(2 * x) + cos(2 * y)) * (cos(2 * z) + 2) / 16;
@@ -242,6 +259,7 @@ public:
     {
         ProfilingRegion const region("rhs");
         Field acceleration;
+        auto const weights = dec.volume;
         if (electromagnetic) {
             if (!fields_ready) {
                 if (incompressible) {
@@ -258,9 +276,11 @@ public:
                     Kokkos::parallel_reduce(
                             "mean_lorentz_force",
                             dec.cells,
-                            KOKKOS_LAMBDA(int i, double& value) { value += acceleration(a, i); },
+                            KOKKOS_LAMBDA(int i, double& value) {
+                                value += weights(i) * acceleration(a, i);
+                            },
                             sum);
-                    incompressible->mean_rate[a] = sum / dec.cells;
+                    incompressible->mean_rate[a] = sum / dec.total_volume;
                 }
         }
         if (kind == Physics::Compressible) {
@@ -273,7 +293,8 @@ public:
                         KOKKOS_LAMBDA(int i) {
                             for (int a = 0; a < 3; ++a)
                                 result(a + 1, i) += acceleration(a, i);
-                            result(4, i) += power(0, i);
+                            // The edge pairing already includes the volume.
+                            result(4, i) += power(0, i) / weights(i);
                         });
             }
         } else
@@ -368,7 +389,8 @@ public:
         }
         // Fixed CFL and diffusion constants; no user-controlled time step.
         double const fluid_limit = std::
-                min(0.3 * dec.h / std::max(maximum, 1e-12), 0.1 * dec.h * dec.h / diffusivity);
+                min(0.3 * dec.spacing / std::max(maximum, 1e-12),
+                    0.1 * dec.spacing * dec.spacing / diffusivity);
         return electromagnetic ? std::min(fluid_limit, electromagnetic->timestep_limit())
                                : fluid_limit;
     }
@@ -493,6 +515,7 @@ public:
                 });
         KokkosBlas::dot(Kokkos::subview(viscous_work, 0, Kokkos::ALL), stress_values, g);
         Field const rates = rhs;
+        auto const weights = dec.volume;
         double sums[8] = {};
         // Independent reductions keep the diagnostic definition explicit.
         for (int diagnostic = 0; diagnostic < 8; ++diagnostic) {
@@ -504,25 +527,28 @@ public:
                         double const kinetic_derivative
                                 = rate(0, i) - (gas ? 0.5 * speed2(0, i) * rates(0, i) : 0.0);
                         double const div = div_field(0, i);
+                        // Incompressible energy terms already pair a
+                        // cochain with its mass-weighted dual.
+                        double const factor = gas ? weights(i) : 1.;
                         if (diagnostic == 0)
-                            sum += 0.5 * rho(0, i) * speed2(0, i);
+                            sum += factor * 0.5 * rho(0, i) * speed2(0, i);
                         else if (diagnostic == 1)
-                            sum += kinetic_derivative;
+                            sum += factor * kinetic_derivative;
                         else if (diagnostic == 2)
-                            sum += 0.5 * rho(0, i) * omega2(0, i);
+                            sum += factor * 0.5 * rho(0, i) * omega2(0, i);
                         else if (diagnostic == 3)
-                            sum += p(0, i) * div;
+                            sum += weights(i) * p(0, i) * div;
                         else if (diagnostic == 4)
-                            sum += viscous_work(0, i);
+                            sum += weights(i) * viscous_work(0, i);
                         else if (diagnostic == 5)
-                            sum += rho(0, i);
+                            sum += weights(i) * rho(0, i);
                         else if (diagnostic == 6)
-                            sum += gas ? q(4, i) : 0.5 * speed2(0, i);
+                            sum += gas ? weights(i) * q(4, i) : 0.5 * speed2(0, i);
                         else
-                            sum += div * div;
+                            sum += weights(i) * div * div;
                     },
                     value);
-            sums[diagnostic] = value / dec.cells;
+            sums[diagnostic] = value / dec.total_volume;
         }
         if (!gas)
             for (int axis = 0; axis < 3; ++axis)
@@ -575,11 +601,14 @@ std::string header(int n, Physics kind)
 {
     std::ostringstream text;
     text << "# participant: SimiLie\n# code name: SimiLie\n# mesh resolution: " << n << " " << n
-         << " " << n << "\n# discretization: native Cartesian DEC, "
+         << " " << n << "\n# discretization: "
+         << (mesh_path.empty() ? "native Cartesian DEC, " : "mapped periodic DEC, ")
          << (kind == Physics::Compressible ? "centered kinetic-energy-preserving flux"
                                            : "vorticity with Coulomb-gauge vector potential")
          << "\n# temporal integration: SSPRK3"
-         << "\n# mesh file name: implicit periodic Cartesian grid\n# "
+         << "\n# mesh file name: "
+         << (mesh_path.empty() ? "implicit periodic Cartesian grid" : mesh_path.string())
+         << "\n# "
             "density: 1\n# velocity: 1\n# dynamic viscosity: 0.000625\n# reference length: 1\n";
     text << "# configuration: " << configuration.name() << "\n";
     if (configuration.coupling != Coupling::HD)
@@ -613,8 +642,11 @@ class Export
     std::vector<double> m_times;
 
 public:
-    Export(std::filesystem::path base, int n) : m_base(std::move(base)), m_n(n)
+    Export(std::filesystem::path base, StructuredGrid const& grid)
+        : m_base(std::move(base))
+        , m_n(grid.n)
     {
+        int const n = grid.n;
         m_file = H5Fcreate(
                 (m_base.string() + ".h5").c_str(),
                 H5F_ACC_TRUNC,
@@ -640,6 +672,12 @@ public:
             position[3 * i] = -std::numbers::pi + (i / (n * n)) * h;
             position[3 * i + 1] = -std::numbers::pi + ((i / n) % n) * h;
             position[3 * i + 2] = -std::numbers::pi + (i % n) * h;
+        }
+        if (grid.mapped_hodge) {
+            auto const delta = Kokkos::
+                    create_mirror_view_and_copy(Kokkos::HostSpace(), grid.mapping.displacement);
+            for (std::size_t i = 0; i < position.size(); ++i)
+                position[i] += delta.data()[i];
         }
         dataset(m_file, "position", {hsize_t(n), hsize_t(n), hsize_t(n), 3}, position.data());
     }
@@ -895,6 +933,38 @@ void validate()
 {
     Simulation simulation(nodes, physics);
     Monitor const initial = simulation.monitor(0);
+    if (simulation.dec.mapped_hodge) {
+        // Fourier eigenvalues of the reference mesh no longer apply.
+        double const dt = simulation.timestep();
+        simulation.advance(dt);
+        Monitor const final = simulation.monitor(dt);
+        if (!(initial.energy > 0.) || !(final.energy > 0.))
+            throw std::runtime_error("Invalid mapped kinetic energy");
+        if (physics == Physics::Incompressible) {
+            if (!(final.divergence < 1.e-8) || !(initial.divergence < 1.e-8)
+                || (configuration.coupling == Coupling::HD
+                    && final.energy > initial.energy + 1.e-8))
+                throw std::runtime_error("Mapped velocity constraints or energy balance failed");
+        } else if (
+                std::abs(final.mass - initial.mass) > 1.e-11
+                || std::abs(final.total_energy - initial.total_energy)
+                           > (simulation.electromagnetic ? 1.e-5 : 1.e-10))
+            throw std::runtime_error("Mapped mass or total energy conservation failed");
+        if (simulation.electromagnetic) {
+            for (auto const* sample : {&initial, &final}) {
+                auto const& em = sample->electromagnetic;
+                if (!(em[5] <= 1.e-9 && em[6] <= 1.e-8 && std::abs(em[7]) <= 1.e-10
+                      && std::abs(em[8]) <= 1.e-8)) {
+                    std::ostringstream error;
+                    error << "Mapped constraints failed, magnetic closure=" << em[5]
+                          << ", Gauss=" << em[6] << ", charge=" << em[7] << ", work=" << em[8];
+                    throw std::runtime_error(error.str());
+                }
+            }
+        }
+        std::cout << "Mapped validation passed, final divergence=" << final.divergence << '\n';
+        return;
+    }
     double const symbol = 2 * std::sin(simulation.dec.h / 2) / simulation.dec.h;
     auto const transfer = sil::exterior::PeriodicFormSymbol::
             evaluate(StructuredGrid::basis_method(configuration), simulation.dec.h);
@@ -1152,7 +1222,9 @@ void validate()
 std::string variant_name(Configuration const& selected)
 {
     return selected.basis + "-" + std::to_string(selected.order) + "-"
-           + (selected.feec ? "feec" : "strong-formulation");
+           + (selected.mixed_feec ? "feec-mixed"
+              : selected.feec     ? "feec"
+                                  : "strong-formulation");
 }
 
 double run_trajectory(benchmark::State* benchmark_state)
@@ -1212,7 +1284,7 @@ double run_trajectory(benchmark::State* benchmark_state)
             export_seconds += std::chrono::duration<double>(Clock::now() - begin).count();
         };
         Clock::time_point const export_start = Clock::now();
-        output = std::make_unique<Export>(base, nodes);
+        output = std::make_unique<Export>(base, simulation.dec);
         export_seconds += std::chrono::duration<double>(Clock::now() - export_start).count();
         sample(0, 0, true);
         Kokkos::fence("taylor_green_setup_complete");
@@ -1341,7 +1413,7 @@ double run_trajectory(benchmark::State* benchmark_state)
                     << (configuration.feec ? "feec" : "strong-formulation") << "\",\"basis\":\""
                     << configuration.basis << "\",\"order\":" << configuration.order
                     << ",\"laplacian\":\""
-                    << (configuration.feec ? "mixed"
+                    << (configuration.feec ? (configuration.direct_feec() ? "direct" : "mixed")
                         : simulation.dec.fused_laplacian()
                                 ? (configuration.basis == "fourier" ? "spectral" : "line-stencil")
                         : configuration.staged_laplacian ? "staged"
@@ -1532,6 +1604,10 @@ int main(int argc, char** argv)
                     throw std::runtime_error("N must be an integer");
             } else if (configuration.consume(arg)) {
                 // Benchmark selectors are removed before Google Benchmark parses its flags.
+            } else if (arg.starts_with("--mesh-displacement=")) {
+                mesh_path = arg.substr(20);
+                if (mesh_path.empty())
+                    throw std::invalid_argument("Missing mesh displacement file");
             } else if (arg.starts_with("--output-dir="))
                 output_directory = arg.substr(13);
             else if (arg == "--validate")
@@ -1555,7 +1631,10 @@ int main(int argc, char** argv)
                     std::cout << "Taylor-Green options: --N=64 --incompressible|--compressible "
                                  "--ideal|--resistive --hd|--ehd|--mhd|--fmhd --validate "
                                  "--output-dir=PATH --reference --monitor --no-snapshots\n"
-                                 "Formulation: --strong-formulation (default) or --feec\n"
+                                 "Formulation: --strong-formulation (default) or --feec (direct), "
+                                 "--feec-mixed (mixed)\n"
+                                 "--mesh-displacement=PATH reads N^3 periodic vertex displacement "
+                                 "triples, z fastest (all physics).\n"
                                  "Basis: --basis=constant|lagrange|splines|fourier --order=1 "
                                  "(also 2 for Lagrange, 3 for splines). --N selects one suite "
                                  "size.\n"
@@ -1563,7 +1642,7 @@ int main(int argc, char** argv)
                                  "the selected physics. Use --benchmark_filter to select cases, "
                                  "or add --reference-suite for HD validation.\n"
                                  "Suites: --strategy-suite (seven strong or two FEEC strategies); "
-                                 "--reference-suite (staged weighted strong or fused FEEC "
+                                 "--reference-suite (staged weighted strong or selected FEEC "
                                  "at N=64,128).\n"
                                  "Staging: --staged-laplacian --staged-codifferential "
                                  "--staged-discrete-hodge-star "
@@ -1595,6 +1674,8 @@ int main(int argc, char** argv)
             }
         }
         configuration.validate();
+        if (!mesh_path.empty() && (ci_suite || reference_suite || strategy_suite))
+            throw std::invalid_argument("Select a single discretization for a mapped mesh");
         if (ci_suite
             && (configuration.basis_selected || configuration.order_selected
                 || configuration.formulation_selected || configuration.strategy_flags() != "default"

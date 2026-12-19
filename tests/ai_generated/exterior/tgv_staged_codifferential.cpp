@@ -9,6 +9,7 @@
 
 #include "configuration.hpp"
 #include "grid_types.hpp"
+#include "laplacian_mode_impl.hpp"
 
 namespace {
 struct Periodic
@@ -29,8 +30,8 @@ struct Periodic
     }
 };
 
-template <class Form>
-void compare()
+template <class Form, int Mode>
+void compare(bool uniform)
 {
     using namespace taylor_green_vortex;
     using Tensor = sil::tensor::Tensor<
@@ -73,7 +74,8 @@ void compare()
                 for (int axis = 0; axis < 3; ++axis) {
                     double const coordinate = ddc::detail::array(element)[axis];
                     position.mem(element, ddc::DiscreteElement<PositionIndex>(axis))
-                            = (0.7 + 0.1 * axis) * coordinate + 0.003 * coordinate * coordinate;
+                            = (0.7 + 0.1 * axis) * coordinate
+                              + (uniform ? 0. : 0.003 * coordinate * coordinate);
                 }
             });
     sil::exterior::Laplacian<
@@ -90,23 +92,13 @@ void compare()
                     sil::exterior::Cochain(input),
                     metric,
                     position};
-    using StagedLaplacian = sil::exterior::StagedOperator<sil::exterior::Laplacian<
-            MetricIndex,
-            Index,
-            Form,
-            sil::exterior::Cochain<Tensor>,
-            MetricTensor,
-            PositionTensor,
-            Kokkos::DefaultExecutionSpace,
-            sil::exterior::WeightedLeviCivitaDiscreteHodgeStar>>;
-    StagedLaplacian
-            staged {Kokkos::DefaultExecutionSpace(),
-                    sil::exterior::Cochain(actual),
+    taylor_green_vortex::detail::SelectedLaplacian<Mode, sil::exterior::Cochain<Tensor>>
+            staged {sil::exterior::Cochain(actual),
                     sil::exterior::Cochain(input),
                     metric,
                     position,
-                    Periodic {},
-                    Periodic {}};
+                    uniform ? sil::exterior::StencilVariation::TranslationInvariant
+                            : sil::exterior::StencilVariation::Spatial};
     for (int trial = 0; trial < 2; ++trial) {
         ddc::parallel_for_each(
                 Kokkos::DefaultExecutionSpace(),
@@ -123,7 +115,7 @@ void compare()
                sil::exterior::Cochain(input),
                Periodic {},
                Periodic {});
-        staged(sil::exterior::Cochain(actual), sil::exterior::Cochain(input));
+        staged.apply(sil::exterior::Cochain(actual), sil::exterior::Cochain(input));
         Kokkos::View<double*, Field::memory_space, Kokkos::MemoryUnmanaged> const
                 expected_view(expected.data_handle(), expected.size()),
                 actual_view(actual.data_handle(), actual.size());
@@ -141,12 +133,18 @@ void compare()
 
 TEST(TgvStagedCodifferential, ScalarLaplacian)
 {
-    compare<taylor_green_vortex::Scalar>();
+    for (bool uniform : {false, true}) {
+        compare<taylor_green_vortex::Scalar, 37>(uniform);
+        compare<taylor_green_vortex::Scalar, 36>(uniform);
+    }
 }
 
 TEST(TgvStagedCodifferential, TwoFormLaplacian)
 {
-    compare<taylor_green_vortex::TwoForm>();
+    for (bool uniform : {false, true}) {
+        compare<taylor_green_vortex::TwoForm, 37>(uniform);
+        compare<taylor_green_vortex::TwoForm, 36>(uniform);
+    }
 }
 
 TEST(TgvStagedCodifferential, ConfigurationAndFlagNames)

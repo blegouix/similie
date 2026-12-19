@@ -86,7 +86,7 @@ public:
         m_work = Buffer("periodic line", std::size_t(n) * n * n);
     }
 
-    Point tabulate(std::array<double, 3> const& offset) const
+    Point tabulate(std::array<double, 3> const& offset, int patch = -1) const
     {
         Point point {};
         for (int d = 0; d < 3; ++d) {
@@ -97,6 +97,11 @@ public:
                 basis_function::visit_periodic_polynomial_spans(
                         m_method,
                         [&](basis_function::Span const& span) {
+                            // A Gram integral averages products on the two P2
+                            // patches, whereas observation averages their values.
+                            if (patch >= 0 && m_method == basis_function::Reconstruction::Lagrange2
+                                && span.first != -((patch >> d) & 1))
+                                return;
                             ++patches;
                             basis_function::FormBasisLine const line = basis_function::
                                     FormBasisLine::evaluate(span, 0, 1., sample.offset);

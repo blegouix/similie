@@ -3,9 +3,11 @@
 // AI-GENERATED
 
 #include <gtest/gtest.h>
+#include <similie/basis_function/periodic_filter.hpp>
 #include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
 #include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
-#include <similie/feec/periodic_hodge.hpp>
+#include <similie/exterior/reduction_and_reconstruction/mapped_vertex_derivative.hpp>
+#include <similie/feec/mapped_periodic_hodge.hpp>
 #include <similie/tensor/metric.hpp>
 #include <similie/tensor/tensor_indices/character.hpp>
 
@@ -174,6 +176,45 @@ void check_periodic_traces(int n, Reconstruction method)
                         1.e-11);
         }
     }
+}
+
+void check_periodic_filter(int n)
+{
+    sil::basis_function::detail::PeriodicFilter filter(n);
+    Exec const exec;
+    ddc::Chunk direct(filter.mesh, ddc::DeviceAllocator<double>());
+    ddc::Chunk modes(filter.spectrum, ddc::DeviceAllocator<Complex>());
+    Kokkos::View<double*> field("interleaved field", 2 * filter.mesh.size());
+    Kokkos::deep_copy(field, -3.);
+    auto const samples = direct.span_view();
+    for (int pass = 1; pass <= 2; ++pass) {
+        Kokkos::parallel_for(
+                "filter input",
+                filter.mesh.size(),
+                KOKKOS_LAMBDA(int i) {
+                    samples.data_handle()[i] = field(2 * i) = Kokkos::sin(.13 * pass * i);
+                });
+        ddc::fft(exec, modes.span_view(), samples, {ddc::FFT_Normalization::FORWARD});
+        ddc::ifft(exec, samples, modes.span_view(), {ddc::FFT_Normalization::OFF});
+        filter.apply(
+                field.data(),
+                field.data(),
+                2,
+                KOKKOS_LAMBDA(std::array<int, 3> const&) { return 1.; });
+        auto const expected
+                = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), direct.span_cview());
+        auto const result = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), field);
+        for (std::size_t i = 0; i < filter.mesh.size(); ++i) {
+            EXPECT_NEAR(result(2 * i), expected.data_handle()[i], 1.e-12);
+            EXPECT_DOUBLE_EQ(result(2 * i + 1), -3.);
+        }
+    }
+}
+
+TEST(CompatibleFourier, ReusedFilterPlansMatchDDC)
+{
+    check_periodic_filter(7);
+    check_periodic_filter(8);
 }
 
 TEST(PeriodicStencil, HalfCellTracesAndSkewVertexDerivative)
@@ -483,5 +524,100 @@ void check_volume()
 TEST(CompatibleFourier, MixedThreeDimensionalFaceAndAdjoints)
 {
     check_volume();
+}
+
+double integrated_derivative(
+        sil::exterior::MappedVertexDerivative const& derivative,
+        Kokkos::View<double*> const& volume,
+        int axis)
+{
+    double sum = 0.;
+    Kokkos::parallel_reduce(
+            "integrated derivative",
+            volume.extent_int(0),
+            KOKKOS_LAMBDA(int p, double& total) {
+                double value = 0.;
+                derivative.pairs(p, axis, [&](int left, int right, double weight) {
+                    value += .5 * weight * (Kokkos::sin(.37 * right) - Kokkos::sin(.37 * left));
+                });
+                total += volume(p) * value;
+            },
+            sum);
+    return sum;
+}
+
+TEST(PeriodicHodge, MappedFluxConservation)
+{
+    constexpr int n = 8, cells = n * n * n;
+    sil::exterior::PeriodicMapping::Vertices delta("warp", cells);
+    Kokkos::View<double*> volume("volume", cells);
+    auto warp = Kokkos::create_mirror(delta);
+    auto weights = Kokkos::create_mirror(volume);
+    for (int p = 0; p < cells; ++p) {
+        weights(p) = 1. + .1 * std::cos(.29 * p);
+        for (int i = 0; i < 3; ++i)
+            warp(p, i) = .03 * std::sin((.12 + .07 * i) * p);
+    }
+    Kokkos::deep_copy(delta, warp);
+    Kokkos::deep_copy(volume, weights);
+    for (auto method :
+         {Reconstruction::Constant,
+          Reconstruction::Lagrange2,
+          Reconstruction::Spline3,
+          Reconstruction::Fourier}) {
+        SCOPED_TRACE(int(method));
+        sil::exterior::MappedVertexDerivative const
+                derivative({n, 1., method}, {delta, n, 1.}, volume);
+        for (int axis = 0; axis < 3; ++axis)
+            EXPECT_NEAR(integrated_derivative(derivative, volume, axis), 0., 1.e-11);
+    }
+}
+
+TEST(PeriodicHodge, MappedGramAndInverse)
+{
+    using Map = sil::exterior::PeriodicMapping;
+    using One = sil::tensor::Covariant<sil::tensor::TensorNaturalIndex<Axis<0>, Axis<1>, Axis<2>>>;
+    constexpr int n = 6, cells = n * n * n;
+    Map::Vertices delta("warp", cells);
+    auto warp = Kokkos::create_mirror(delta);
+    Kokkos::View<double*> data("one-form", 3 * cells), reference("reference", 3 * cells);
+    auto input = Kokkos::create_mirror(data);
+    for (int i = 0; i < 3 * cells; ++i)
+        input(i) = std::sin(0.37 * i) + std::cos(.55 * i);
+    for (auto method :
+         {Reconstruction::Constant,
+          Reconstruction::Lagrange2,
+          Reconstruction::Spline3,
+          Reconstruction::Fourier}) {
+        SCOPED_TRACE(int(method));
+        auto const hodge = sil::feec::periodic_feec_hodge(1., n, method);
+        Kokkos::deep_copy(reference, input);
+        hodge.mass<One>(reference.data());
+        auto const expected = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), reference);
+        for (bool mapped : {false, true}) {
+            for (int i = 0; i < cells; ++i)
+                for (int a = 0; a < 3; ++a)
+                    warp(i, a) = mapped ? .015 * std::sin(.2 * i + a) : 0.;
+            Kokkos::deep_copy(delta, warp);
+            sil::feec::MappedPeriodicHodge const gram({delta, n, 1.}, hodge, method);
+            Kokkos::deep_copy(data, input);
+            gram.mass<One>(data.data());
+            auto values = Kokkos::create_mirror(data);
+            Kokkos::deep_copy(values, data);
+            double diff = 0.;
+            for (int i = 0; i < 3 * cells; ++i)
+                diff = std::max(diff, std::abs(values(i) - expected(i)));
+            if (mapped)
+                EXPECT_GT(diff, 1.e-4);
+            else
+                EXPECT_LT(diff, 1.e-11);
+            gram.mass<One>(data.data(), true);
+            Kokkos::deep_copy(values, data);
+            double error = 0.;
+            for (int i = 0; i < 3 * cells; ++i)
+                error = std::max(error, std::abs(values(i) - input(i)));
+            EXPECT_LT(error, 1.e-10);
+        }
+    }
 }
 } // namespace

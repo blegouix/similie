@@ -8,6 +8,8 @@
 #include <optional>
 #include <stdexcept>
 
+#include <similie/exterior/reduction_and_reconstruction/mapped_vertex_derivative.hpp>
+#include <similie/feec/hodge_laplacian.hpp>
 #include <similie/feec/mixed_hodge.hpp>
 #include <similie/physics/fluid/incompressible_navier_stokes.hpp>
 #include <similie/solvers/minimize_strong_formulation_residual.hpp>
@@ -41,14 +43,20 @@ class CompressibleSolver
 {
     StructuredGrid& m_dec;
     CompressiblePhysics const m_physics;
-    sil::exterior::PeriodicVertexDerivative const m_derivative;
+    sil::exterior::MappedVertexDerivative const m_derivative;
     Field m_primitive, m_gradient, m_temperature_gradient, m_flux, m_divergence, m_face_gradient;
 
 public:
     explicit CompressibleSolver(StructuredGrid& dec)
         : m_dec(dec)
         , m_physics(Reference::model())
-        , m_derivative(dec.n, dec.h, StructuredGrid::basis_method(dec.configuration))
+        , m_derivative(
+                  sil::exterior::PeriodicVertexDerivative(
+                          dec.n,
+                          dec.h,
+                          StructuredGrid::basis_method(dec.configuration)),
+                  dec.mapping,
+                  dec.volume)
         , m_primitive("primitive", 5, dec.cells)
         , m_gradient("gradient", 9, dec.cells)
         , m_temperature_gradient("temperature_gradient", 3, dec.cells)
@@ -82,13 +90,19 @@ public:
         m_dec.velocity_gradient(m_primitive, m_gradient, 1);
         m_dec.gradient(m_primitive, m_temperature_gradient, 4);
         Kokkos::deep_copy(result, 0.0);
-        Field const gradient = m_face_gradient, normal = m_temperature_gradient, flux = m_flux,
-                    divergence = m_divergence, face = m_primitive;
+        // On a mapped grid all physical components are observed together
+        // at a vertex. The dual load transfers the complete physical flux
+        // to the logical edges, including off-diagonal metric terms.
+        bool const mapped = bool(m_dec.mapped_hodge);
+        Field const gradient = mapped ? m_gradient : m_face_gradient,
+                    normal = m_temperature_gradient, flux = m_flux, divergence = m_divergence,
+                    face = mapped ? state : m_primitive;
         auto const derivative = m_derivative;
         CompressiblePhysics const physics = m_physics;
         for (int axis = 0; axis < 3; ++axis) {
             ProfilingRegion const axis_region("flux");
-            m_dec.face_traces(state, m_gradient, axis, face, gradient);
+            if (!mapped)
+                m_dec.face_traces(state, m_gradient, axis, face, gradient);
             Kokkos::parallel_for(
                     "navier_stokes_face_flux",
                     m_dec.cells,
@@ -149,13 +163,20 @@ class ScalarPoissonOperator
     StructuredGrid& m_grid;
     Field m_input, m_output;
     std::optional<sil::feec::MixedHodgeSystem<0, 3, VorticityDEC, Field::memory_space>> m_mixed;
+    std::optional<sil::feec::HodgeLaplacian<0, 3, VorticityDEC, Field::memory_space>> m_direct;
 
 public:
     static constexpr bool IS_LINEAR = true, IS_SYMMETRIC = true;
+    bool is_symmetric() const
+    {
+        return m_grid.configuration.feec || !m_grid.mapped_hodge;
+    }
     ScalarPoissonOperator(StructuredGrid& grid, VorticityDEC& forms, bool active = true)
         : m_grid(grid)
     {
-        if (grid.configuration.feec && active)
+        if (grid.configuration.direct_feec() && active)
+            m_direct.emplace(forms, grid.cells, 0, 3 * grid.cells);
+        else if (grid.configuration.feec && active)
             m_mixed.emplace(forms, grid.cells, 0, 3 * grid.cells);
         else if (active) {
             m_input = Field("scalar_poisson_input", 1, grid.cells);
@@ -174,6 +195,10 @@ public:
     void apply(Kokkos::DefaultExecutionSpace const& exec, Input const& source, Output const& target)
             const
     {
+        if (m_direct) {
+            m_direct->apply(exec, source, target);
+            return;
+        }
         if (m_mixed) {
             m_mixed->apply(exec, source, target);
             return;
@@ -222,13 +247,14 @@ public:
                             sil::exterior::Form<double>(potential(0, i)),
                             {velocity(0, i), velocity(1, i), velocity(2, i)});
                 });
+        auto const weights = m_dec.volume;
         double sum;
         Kokkos::parallel_reduce(
                 "pressure_mean",
                 m_dec.cells,
-                KOKKOS_LAMBDA(int i, double& value) { value += output(0, i); },
+                KOKKOS_LAMBDA(int i, double& value) { value += weights(i) * output(0, i); },
                 sum);
-        double const shift = mean_pressure - sum / m_dec.cells;
+        double const shift = mean_pressure - sum / m_dec.total_volume;
         Kokkos::parallel_for(
                 "fix_pressure_gauge",
                 m_dec.cells,
@@ -314,14 +340,23 @@ class VorticityPoissonOperator
     int const m_cells;
     Field m_input, m_output;
     std::optional<sil::feec::MixedHodgeSystem<2, 3, VorticityDEC, Field::memory_space>> m_mixed;
+    std::optional<sil::feec::HodgeLaplacian<2, 3, VorticityDEC, Field::memory_space>> m_direct;
 
 public:
     static constexpr bool IS_LINEAR = true, IS_SYMMETRIC = true;
+    bool const symmetric;
+    bool is_symmetric() const
+    {
+        return symmetric;
+    }
     VorticityPoissonOperator(VorticityDEC& dec, StructuredGrid const& grid)
         : m_dec(dec)
         , m_cells(grid.cells)
+        , symmetric(grid.configuration.feec || !grid.mapped_hodge)
     {
-        if (grid.configuration.feec)
+        if (grid.configuration.direct_feec())
+            m_direct.emplace(dec, 3 * m_cells, 3 * m_cells, m_cells);
+        else if (grid.configuration.feec)
             m_mixed.emplace(dec, 3 * m_cells, 3 * m_cells, m_cells);
         else {
             m_input = Field("poisson_input", 3, m_cells);
@@ -340,6 +375,10 @@ public:
     void apply(Kokkos::DefaultExecutionSpace const& exec, Input const& source, Output const& target)
             const
     {
+        if (m_direct) {
+            m_direct->apply(exec, source, target);
+            return;
+        }
         if (m_mixed) {
             m_mixed->apply(exec, source, target);
             return;
@@ -415,16 +454,13 @@ public:
         // Taylor-Green velocity. Reduce *A, then initialize U=delta(*A) and W=dU.
         // Project the nodal potential over its faces before applying delta
         // and d. This preserves both discrete constraints and cell placement.
-        int const n = m_grid.n;
-        double const h = m_grid.h;
+        auto const mapping = m_grid.mapping;
         Field const potential = m_transport;
         Kokkos::parallel_for(
                 "initial_velocity_potential",
                 m_grid.cells,
                 KOKKOS_LAMBDA(int i) {
-                    double const x = -std::numbers::pi + (i / (n * n)) * h;
-                    double const y = -std::numbers::pi + ((i / n) % n) * h;
-                    double const z = -std::numbers::pi + (i % n) * h;
+                    auto const [x, y, z] = mapping.position(i);
                     potential(0, i) = 0;
                     potential(1, i) = 0;
                     potential(2, i) = sin(x) * sin(y) * cos(z);
@@ -440,7 +476,7 @@ public:
         // Remove only roundoff-sized harmonic means; a nonzero physical mean
         // vorticity is incompatible with a periodic vector potential.
         Field const rhs = m_poisson_rhs;
-        bool const mixed = m_grid.configuration.feec;
+        bool const feec = m_grid.configuration.feec;
         int const cells = m_grid.cells;
         for (int c = 0; c < 3; ++c) {
             double sum, norm;
@@ -461,10 +497,10 @@ public:
                     "mean_zero_vorticity_rhs",
                     cells,
                     KOKKOS_LAMBDA(int i) {
-                        rhs(mixed ? 3 * i + c : c * cells + i, 0) = state(c, i) - mean;
+                        rhs(feec ? 3 * i + c : c * cells + i, 0) = state(c, i) - mean;
                     });
         }
-        if (mixed)
+        if (feec)
             m_dec.mass<2>(rhs);
         similie::solvers::StrongFormulationSolverSettings const settings
                 = m_solver.settings(m_poisson.mixed_system(), m_grid);
@@ -488,10 +524,11 @@ public:
                 cells,
                 KOKKOS_LAMBDA(int i) {
                     for (int c = 0; c < 3; ++c)
-                        potential(c, i) = solution(mixed ? 3 * i + c : c * cells + i, 0);
+                        potential(c, i) = solution(feec ? 3 * i + c : c * cells + i, 0);
                 });
-        // Fix the remaining harmonic vector-potential freedom explicitly.
-        for (int c = 0; c < 3; ++c) {
+        // Constant two-cochains are harmonic only in the uniform case.
+        // On mapped grids retain the representative chosen by the solve.
+        for (int c = 0; !m_grid.mapped_hodge && c < 3; ++c) {
             double sum;
             Kokkos::parallel_reduce(
                     "potential_mean",
@@ -504,11 +541,11 @@ public:
                     cells,
                     KOKKOS_LAMBDA(int i) {
                         potential(c, i) -= mean;
-                        solution(mixed ? 3 * i + c : c * cells + i, 0) = potential(c, i);
+                        solution(feec ? 3 * i + c : c * cells + i, 0) = potential(c, i);
                     });
         }
         // Check the actual DEC residual, independently of the Krylov logger.
-        if (mixed) {
+        if (m_poisson.mixed_system()) {
             // The lower unknown is h delta B. For closed vorticity the
             // Coulomb constraint gives dB=0, so dU must reproduce W.
             Field const edges = m_one;
@@ -521,6 +558,9 @@ public:
                             edges(c, i) = solution(3 * cells + 3 * i + c, 0) / h;
                     });
             m_dec.derivative_one_form(m_one, m_check);
+        } else if (feec) {
+            m_dec.codifferential(m_potential, m_one);
+            m_dec.derivative_one_form(m_one, m_check);
         } else
             m_dec.positive_laplacian(m_potential, m_check);
         Field const check = m_check;
@@ -531,7 +571,7 @@ public:
                 KOKKOS_LAMBDA(int i, double& sum) {
                     for (int c = 0; c < 3; ++c) {
                         double const difference
-                                = check(c, i) - (mixed ? state(c, i) : rhs(c * cells + i, 0));
+                                = check(c, i) - (feec ? state(c, i) : rhs(c * cells + i, 0));
                         sum += difference * difference;
                     }
                 },
@@ -541,7 +581,7 @@ public:
                 cells,
                 KOKKOS_LAMBDA(int i, double& sum) {
                     for (int c = 0; c < 3; ++c) {
-                        double const value = mixed ? state(c, i) : rhs(c * cells + i, 0);
+                        double const value = feec ? state(c, i) : rhs(c * cells + i, 0);
                         sum += value * value;
                     }
                 },
@@ -551,7 +591,7 @@ public:
         if (!std::isfinite(last_relative_residual)
             || last_relative_residual > 10 * settings.relative_tolerance)
             throw std::runtime_error("Vector-potential true DEC residual is too large");
-        if (!mixed)
+        if (!feec)
             m_dec.codifferential(m_potential, m_one);
         reconstruct_velocity_form(output, mean_velocity, FormSampling::Vertex);
         Kokkos::fence("vector_potential_reconstruction");
@@ -563,6 +603,12 @@ public:
             std::array<double, 3> harmonic,
             FormSampling sampling)
     {
+        // The mean and its dual use logical components. Include the
+        // physical constant in the cochain before applying the metric.
+        if (sampling != FormSampling::Vertex) {
+            m_dec.reconstruct_one_form(m_one, output, sampling, harmonic);
+            return;
+        }
         m_dec.reconstruct_one_form(m_one, output, sampling);
         Kokkos::parallel_for(
                 "velocity_harmonic",
@@ -610,10 +656,10 @@ public:
         KokkosBlas::scal(field_entries(m_transport_one), -1., field_entries(m_transport_one));
         if (acceleration.data()) {
             m_dec.project_one_form(acceleration, m_transport);
-            KokkosBlas::axpby(1.0, m_transport, 1.0, m_transport_one);
+            KokkosBlas::axpby(1.0, field_entries(m_transport), 1.0, field_entries(m_transport_one));
             if (rate.data()) {
                 m_dec.derivative_one_form(m_transport, m_check);
-                KokkosBlas::axpby(1., m_check, 1., rate);
+                KokkosBlas::axpby(1., field_entries(m_check), 1., field_entries(rate));
             }
         }
     }

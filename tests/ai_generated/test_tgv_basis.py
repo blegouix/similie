@@ -28,6 +28,78 @@ with tempfile.TemporaryDirectory() as work:
             raise AssertionError((flags, result.stdout, result.stderr))
         return result.stdout
 
+    # Coupled directions, variable volume and a nontrivial seam. Both
+    # solves must give the same vorticity cochains.
+    mesh = Path(work) / "displacement.txt"
+    x, y, z = 2 * np.pi * np.indices((8, 8, 8)).reshape(3, -1) / 8
+    displacement = np.column_stack(
+        (0.03 * np.sin(y) + 0.02 * np.sin(x), 0.02 * np.sin(z), 0.01 * np.sin(x))
+    )
+    np.savetxt(mesh, displacement)
+    run("--strong-formulation", "--N=8", f"--mesh-displacement={mesh}", "--validate")
+    # With nonconstant geometry the basis transfer and physical
+    # reconstruction do not commute. An incorrect order breaks dW=0.
+    run(
+        "--strong-formulation",
+        "--basis=splines",
+        "--order=3",
+        "--N=8",
+        f"--mesh-displacement={mesh}",
+        "--validate",
+    )
+    mapped = []
+    for mode in ("--feec", "--feec-mixed"):
+        directory = Path(work) / "mapped" / mode
+        run(
+            mode,
+            "--N=8",
+            f"--mesh-displacement={mesh}",
+            "--monitor",
+            f"--output-dir={directory}",
+            "--benchmark_min_time=1x",
+        )
+        (path,) = directory.glob("*.h5")
+        with h5py.File(path) as data:
+            np.testing.assert_allclose(
+                data["position"][:].reshape(-1, 3),
+                np.column_stack((x, y, z)) - np.pi + displacement,
+                atol=1e-14,
+            )
+            mapped.append(data["final_state"][:])
+    np.testing.assert_allclose(*mapped, rtol=1e-9, atol=1e-9)
+    # Exercise both velocity representations, all field sectors and the
+    # scalar Gauss solve on a periodic mesh with spatially varying volume.
+    for fluid in ("--compressible", "--incompressible"):
+        for coupling in ("--hd", "--ehd", "--mhd", "--fmhd"):
+            for transport in ("--ideal", "--resistive"):
+                if coupling == "--hd" and transport == "--resistive":
+                    continue
+                run(
+                    "--feec",
+                    "--N=8",
+                    fluid,
+                    coupling,
+                    transport,
+                    f"--mesh-displacement={mesh}",
+                    "--validate",
+                )
+    # For a nonlocal scalar Hodge, the electrostatic work pairs charge
+    # rate with the transpose applied to the potential.
+    run(
+        "--strong-formulation",
+        "--compressible",
+        "--ehd",
+        "--resistive",
+        "--basis=lagrange",
+        "--order=2",
+        "--N=8",
+        f"--mesh-displacement={mesh}",
+        "--validate",
+    )
+    displacement[:, 0] = 2 * np.sin(x)
+    np.savetxt(mesh, displacement)
+    run("--feec", "--N=8", f"--mesh-displacement={mesh}", "--validate", valid=False)
+
     # On an odd grid there is no real Nyquist mode. The two Fourier
     # codifferentials coincide, as does the projected nonlinear product.
     odd = []
@@ -147,7 +219,7 @@ with tempfile.TemporaryDirectory() as work:
             assert (record["basis"], record["order"]) == (basis, order)
             assert record["formulation"] == formulation
             if formulation == "feec":
-                assert record["laplacian"] == "mixed"
+                assert record["laplacian"] == "direct"
             elif basis != "constant":
                 assert record["laplacian"] == (
                     "spectral" if basis == "fourier" else "line-stencil"
@@ -189,7 +261,7 @@ with tempfile.TemporaryDirectory() as work:
                         path, "incompressible_ideal_hd", 8
                     )
                     assert record["laplacian"] == (
-                        "mixed"
+                        "direct"
                         if formulation == "feec"
                         else "staged"
                         if strategy == "--staged-laplacian"
@@ -202,6 +274,23 @@ with tempfile.TemporaryDirectory() as work:
                             atol=1e-10,
                             rtol=1e-10,
                         )
+        mixed = Path(work) / basis / "mixed"
+        run(
+            *flags,
+            "--feec-mixed",
+            "--N=8",
+            "--monitor",
+            "--no-snapshots",
+            f"--output-dir={mixed}",
+            "--benchmark_min_time=5x",
+        )
+        (path,) = mixed.glob("*.performance.json")
+        record, hdf = validate_trajectory(path, "incompressible_ideal_hd", 8)
+        assert record["laplacian"] == "mixed"
+        with h5py.File(hdf) as data:
+            np.testing.assert_allclose(
+                data["final_state"][:], states["feec"], atol=1e-10, rtol=1e-10
+            )
         # The lumped graph used for high-order vector solves on CI meshes
         # must preserve the consistent mixed solution for every basis.
         methods = ["lumped-graph"] if basis != "constant" else []
@@ -211,7 +300,7 @@ with tempfile.TemporaryDirectory() as work:
             directory = Path(work) / basis / method
             run(
                 *flags,
-                "--feec",
+                "--feec-mixed",
                 "--N=8",
                 "--monitor",
                 "--no-snapshots",
@@ -276,7 +365,15 @@ with tempfile.TemporaryDirectory() as work:
         run("--feec", "--basis=splines", "--order=3", "--N=8", coupling, "--validate")
     # EHD exercises scalar electrostatics and vector-potential reconstruction
     # in the same time step. Validation also checks the pressure solve.
-    ehd = ["--feec", "--basis=splines", "--order=3", "--N=8", "--ehd"]
+    run(
+        "--feec-mixed",
+        "--basis=splines",
+        "--order=3",
+        "--N=8",
+        "--ehd",
+        "--validate",
+    )
+    ehd = ["--feec-mixed", "--basis=splines", "--order=3", "--N=8", "--ehd"]
     trajectories = []
     for method in ("graph", "hybrid"):
         directory = Path(work) / "ehd" / method
@@ -308,6 +405,9 @@ with tempfile.TemporaryDirectory() as work:
     for flag in (
         "--ci-suite --basis=splines",
         "--strong-formulation --feec",
+        "--strong-formulation --feec-mixed",
+        "--feec --feec-mixed",
+        "--feec-mixed --feec",
         "--basis=unknown",
         "--order=0",
         "--basis=lagrange --order=3",

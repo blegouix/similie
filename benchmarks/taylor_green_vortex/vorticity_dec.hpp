@@ -8,6 +8,7 @@
 #include <tuple>
 
 #include <similie/exterior/interior_product/staged_vertex_form_composition.hpp>
+#include <similie/exterior/laplacian/composed_laplacian.hpp>
 #include <similie/exterior/lie_derivative/lie_derivative.hpp>
 #include <similie/exterior/operator_representation.hpp>
 #include <similie/exterior/reduction_and_reconstruction/periodic_form_reconstruction.hpp>
@@ -15,6 +16,7 @@
 #include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 #include <similie/tensor/periodic_extrapolation_rule.hpp>
 
+#include <KokkosBlas1_axpby.hpp>
 #include <KokkosBlas1_scal.hpp>
 
 #include "structured_grid.hpp"
@@ -160,29 +162,32 @@ public:
                 Kokkos::DefaultExecutionSpace(),
                 sil::exterior::Cochain(tensor<TwoForm>(m_two)),
                 grid.euclidean_metric(),
-                grid.geometry(),
+                grid.codifferential_geometry(),
                 sil::tensor::PeriodicExtrapolationRule {},
-                sil::exterior::StencilVariation::TranslationInvariant);
+                grid.variation());
         m_one_codifferential = std::make_unique<OneCodifferential>(
                 Kokkos::DefaultExecutionSpace(),
                 sil::exterior::Cochain(tensor<Vector>(m_one)),
                 grid.euclidean_metric(),
-                grid.geometry(),
+                grid.codifferential_geometry(),
                 sil::tensor::PeriodicExtrapolationRule {},
-                sil::exterior::StencilVariation::TranslationInvariant);
-        if (grid.configuration.feec && grid.configuration.fluid == Physics::Incompressible)
+                grid.variation());
+        if ((grid.configuration.feec || grid.mapped_hodge)
+            && grid.configuration.fluid == Physics::Incompressible)
             m_three_codifferential = std::make_unique<ThreeCodifferential>(
                     Kokkos::DefaultExecutionSpace(),
                     sil::exterior::Cochain(tensor<ThreeForm>(m_three)),
                     grid.euclidean_metric(),
-                    grid.geometry(),
+                    grid.codifferential_geometry(),
                     sil::tensor::PeriodicExtrapolationRule {},
-                    sil::exterior::StencilVariation::TranslationInvariant);
+                    grid.variation());
         auto const method = grid.basis_method(grid.configuration);
         // The product need not belong to the reconstruction space. Project
         // it there before taking its cochains. The Gram matrix belongs to
         // this projection, independently of the Hodge used by delta.
         if (method != sil::basis_function::Reconstruction::Constant) {
+            if (grid.mapped_hodge)
+                return;
             if (!grid.configuration.feec)
                 m_projection_mass = std::make_unique<sil::exterior::PeriodicHodge>(
                         sil::feec::periodic_feec_hodge(grid.h, grid.n, method));
@@ -224,6 +229,11 @@ public:
         pack(values, m_physical_one);
         sil::exterior::Form<VectorTensor> const physical(tensor<Vector>(m_physical_one));
         sil::exterior::Cochain<VectorTensor> const reduced(tensor<Vector>(m_one));
+        if (load && m_grid.mapped_hodge && m_grid.configuration.feec) {
+            m_grid.vertex_load(reduced, physical);
+            unpack(m_one, cochain);
+            return;
+        }
         sil::exterior::VertexFormProjectionField const
                 project(m_grid.geometry(), sil::tensor::PeriodicExtrapolationRule {});
         project(Kokkos::DefaultExecutionSpace(), reduced, physical);
@@ -236,10 +246,14 @@ public:
         bool const weak = load && m_grid.configuration.feec;
         m_grid.transfer.transfer<Vector>(tensor<Vector>(field), !weak, true);
         if (weak)
-            m_grid.hodge.mass<Vector>(field.data(), true);
+            m_grid.mass<Vector>(field.data(), true);
     }
 
-    void reduce_two_form(Field const& values, Field const& cochain, bool project_vertices = false)
+    void reduce_two_form(
+            Field const& values,
+            Field const& cochain,
+            bool project_vertices = false,
+            bool integrated = false)
     {
         pack(values, m_axial);
         sil::exterior::Form<TwoFormTensor> const physical(tensor<TwoForm>(m_physical_two));
@@ -278,22 +292,40 @@ public:
                                 element,
                                 sil::tensor::PeriodicExtrapolationRule {});
                     });
-            m_grid.transfer.transfer<TwoForm>(reduced, true, true);
+            if (!integrated)
+                m_grid.transfer.transfer<TwoForm>(reduced, true, true);
         } else
             m_grid.reduce(reduced, physical);
         unpack(m_two, cochain);
     }
+    void add_harmonic(std::array<double, 3> harmonic)
+    {
+        if (harmonic != std::array<double, 3> {}) {
+            Field const one = m_one;
+            auto const map = m_grid.mapping;
+            Kokkos::parallel_for(
+                    "harmonic_velocity",
+                    m_grid.cells,
+                    KOKKOS_LAMBDA(int i) {
+                        map.add_constant_one_form(i, harmonic, one.data() + 3 * i);
+                    });
+        }
+    }
     void reconstruct_one_form(
             Field const& cochain,
             Field const& output,
-            FormSampling sampling = FormSampling::Midpoint)
+            FormSampling sampling = FormSampling::Midpoint,
+            std::array<double, 3> const& harmonic = {})
     {
         pack(cochain, m_one);
+        add_harmonic(harmonic);
         if (sampling == FormSampling::WeightedMean)
-            m_grid.hodge.mass<Vector>(m_one.data());
+            m_grid.dual_pairing<Vector>(m_one.data());
         sil::exterior::Cochain<VectorTensor> const reduced(tensor<Vector>(m_one));
         sil::exterior::Form<VectorTensor> const physical(tensor<Vector>(m_physical_one));
         if (sampling == FormSampling::Vertex) {
+            if (m_grid.mapped_hodge)
+                m_grid.transfer.transfer<Vector>(reduced, false, true);
             PositionTensor const geometry = m_grid.geometry();
             ddc::parallel_for_each(
                     "observe_one_form",
@@ -307,7 +339,8 @@ public:
                                 element,
                                 sil::tensor::PeriodicExtrapolationRule {});
                     });
-            m_grid.transfer.transfer<Vector>(physical, false, true);
+            if (!m_grid.mapped_hodge)
+                m_grid.transfer.transfer<Vector>(physical, false, true);
         } else
             m_grid.reconstruct(physical, reduced, sampling);
         unpack(m_physical_one, output);
@@ -319,10 +352,12 @@ public:
     {
         pack(cochain, m_two);
         if (sampling == FormSampling::WeightedMean)
-            m_grid.hodge.mass<TwoForm>(m_two.data());
+            m_grid.dual_pairing<TwoForm>(m_two.data());
         sil::exterior::Cochain<TwoFormTensor> const reduced(tensor<TwoForm>(m_two));
         sil::exterior::Form<TwoFormTensor> const physical(tensor<TwoForm>(m_physical_two));
         if (sampling == FormSampling::Vertex) {
+            if (m_grid.mapped_hodge)
+                m_grid.transfer.transfer<TwoForm>(reduced, false, true);
             PositionTensor const geometry = m_grid.geometry();
             ddc::parallel_for_each(
                     "observe_two_form",
@@ -338,7 +373,8 @@ public:
                                 element,
                                 sil::tensor::PeriodicExtrapolationRule {});
                     });
-            m_grid.transfer.transfer<TwoForm>(physical, false, true);
+            if (!m_grid.mapped_hodge)
+                m_grid.transfer.transfer<TwoForm>(physical, false, true);
         } else
             m_grid.reconstruct(physical, reduced, sampling);
         sil::tensor::Tensor const axial = tensor<sil::tensor::Covariant<VolumeDirection>>(m_axial);
@@ -364,7 +400,8 @@ public:
         unpack(m_axial, output);
     }
     // In coordinates scaled by cell measure, incidence is D/h and its
-    // Euclidean transpose is h times the geometric codifferential.
+    // Euclidean transpose is h times the reference codifferential.
+    // In mapped strong form the staged operator includes physical geometry.
     template <int K, class Block>
     void derivative(Block const& input, Block const& output)
     {
@@ -393,13 +430,13 @@ public:
     template <int K, class Block>
     void mass(Block const& field) const
     {
-        m_grid.hodge.mass<FormIndex<K>>(field.data());
+        m_grid.mass<FormIndex<K>>(field.data());
     }
 
     template <int K, class Block>
     void inverse_mass(Block const& field) const
     {
-        m_grid.hodge.mass<FormIndex<K>>(field.data(), true);
+        m_grid.mass<FormIndex<K>>(field.data(), true);
     }
 
     void pressure_load(Field const& force, Field const& output)
@@ -409,6 +446,16 @@ public:
         (*m_one_codifferential)(
                 sil::exterior::Cochain(m_grid.scalar(output)),
                 sil::exterior::Cochain(tensor<Vector>(m_one)));
+    }
+
+    void derivative_scalar(Field const& input, Field const& edges)
+    {
+        sil::exterior::deriv<Vector, Scalar>(
+                Kokkos::DefaultExecutionSpace(),
+                sil::exterior::Cochain(tensor<Vector>(m_one)),
+                sil::exterior::Cochain(m_grid.scalar(input)),
+                sil::tensor::PeriodicExtrapolationRule {});
+        unpack(m_one, edges);
     }
 
     void derivative_one_form(Field const& one_cochain, Field const& two_cochain)
@@ -447,19 +494,15 @@ public:
     {
         pack(velocity_cochain, m_one);
         pack(two_cochain, m_two);
-        Field const one = m_one;
-        double const h = m_grid.h;
-        Kokkos::parallel_for(
-                "interior_product_harmonic_velocity",
-                m_grid.cells,
-                KOKKOS_LAMBDA(int i) {
-                    for (int a = 0; a < 3; ++a)
-                        one(0, 3 * i + a) += h * harmonic[a];
-                });
+        add_harmonic(harmonic);
         sil::exterior::Cochain const result(tensor<Vector>(m_two_output));
         sil::exterior::Cochain const u(tensor<Vector>(m_one));
         sil::exterior::Cochain const form(tensor<TwoForm>(m_two));
-        if (m_projection) {
+        if (m_grid.mapped_hodge && m_grid.configuration.basis != "constant") {
+            m_grid.mapped_hodge->interior_product<
+                    Vector,
+                    TwoForm>(m_two_output.data(), m_one.data(), m_two.data());
+        } else if (m_projection) {
             sil::exterior::OperatorActingOnCochainInPlaceOfForm<Product> {}.integrate(
                     Kokkos::DefaultExecutionSpace(),
                     result,
@@ -478,15 +521,34 @@ public:
     void codifferential(Field const& two_cochain, Field const& one_cochain)
     {
         pack(two_cochain, m_two);
-        m_grid.hodge.mass<TwoForm>(m_two.data());
+        m_grid.mass<TwoForm>(m_two.data());
         (*m_codifferential)(
                 sil::exterior::Cochain(tensor<Vector>(m_one)),
                 sil::exterior::Cochain(tensor<TwoForm>(m_two)));
-        m_grid.hodge.mass<Vector>(m_one.data(), true);
+        m_grid.mass<Vector>(m_one.data(), true);
         unpack(m_one, one_cochain);
+    }
+    template <int K>
+    void codifferential(Field const& input, Field const& output)
+    {
+        mass<K>(input);
+        transpose<K - 1>(input, output);
+        inverse_mass<K - 1>(output);
     }
     void positive_laplacian(Field const& input, Field const& output)
     {
+        if (m_grid.mapped_hodge) {
+            pack(input, m_two);
+            sil::exterior::composed_laplacian<2, 3>(
+                    *this,
+                    m_two,
+                    m_two_output,
+                    m_one,
+                    m_three,
+                    [](Field const& a, Field const& b) { KokkosBlas::axpby(1., b, 1., a); });
+            unpack(m_two_output, output);
+            return;
+        }
         if (m_grid.fused_laplacian()) {
             for (int c = 0; c < 3; ++c)
                 m_grid.hodge.positive_laplacian(
@@ -514,11 +576,11 @@ public:
     void negative_codifferential_one_form(Field const& one_cochain, Field const& output)
     {
         pack(one_cochain, m_one);
-        m_grid.hodge.mass<Vector>(m_one.data());
+        m_grid.mass<Vector>(m_one.data());
         (*m_one_codifferential)(
                 sil::exterior::Cochain(m_grid.scalar(output)),
                 sil::exterior::Cochain(tensor<Vector>(m_one)));
-        m_grid.hodge.mass<Scalar>(output.data(), true);
+        m_grid.mass<Scalar>(output.data(), true);
         Kokkos::parallel_for(
                 "physical_cochain_divergence",
                 m_grid.cells,

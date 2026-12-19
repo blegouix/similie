@@ -43,6 +43,7 @@ from nsight_report import (
 )
 from nsys_report import (
     LAUNCH_COLUMNS,
+    fft_stage_names,
     iteration_profiles,
     profile_command,
     summarize_profile,
@@ -408,6 +409,20 @@ def capture_fixture(path):
 
 
 class SystemsSummary(unittest.TestCase):
+    def test_fft_first_symbol_can_have_the_wrong_direction(self):
+        forward = "KokkosFFT::exec_plan[TPL_cufftExecD2Z]"
+        inverse = "KokkosFFT::exec_plan[TPL_cufftExecZ2D]"
+        real = ("_Z14vector_fft_r2c", "vector_fft_r2c")
+        complex_fft = ("_Z11regular_fft", "regular_fft")
+        back = ("_Z14vector_fft_c2r", "vector_fft_c2r")
+        counts = {real: 100, back: 5, complex_fft: 20}
+        self.assertEqual(fft_stage_names(inverse, 0, 2, counts), complex_fft)
+        self.assertEqual(fft_stage_names(inverse, 2, 2, counts), back)
+        self.assertEqual(fft_stage_names(forward, 0, 2, counts), real)
+        self.assertEqual(fft_stage_names(forward, 1, 2, counts), complex_fft)
+        with self.assertRaisesRegex(ValueError, "No compatible"):
+            fft_stage_names(inverse, 0, 2, {real: 100})
+
     def test_fft_stage_names_follow_direction_position_and_launch_shape(self):
         forward = "KokkosFFT::exec_plan[TPL_cufftExecD2Z]"
         inverse = "KokkosFFT::exec_plan[TPL_cufftExecZ2D]"

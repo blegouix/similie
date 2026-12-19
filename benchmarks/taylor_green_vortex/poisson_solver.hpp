@@ -64,13 +64,18 @@ public:
         settings.use_initial_guess
                 = !similie::solvers::detail::env_value_equals("SIMILIE_TGV_WARM_START", "0");
         settings.relative_tolerance = 1e-11;
-        settings.max_iterations = 8 * m_n;
+        // A varying metric couples the modes, including those absent
+        // from the uniform initial condition.
+        settings.max_iterations = (grid.mapped_hodge ? 32 : 8) * m_n;
         if (mixed) {
             // The mixed operator is symmetric indefinite. MINRES requires a fixed SPD map.
             settings.krylov_method = similie::solvers::KrylovMethod::Minres;
             settings.preconditioner = similie::solvers::PreconditionerType::Identity;
-            settings.max_iterations = 32 * m_n;
+            settings.max_iterations = (grid.mapped_hodge ? 64 : 32) * m_n;
             settings.relative_tolerance = 1.e-12;
+            // The reference graph bound assumes a constant metric.
+            if (grid.mapped_hodge)
+                return settings;
             char const* const option = std::getenv("SIMILIE_FEEC_PRECONDITIONER");
             char const* const solver = std::getenv("SIMILIE_SOLVER");
             std::string_view method = option ? option : "hybrid";
@@ -152,6 +157,7 @@ public:
             Kokkos::DefaultExecutionSpace exec;
             std::shared_ptr<gko::Executor> const executor = gko::ext::kokkos::create_executor(exec);
             int const n = m_n, cells = n * n * n, rows = cells * m_components;
+            int const stride_per_cell = grid.configuration.direct_feec() ? m_components : 1;
             if (type == similie::solvers::PreconditionerType::Identity) {
                 m_preconditioner
                         = similie::solvers::detail::build_identity_preconditioner(executor, rows);
@@ -170,7 +176,7 @@ public:
                             pointers[row] = 7 * row;
                             if (row == rows)
                                 return;
-                            int const i = row % cells, component = row / cells;
+                            int const i = row / stride_per_cell % cells;
                             values[7 * row] = 6 * scale + 1;
                             columns[7 * row] = row;
                             for (int axis = 0; axis < 3; ++axis) {
@@ -183,7 +189,8 @@ public:
                                                             - coordinate)
                                                                    * stride;
                                     values[7 * row + offset] = -scale;
-                                    columns[7 * row + offset] = component * cells + neighbor;
+                                    columns[7 * row + offset]
+                                            = row + stride_per_cell * (neighbor - i);
                                 }
                             }
                         });

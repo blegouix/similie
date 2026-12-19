@@ -21,7 +21,7 @@ struct Configuration
     std::string basis = "constant";
     int order = 1;
     bool basis_selected = false, order_selected = false;
-    bool feec = false, formulation_selected = false;
+    bool mixed_feec = false, feec = false, formulation_selected = false;
     Physics fluid = Physics::Incompressible;
     Transport transport = Transport::Ideal;
     Coupling coupling = Coupling::HD;
@@ -43,10 +43,19 @@ struct Configuration
         selected = value;
         supplied = true;
     }
+    bool direct_feec() const
+    {
+        return feec && !mixed_feec;
+    }
     bool consume(std::string const& argument)
     {
-        if (argument == "--strong-formulation" || argument == "--feec") {
-            select(argument == "--feec", feec, formulation_selected, "formulation");
+        if (argument == "--strong-formulation" || argument == "--feec"
+            || argument == "--feec-mixed") {
+            bool const mixed = argument == "--feec-mixed";
+            if (formulation_selected && mixed_feec != mixed)
+                throw std::runtime_error("Conflicting formulation flags");
+            select(argument != "--strong-formulation", feec, formulation_selected, "formulation");
+            mixed_feec = mixed;
         } else if (argument.starts_with("--basis=") || argument.starts_with("--basis-function=")) {
             std::string name = argument.substr(argument.find('=') + 1);
             if (name == "spline")

@@ -4,6 +4,7 @@
 """Capture CUDA/NVTX timelines and summarize TGV operations and their kernels."""
 
 import argparse
+from collections import Counter
 import html
 import json
 import math
@@ -106,6 +107,30 @@ def covered_duration(intervals):
         duration += max(0, stop - max(start, end if end is not None else start))
         end = max(stop, end if end is not None else stop)
     return duration
+
+
+def fft_stage_names(label, stage, last, counts):
+    """Resolve stale cuFFT names using only launches observed for this stage."""
+    # A real transform converts the representation once. Other stages
+    # transform complex coefficients. The first recorded symbol can itself
+    # be stale, including an R2C name in the middle of an inverse transform.
+    conversion = None
+    if label.endswith(("ExecD2Z]", "ExecR2C]")) and stage == 0:
+        conversion = "fft_r2c"
+    elif label.endswith(("ExecZ2D]", "ExecC2R]")) and stage == last:
+        conversion = "fft_c2r"
+    if conversion:
+        matches = [names for names in counts if conversion in names[0]]
+        if matches:
+            return max(matches, key=counts.get)
+    candidates = [
+        names
+        for names in counts
+        if "fft_r2c" not in names[0] and "fft_c2r" not in names[0]
+    ]
+    if not candidates:
+        raise ValueError(f"No compatible cuFFT symbol for {label} stage {stage}")
+    return max(candidates, key=counts.get)
 
 
 def iteration_profiles(database, diagnostics=None):
@@ -276,7 +301,8 @@ def iteration_profiles(database, diagnostics=None):
             # Preserve the innermost operation label, including library scopes.
             # Kernels launched directly in a TGV region use their CUDA name.
             label = "" if iteration_case(active[-1]["name"]) else active[-1]["name"]
-            if activity["symbol"] and label.startswith(CUFFT_RANGE):
+            symbol = activity["symbol"]
+            if symbol and label.startswith(CUFFT_RANGE):
                 # TGV repeats a fixed-size transform in each direction. Systems
                 # can reuse stale kernel names after cuFFT destroys a plan.
                 # Identify a repeated stage by its position in the transform
@@ -286,14 +312,12 @@ def iteration_profiles(database, diagnostics=None):
                 scope["fft_stage"] = stage + 1
                 shape = tuple(activity[column] for column in LAUNCH_COLUMNS)
                 if None not in shape:
-                    key = (scope["case"], activity["device"], label, stage, shape)
-                    names = activity["symbol"], activity["name"]
-                    original = fft_stages.setdefault(key, names)
-                    if original != names:
-                        activity = dict(activity, symbol=original[0], name=original[1])
-                        profile["fft_symbol_corrections"] = (
-                            profile.get("fft_symbol_corrections", 0) + 1
-                        )
+                    # Even the first occurrence can be stale. Keep the stage
+                    # identity until all repetitions have supplied evidence.
+                    symbol = (scope["case"], activity["device"], label, stage, shape)
+                    fft_stages.setdefault(symbol, Counter())[
+                        activity["symbol"], activity["name"]
+                    ] += 1
             first = active[-1]["iteration"] == first_iterations[active[-1]["case"]]
             in_solver = any(
                 solver_case(scope["name"]) == active[-1]["case"] for scope in active
@@ -312,7 +336,7 @@ def iteration_profiles(database, diagnostics=None):
                     continue
                 device["kernels"].append((activity["start"], activity["end"]))
                 region = profile["regions"][scope["name"]]
-                key = (label, activity["symbol"])
+                key = (label, symbol)
                 kernel = region["kernels"].setdefault(
                     key,
                     dict(
@@ -346,7 +370,7 @@ def iteration_profiles(database, diagnostics=None):
                         )
             if activity["symbol"] is not None and first and in_solver:
                 launches.setdefault(active[-1]["case"], []).append(
-                    (activity["symbol"], sample_targets)
+                    (symbol, sample_targets)
                 )
         for scope in ranges.values():
             if "devices" not in scope:
@@ -365,19 +389,67 @@ def iteration_profiles(database, diagnostics=None):
             region["others_host_ns"] += (
                 scope["end"] - scope["start"] - covered_duration(host_intervals)
             )
+        resolved = {}
+        last_stage = {}
+        for case, device, label, index, _ in fft_stages:
+            key = case, device, label
+            last_stage[key] = max(last_stage.get(key, 0), index)
+        for stage, counts in fft_stages.items():
+            case, device, label, index, _ = stage
+            names = fft_stage_names(
+                label, index, last_stage[case, device, label], counts
+            )
+            resolved[stage] = names
+            corrections = sum(counts.values()) - counts[names]
+            if corrections:
+                profile = cases[case]
+                profile["fft_symbol_corrections"] = (
+                    profile.get("fft_symbol_corrections", 0) + corrections
+                )
+
         for case, profile in cases.items():
             invocations = {}
             samples = {}
             sample_invocations = []
             # Both profilers count every symbol's calls inside the first
             # iteration, including library launches and repeated operations.
+            # Several stages may resolve to the same kernel. Merge their
+            # timings and select its first actual launch per region.
+            if resolved:
+                for region in profile["regions"].values():
+                    merged = {}
+                    for kernel in region["kernels"].values():
+                        if kernel["symbol"] in resolved:
+                            kernel["symbol"], kernel["name"] = resolved[
+                                kernel["symbol"]
+                            ]
+                        key = kernel["label"], kernel["symbol"]
+                        if key in merged:
+                            merged[key]["calls"] += kernel["calls"]
+                            merged[key]["total_ns"] += kernel["total_ns"]
+                        else:
+                            merged[key] = kernel
+                    region["kernels"] = merged
+            first_samples = {}
             for symbol, targets in launches.get(case, []):
+                if symbol in resolved:
+                    symbol = resolved[symbol][0]
                 invocations[symbol] = invocations.get(symbol, 0) + 1
-                if targets:
+                selected = []
+                for target in targets:
+                    key = (target[0], target[1], symbol)
+                    if key not in first_samples:
+                        first_samples[key] = dict(
+                            profile["launch_samples"][target], symbol=symbol
+                        )
+                        selected.append(key)
+                if selected:
                     samples.setdefault(symbol, []).append(invocations[symbol])
                     sample_invocations.extend(
-                        [*target, invocations[symbol]] for target in targets
+                        [*target, invocations[symbol]] for target in selected
                     )
+            profile["targets"] = set(first_samples)
+            profile["launch_samples"] = first_samples
             profile["kernel_invocations"] = invocations
             profile["sample_invocations"] = sorted(sample_invocations)
             groups = {}

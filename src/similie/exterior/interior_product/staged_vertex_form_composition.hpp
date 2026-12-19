@@ -141,6 +141,46 @@ struct VertexTransferFactors
             output.mem(ddc::DiscreteElement<Index>(target)) = value;
         }
     }
+
+    // Gather the transpose of the periodic observation. Each source face
+    // touches exactly the vertices enumerated by sample(..., +1).
+    template <class Exec, class Output, class Field, class Volume>
+    void adjoint(
+            Exec const& exec,
+            Output const& output,
+            Field const& field,
+            Volume const& volume,
+            double scale) const
+    {
+        Domain const domain = field.non_indices_domain();
+        auto const factors = weights;
+        Kokkos::parallel_for(
+                "weighted vertex observation adjoint",
+                Kokkos::RangePolicy<Exec>(exec, 0, domain.size()),
+                KOKKOS_LAMBDA(std::size_t node) {
+                    Element const base = stencil_element(domain, node);
+                    for (std::size_t source = 0; source < Index::mem_size(); ++source) {
+                        double sum = 0.;
+                        for (std::size_t corner = 0; corner < corners; ++corner) {
+                            Element vertex = sample(base, source, corner, 1);
+                            for (std::size_t a = 0; a < Domain::rank(); ++a)
+                                if (ddc::detail::array(vertex)[a]
+                                    > ddc::detail::array(domain.back())[a])
+                                    ddc::detail::array(vertex)[a]
+                                            = ddc::detail::array(domain.front())[a];
+                            std::size_t const j = stencil_node(domain, vertex);
+                            for (std::size_t target = 0; target < Index::mem_size(); ++target)
+                                sum += volume(j)
+                                       * factors(
+                                               j,
+                                               (target * Index::mem_size() + source) * corners
+                                                       + corner)
+                                       * field.mem(vertex, ddc::DiscreteElement<Index>(target));
+                        }
+                        output.mem(base, ddc::DiscreteElement<Index>(source)) = scale * sum;
+                    }
+                });
+    }
 };
 } // namespace detail
 

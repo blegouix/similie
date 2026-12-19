@@ -60,34 +60,34 @@ public:
     // NVCC requires methods enclosing extended device lambdas to be public.
     void potential_displacement()
     {
-        m_grid.gradient(potential, m_edges);
-        Field const edges = m_edges;
-        Kokkos::parallel_for(
-                "electric_potential_gradient",
-                m_grid.cells,
-                KOKKOS_LAMBDA(int i) {
-                    for (int a = 0; a < 3; ++a)
-                        edges(a, i) *= -ElectromagneticReference::permittivity;
-                });
-        m_dec.reduce_one_form(edges, m_d);
+        // D = -epsilon d phi is already an edge cochain. A vertex
+        // observation followed by projection would discard modes.
+        m_dec.derivative_scalar(potential, m_d);
+        KokkosBlas::
+                scal(field_entries(m_d),
+                     -ElectromagneticReference::permittivity,
+                     field_entries(m_d));
     }
     void reconstruct_electrostatic()
     {
         ProfilingRegion const region("electric-potential/reconstruction");
         Field const charge = charge_density, source = m_poisson_rhs;
+        auto const weights = m_grid.volume;
         double mean, square;
         Kokkos::parallel_reduce(
                 "net_charge",
                 m_grid.cells,
-                KOKKOS_LAMBDA(int i, double& sum) { sum += charge(0, i); },
+                KOKKOS_LAMBDA(int i, double& sum) { sum += weights(i) * charge(0, i); },
                 mean);
         Kokkos::parallel_reduce(
                 "charge_norm",
                 m_grid.cells,
-                KOKKOS_LAMBDA(int i, double& sum) { sum += charge(0, i) * charge(0, i); },
+                KOKKOS_LAMBDA(int i, double& sum) {
+                    sum += weights(i) * charge(0, i) * charge(0, i);
+                },
                 square);
-        mean /= m_grid.cells;
-        if (std::abs(mean) > 1e-10 * std::max(std::sqrt(square / m_grid.cells), 1e-12))
+        mean /= m_grid.total_volume;
+        if (std::abs(mean) > 1e-10 * std::max(std::sqrt(square / m_grid.total_volume), 1e-12))
             throw std::runtime_error("Periodic EHD requires zero net charge");
         Kokkos::parallel_for(
                 "electric_poisson_source",
@@ -119,9 +119,9 @@ public:
         Kokkos::parallel_reduce(
                 "electric_potential_mean",
                 m_grid.cells,
-                KOKKOS_LAMBDA(int i, double& value) { value += phi(0, i); },
+                KOKKOS_LAMBDA(int i, double& value) { value += weights(i) * phi(0, i); },
                 sum);
-        double const shift = sum / m_grid.cells;
+        double const shift = sum / m_grid.total_volume;
         Kokkos::parallel_for(
                 "electric_potential_gauge",
                 m_grid.cells,
@@ -129,7 +129,7 @@ public:
                     phi(0, i) -= shift;
                     solution(i, 0) = phi(0, i);
                 });
-        if (m_configuration.feec) {
+        if (m_poisson.mixed_system()) {
             Field const displacement_cochain = m_d;
             int const cells = m_grid.cells;
             double const scale = -m_grid.h * ElectromagneticReference::permittivity;
@@ -203,16 +203,13 @@ public:
         Kokkos::deep_copy(m_b, 0.0);
         Kokkos::deep_copy(m_d, 0.0);
         Kokkos::deep_copy(potential, 0.0);
-        int const n = m_grid.n;
-        double const h = m_grid.h;
+        auto const map = m_grid.mapping;
         Field const faces = m_edges, phi = potential;
         Kokkos::parallel_for(
                 "electromagnetic_initial_condition",
                 m_grid.cells,
                 KOKKOS_LAMBDA(int i) {
-                    double const x = -std::numbers::pi + (i / (n * n)) * h;
-                    double const y = -std::numbers::pi + ((i / n) % n) * h;
-                    double const z = -std::numbers::pi + (i % n) * h;
+                    auto const [x, y, z] = map.position(i);
                     double const amplitude = ElectromagneticReference::magnetic_amplitude;
                     faces(0, i) = 0;
                     faces(1, i) = 0;
@@ -231,8 +228,11 @@ public:
                         faces(1, i) = 0;
                         faces(2, i) = ElectromagneticReference::guide_field;
                     });
-            m_dec.reduce_two_form(faces, m_curl);
-            KokkosBlas::axpby(1.0, m_curl, 1.0, m_b);
+            // The guide field is closed. Integrate the mapped face with
+            // its corner geometry, independently of the interpolation
+            // of the periodic potential.
+            m_dec.reduce_two_form(faces, m_curl, bool(m_grid.mapped_hodge), true);
+            KokkosBlas::axpby(1.0, field_entries(m_curl), 1.0, field_entries(m_b));
         }
         if (electric()) {
             potential_displacement();
@@ -320,9 +320,9 @@ public:
                                 motion(a, i) = conduction[a];
                         });
                 m_dec.reduce_one_form(motion, work);
-                KokkosBlas::axpby(1., work, 1., e);
+                KokkosBlas::axpby(1., field_entries(work), 1., field_entries(e));
                 m_dec.derivative_one_form(work, m_motional_edges);
-                KokkosBlas::axpby(1., m_motional_edges, 1., m_curl);
+                KokkosBlas::axpby(1., field_entries(m_motional_edges), 1., field_entries(m_curl));
             }
         } else {
             // Evaluate sector laws on reconstructed coefficient fields.
@@ -432,7 +432,11 @@ public:
         } else {
             // Joule heating uses the electric field in the material rest frame.
             Kokkos::deep_copy(ee, electric_field);
-            KokkosBlas::axpby(coupling == Coupling::FMHD ? 1.0 : 0.0, me, 1.0, ee);
+            KokkosBlas::
+                    axpby(coupling == Coupling::FMHD ? 1.0 : 0.0,
+                          field_entries(me),
+                          1.0,
+                          field_entries(ee));
             KokkosBlas::dot(heating, ee, ee);
             KokkosBlas::
                     scal(heating, 1.0 / ElectromagneticReference::electric_resistivity, heating);
@@ -528,7 +532,7 @@ public:
     double timestep_limit() const
     {
         double limit = m_configuration.coupling == Coupling::FMHD
-                               ? 0.15 * m_grid.h
+                               ? 0.15 * m_grid.spacing
                                          * std::sqrt(
                                                  ElectromagneticReference::permittivity
                                                  * ElectromagneticReference::permeability)
@@ -537,7 +541,8 @@ public:
             if (m_configuration.coupling == Coupling::MHD)
                 limit = std::
                         min(limit,
-                            0.1 * m_grid.h * m_grid.h * ElectromagneticReference::permeability
+                            0.1 * m_grid.spacing * m_grid.spacing
+                                    * ElectromagneticReference::permeability
                                     / ElectromagneticReference::magnetic_resistivity);
             else
                 limit = std::
@@ -554,14 +559,14 @@ public:
         if (m_configuration.coupling == Coupling::EHD) {
             Field const phi = m_work;
             Kokkos::deep_copy(phi, potential);
-            m_grid.hodge.mass<Scalar>(phi.data());
+            m_grid.transpose_scalar_pairing(phi.data());
             double value;
             Kokkos::parallel_reduce(
                     "electrostatic_energy_rate",
                     m_grid.cells,
                     KOKKOS_LAMBDA(int i, double& sum) { sum += phi(0, i) * rate(0, i); },
                     value);
-            return value / m_grid.cells;
+            return value / m_grid.total_volume;
         }
         Field const electric_rate = m_edges, magnetic_rate = m_curl;
         Kokkos::parallel_for(
@@ -585,7 +590,7 @@ public:
                                   dot(FlatField(b.data(), b.size()),
                                       FlatField(bdot.data(), bdot.size()))
                           / ElectromagneticReference::permeability)
-               / m_grid.cells;
+               / m_grid.total_volume;
     }
 
     // time, magnetic energy, electric energy, J.E, heat, divB, Gauss, charge, energy exchange residual.
@@ -603,11 +608,12 @@ public:
         values[1] = KokkosBlas::
                             dot(FlatField(b.data(), b.size()),
                                 FlatField(m_current_edges.data(), b.size()))
-                    / (2 * ElectromagneticReference::permeability * m_grid.cells);
+                    / (2 * ElectromagneticReference::permeability * m_grid.total_volume);
         values[2] = KokkosBlas::
                             dot(FlatField(d.data(), d.size()),
                                 FlatField(m_motional_edges.data(), d.size()))
-                    / (2 * ElectromagneticReference::permittivity * m_grid.cells);
+                    / (2 * ElectromagneticReference::permittivity * m_grid.total_volume);
+        auto const weights = m_grid.volume;
         for (int diagnostic = 3; diagnostic < 8; ++diagnostic) {
             if (diagnostic == 5) {
                 values[5] = m_dec.closure_rms(m_b);
@@ -621,15 +627,15 @@ public:
                         if (diagnostic == 3)
                             value += power(0, i);
                         else if (diagnostic == 4)
-                            value += heat(0, i);
+                            value += weights(i) * heat(0, i);
                         else if (diagnostic == 6)
-                            value += gauss(0, i) * gauss(0, i);
+                            value += weights(i) * gauss(0, i) * gauss(0, i);
                         else
-                            value += charge(0, i);
+                            value += weights(i) * charge(0, i);
                     },
                     sum);
-            values[diagnostic]
-                    = diagnostic == 6 ? std::sqrt(sum / m_grid.cells) : sum / m_grid.cells;
+            values[diagnostic] = diagnostic == 6 ? std::sqrt(sum / m_grid.total_volume)
+                                                 : sum / m_grid.total_volume;
         }
         values[8] = field_energy_rate() + values[3];
         for (double value : values)
