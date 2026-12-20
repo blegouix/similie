@@ -7,6 +7,8 @@
 #include <similie/basis_function/patch.hpp>
 #include <similie/exterior/quadrature/quadrature.hpp>
 
+#include "mapped_cell.hpp"
+
 namespace sil::exterior {
 
 /** Tensor-product reconstruction of d phi on a mapped two-dimensional span.
@@ -84,17 +86,16 @@ struct PatchGradient
             yv += dv * p[1];
             sample.gradient[a] = {du, dv};
         }
-        double const det = xu * yv - xv * yu;
+        MapSample2D const map {{{{xu, yu}, {xv, yv}}}};
+        double const det = map.jacobian_determinant();
         if (!std::isfinite(det) || std::abs(det) < 1.e-30)
             throw std::runtime_error("Singular reconstructed patch");
         sample.measure = std::abs(det);
         double const orientation = det < 0. ? -1. : 1.;
         sample.normal
                 = {{{orientation * yv, -orientation * xv}, {-orientation * yu, orientation * xu}}};
-        for (int a = 0; a < count(); ++a) {
-            auto const [du, dv] = sample.gradient[a];
-            sample.gradient[a] = {(du * yv - dv * yu) / det, (dv * xu - du * xv) / det};
-        }
+        for (int a = 0; a < count(); ++a)
+            sample.gradient[a] = map.pushforward(sample.gradient[a]);
         return sample;
     }
 
@@ -111,4 +112,31 @@ struct PatchGradient
         }
     }
 };
+
+// A dual flux is integrated once per cell. A test-gradient pairing
+// integrates over a complete span, which can cover several cells.
+template <class X, class Y, class Pairing, class Visit>
+void for_each_gradient_patch(
+        int nx,
+        int ny,
+        X const& x,
+        Y const& y,
+        Pairing const& pairing,
+        Visit const& visit)
+{
+    for (int j = 0; j < ny; ++j) {
+        auto const sy = y(j);
+        if (Pairing::per_span && j && sy.first == y(j - 1).first)
+            continue;
+        for (int i = 0; i < nx; ++i) {
+            auto const sx = x(i);
+            if (Pairing::per_span && i && sx.first == x(i - 1).first)
+                continue;
+            PatchGradient const patch {sx, sy};
+            visit(patch, [&](auto const& position, auto const& add) {
+                pairing(patch, i, j, position, add);
+            });
+        }
+    }
+}
 } // namespace sil::exterior

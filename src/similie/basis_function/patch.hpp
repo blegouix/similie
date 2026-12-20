@@ -60,6 +60,10 @@ struct TensorProductBasis
                 : order == 2 ? Reconstruction::Lagrange2
                              : Reconstruction::Lagrange1);
     }
+    bool commuting() const
+    {
+        return std::find(axes.begin(), axes.end(), Reconstruction::Constant) == axes.end();
+    }
     int radius() const
     {
         int p = 1;

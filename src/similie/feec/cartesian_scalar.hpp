@@ -9,8 +9,10 @@
 #include <ddc/ddc.hpp>
 
 #include <similie/basis_function/lagrange.hpp>
+#include <similie/exterior/laplacian/cartesian_scalar_laplacian.hpp>
 #include <similie/exterior/quadrature/quadrature.hpp>
 
+#include "quadratic_mass.hpp"
 #include "spline_mass.hpp"
 
 namespace sil::feec {
@@ -205,5 +207,125 @@ void transpose_incidence(
                 }
                 fields.output.mem(node, ddc::DiscreteElement<Scalar>(0)) = result / mass;
             });
+}
+
+template <
+        class Edge,
+        class Scalar,
+        bool Local,
+        class Exec,
+        class GridX,
+        class GridY,
+        class Evaluator,
+        class Coefficients,
+        class Fields>
+auto make_weak_scalar_action(
+        Exec const& exec,
+        ddc::DiscreteDomain<GridX, GridY> const& mesh,
+        std::array<double, 2> const& spacing,
+        Evaluator const& evaluator,
+        Coefficients const& evaluation_coefficients,
+        Fields const& fields,
+        bool quadratic,
+        MassQuadrature mass)
+{
+    bool const consistent = quadratic && mass == MassQuadrature::GaussLegendre;
+    QuadraticMassInverse<GridX, typename Exec::memory_space> inverse_x;
+    QuadraticMassInverse<GridY, typename Exec::memory_space> inverse_y;
+    if (consistent) {
+        inverse_x = QuadraticMassInverse<GridX, typename Exec::memory_space>(
+                ddc::DiscreteDomain<GridX>(mesh));
+        inverse_y = QuadraticMassInverse<GridY, typename Exec::memory_space>(
+                ddc::DiscreteDomain<GridY>(mesh));
+    }
+    return [=] {
+        if constexpr (!Local) {
+            ddc::parallel_fill(exec, fields.weighted_edges, 0.);
+            gradient_gram<exterior::GaussLegendreQuadrature<2, 3>>(
+                    exec,
+                    mesh,
+                    spacing,
+                    evaluator,
+                    evaluation_coefficients,
+                    fields.weighted_edges);
+        }
+        transpose_incidence<
+                Edge,
+                Scalar,
+                Local>(exec, mesh, spacing, fields, quadratic, consistent);
+        if (consistent) {
+            ddc::ChunkSpan<
+                    double,
+                    ddc::DiscreteDomain<GridX, GridY>,
+                    Kokkos::layout_right,
+                    typename Exec::memory_space> const output(fields.output.data_handle(), mesh);
+            inverse_x(exec, output);
+            inverse_y(exec, output);
+        }
+    };
+}
+
+template <
+        class Scalar,
+        class Exec,
+        class GridX,
+        class GridY,
+        class Evaluator,
+        class Coefficients,
+        class Output>
+void sample_scalar(
+        Exec const& exec,
+        ddc::DiscreteDomain<GridX, GridY> const& mesh,
+        Evaluator const& evaluator,
+        Coefficients const& solution,
+        Output const& output)
+{
+    using Node = ddc::DiscreteElement<GridX, GridY>;
+    ddc::parallel_for_each(
+            exec,
+            mesh,
+            KOKKOS_LAMBDA(Node node) {
+                ddc::Coordinate<
+                        typename GridX::continuous_dimension_type,
+                        typename GridY::continuous_dimension_type> const
+                        point(node.template uid<GridX>() - mesh.front().template uid<GridX>(),
+                              node.template uid<GridY>() - mesh.front().template uid<GridY>());
+                output.mem(node, ddc::DiscreteElement<Scalar>(0)) = evaluator(point, solution);
+            });
+}
+
+// A spline gradient lives in control coordinates. Keep the dual workspace
+// across applications and sample only after solving the constrained mass.
+template <
+        class Edge,
+        class Scalar,
+        bool Local,
+        class Exec,
+        class GridX,
+        class GridY,
+        class Evaluator,
+        class Coefficients,
+        class Fields,
+        int Degree>
+auto make_weak_scalar_action(
+        Exec const& exec,
+        ddc::DiscreteDomain<GridX, GridY> const& mesh,
+        std::array<double, 2> const& spacing,
+        exterior::SplineReferenceGradient<GridX, GridY, Evaluator, Degree> const& evaluator,
+        Coefficients const& evaluation_coefficients,
+        Fields const& fields,
+        bool,
+        MassQuadrature)
+{
+    SplineGradientGram<typename Exec::memory_space> const
+            spline_gram(evaluation_coefficients.domain(), spacing);
+    ddc::Chunk
+            dual(evaluation_coefficients.domain(),
+                 ddc::KokkosAllocator<double, typename Exec::memory_space>());
+    return [=, dual = std::move(dual)]() mutable {
+        spline_gram(exec, evaluation_coefficients, dual.span_view());
+        spline_gram.solve_mass(exec, dual.span_view());
+        sample_scalar<Scalar>(exec, mesh, evaluator.evaluator, dual.span_cview(), fields.output);
+    };
 }
 } // namespace sil::feec

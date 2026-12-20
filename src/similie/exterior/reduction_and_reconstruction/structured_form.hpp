@@ -9,6 +9,52 @@
 
 namespace sil::exterior {
 
+/** Logical reconstruction on control cochains. Every component uses edge
+ * functions along its oriented axes and nodal functions transversely.
+ * The unweighted transpose scatters through the very same coefficients.
+ * \important This operator and documentation is fully AI-generated.
+ */
+template <DiscreteFormSpaceConcept Space>
+class TensorProductReconstruction
+{
+    static constexpr int Dimension = Space::dimension;
+    Space m_space;
+    template <class Point, class Action>
+    KOKKOS_FUNCTION void weights(Point const& point, Action const& visit) const
+    {
+        for (int c = 0; c < Space::components; ++c) {
+            basis_function::for_each_form_weight<Dimension>(
+                    point.line,
+                    Space::mask(c),
+                    [&](auto const& index, auto const&, double weight) {
+                        visit(m_space.row(c, index), c, weight);
+                    });
+        }
+    }
+
+    using Value = Form<std::array<double, Space::components>>;
+
+public:
+    static constexpr int dimension = Dimension;
+    KOKKOS_FUNCTION explicit TensorProductReconstruction(Space const& space) : m_space(space) {}
+    template <class Point, class View>
+    KOKKOS_FUNCTION Value operator()(Point const& point, View const& input) const
+    {
+        Value result {};
+        weights(point, [&](int row, int component, double weight) {
+            result[component] += weight * input(row);
+        });
+        return result;
+    }
+    template <class View, class Point>
+    KOKKOS_FUNCTION void adjoint(View const& output, Point const& point, Value const& value) const
+    {
+        weights(point, [&](int row, int component, double weight) {
+            Kokkos::atomic_add(&output(row), weight * value[component]);
+        });
+    }
+};
+
 template <int Degree>
 struct StructuredFormWeights
 {
@@ -44,30 +90,21 @@ struct StructuredFormWeights
     KOKKOS_FUNCTION static void for_each_weight(Point const& point, Action const& action)
     {
         for (int axis = 0; axis < 3; ++axis) {
-            int count[3];
-            for (int d = 0; d < 3; ++d)
-                count[d] = point.line[d]->count(Degree == 1 ? axis == d : axis != d);
-            for (int k = 0; k < count[2]; ++k)
-                for (int j = 0; j < count[1]; ++j)
-                    for (int i = 0; i < count[0]; ++i) {
-                        int const row = point.grid.template row<Degree>(
+            int const mask = Degree == 1 ? 1 << axis : 7 ^ (1 << axis);
+            basis_function::for_each_form_weight<
+                    3>(point.line, mask, [&](auto const& index, auto const& local, double weight) {
+                int const row = point.grid.template row<Degree>(axis, index[0], index[1], index[2]);
+                if (row < 0)
+                    return;
+                Field const logical(
+                        basis_function::form_weight<Degree>(
                                 axis,
-                                point.line[0]->first + i,
-                                point.line[1]->first + j,
-                                point.line[2]->first + k);
-                        if (row < 0)
-                            continue;
-                        int const local[] = {i, j, k};
-                        Field const logical(
-                                basis_function::form_weight<Degree>(
-                                        axis,
-                                        point.line,
-                                        local,
-                                        point.i == 0 && point.grid.cylindrical()));
-                        action(row,
-                               point.map ? point.map->template pushforward<Degree>(logical)
-                                         : logical);
-                    }
+                                point.line,
+                                local,
+                                weight,
+                                point.i == 0 && point.grid.cylindrical()));
+                action(row, point.map ? point.map->template pushforward<Degree>(logical) : logical);
+            });
         }
     }
 };

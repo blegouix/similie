@@ -4,7 +4,8 @@
 
 #pragma once
 
-#include <similie/exterior/quadrature/quadrature.hpp>
+#include <similie/exterior/coboundary/structured_coboundary.hpp>
+#include <similie/exterior/discrete_hodge_star/quadrature_hodge.hpp>
 
 #include <Kokkos_Core.hpp>
 
@@ -23,6 +24,82 @@ KOKKOS_FUNCTION void integrate_test_form(
         coefficient *= point.weight();
     evaluator.adjoint(output, point, value);
 }
+
+struct TestFormReduction
+{
+    template <class Evaluator, class Output, class Point, class Field>
+    KOKKOS_FUNCTION void operator()(
+            Evaluator const& evaluator,
+            Output const& output,
+            Point const& point,
+            Field const& value) const
+    {
+        integrate_test_form(evaluator, output, point, value);
+    }
+};
+
+/** Discrete complex with a quadrature realization of B^T W G B.
+ * The evaluator B reconstructs logical forms. The map provides the
+ * metric pairing G, including the volume factor. W contributes the
+ * logical integration weights exactly once. The same coefficient
+ * coordinates are used for incidence, its transpose and the Gram.
+ * \important This operator and documentation is fully AI-generated.
+ */
+template <class Exec, class Quadrature, class Mapping>
+class GalerkinComplex
+{
+    Exec m_exec;
+    Quadrature m_quadrature;
+    Mapping m_mapping;
+    using Block = Kokkos::View<double*, typename Exec::memory_space>;
+    Block m_work;
+
+public:
+    GalerkinComplex(Exec const& exec, Quadrature const& quadrature, Mapping const& mapping)
+        : m_exec(exec)
+        , m_quadrature(quadrature)
+        , m_mapping(mapping)
+    {
+        exterior::validate_mapping(exec, quadrature, mapping);
+    }
+
+    template <int K>
+    auto space() const
+    {
+        return m_quadrature.grid().template space<K>();
+    }
+
+    template <int K>
+    void derivative(Block const& input, Block const& output) const
+    {
+        auto const topology = m_quadrature.grid();
+        exterior::Incidence<K, decltype(m_quadrature.grid())> {topology}(m_exec, output, input);
+    }
+    template <int K>
+    void transpose(Block const& input, Block const& output) const
+    {
+        auto const topology = m_quadrature.grid();
+        exterior::Incidence<K, decltype(m_quadrature.grid())> {topology}
+                .adjoint(m_exec, output, input);
+    }
+    template <int K>
+    void mass(Block const& input, Block const& output) const
+    {
+        exterior::apply_mapped_hodge<
+                K>(m_exec, m_quadrature, m_mapping, input, output, TestFormReduction {});
+    }
+    template <int K>
+    void mass(Block const& data)
+    {
+        if (m_work.size() < data.size())
+            m_work
+                    = Block(Kokkos::view_alloc(m_exec, Kokkos::WithoutInitializing, "Gram load"),
+                            data.size());
+        Block const output = Kokkos::subview(m_work, std::make_pair(std::size_t(0), data.size()));
+        mass<K>(data, output);
+        Kokkos::deep_copy(m_exec, data, output);
+    }
+};
 
 /** Assemble a local bilinear form from independently evaluated trial responses
  * and test functions. The callback decides how local entries are accumulated.
@@ -62,4 +139,14 @@ void integrate_test_gradient(Patch const& patch, Position const& position, Add c
             add(gradients, row, gradients[row], weight);
     });
 }
+
+struct TestGradientPairing
+{
+    static constexpr bool per_span = true;
+    template <class Patch, class Position, class Add>
+    void operator()(Patch const& patch, int, int, Position const& position, Add const& add) const
+    {
+        integrate_test_gradient(patch, position, add);
+    }
+};
 } // namespace sil::feec

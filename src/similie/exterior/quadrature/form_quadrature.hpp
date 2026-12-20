@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 
 #include <similie/basis_function/form_basis.hpp>
 #include <similie/exterior/reduction_and_reconstruction/mapped_cell.hpp>
@@ -13,13 +14,156 @@
 #include "quadrature.hpp"
 
 namespace sil::exterior {
+/** Tensor product of independent line integration rules. Logical coordinates
+ * include both ends, including the duplicate endpoint of a periodic line.
+ * The mapping supplies its metric at (cell, reference coordinates).
+ * \important This operator and documentation is fully AI-generated.
+ */
+template <int Dimension, class MemorySpace>
+class FormQuadrature
+{
+    TensorProductComplex<Dimension> m_grid;
+    std::array<basis_function::FormBasisTable<MemorySpace>, Dimension> m_lines;
+    std::array<Kokkos::View<double* [2], MemorySpace>, Dimension> m_rules;
+    int m_size = 1;
+    int m_fixed_axes = 0;
+
+    FormQuadrature() = default;
+
+    // Integrate the two halves separately so each contribution belongs
+    // to a single dual cell, even for quadrature with endpoint samples.
+    template <QuadratureConcept Rule>
+    struct Bisected
+    {
+        Rule rule;
+        static constexpr std::size_t size = 2 * Rule::size;
+        std::array<double, 1> point(std::size_t q) const
+        {
+            std::array<double, 1> result {};
+            result[0] = .5 * (q / Rule::size + rule.point(q % Rule::size)[0]);
+            return result;
+        }
+        double weight(std::size_t q) const
+        {
+            return .5 * rule.weight(q % Rule::size);
+        }
+    };
+
+    template <class Coordinates, QuadratureConcept Rule>
+    void tabulate(
+            int axis,
+            basis_function::Reconstruction method,
+            Coordinates const& coordinates,
+            Rule const& rule)
+    {
+        static_assert(std::tuple_size_v<decltype(rule.point(0))> == 1);
+        int const cells = coordinates.extent_int(0) - 1;
+        if (cells < 1 || rule.size > std::numeric_limits<int>::max() / m_size / cells)
+            throw std::invalid_argument("Invalid form quadrature size");
+        m_grid.cells[axis] = cells;
+        m_size *= cells * rule.size;
+        std::array<double, Rule::size> offsets;
+        Kokkos::View<double* [2], MemorySpace> samples("line quadrature", Rule::size);
+        auto host = Kokkos::create_mirror_view(samples);
+        for (std::size_t q = 0; q < Rule::size; ++q) {
+            offsets[q] = host(q, 0) = rule.point(q)[0];
+            host(q, 1) = rule.weight(q);
+        }
+        Kokkos::deep_copy(samples, host);
+        m_rules[axis] = samples;
+        m_lines[axis] = basis_function::FormBasisTable<
+                MemorySpace>(method, coordinates, m_grid.periodic[axis], offsets);
+    }
+
+public:
+    struct Point
+    {
+        std::array<int, Dimension> cell;
+        std::array<double, Dimension> coordinates;
+        std::array<basis_function::FormBasisLine const*, Dimension> line;
+        double measure = 1.;
+        int upper_half = 0;
+        KOKKOS_FUNCTION double weight() const
+        {
+            return measure;
+        }
+    };
+
+    template <class Coordinates, QuadratureConcept... Rules>
+    FormQuadrature(
+            basis_function::TensorProductBasis<Dimension> const& basis,
+            std::array<Coordinates, Dimension> const& coordinates,
+            std::array<bool, Dimension> const& periodic,
+            Rules const&... rules)
+        : m_grid {{}, periodic}
+    {
+        static_assert(sizeof...(Rules) == Dimension);
+        int d = 0;
+        auto const add_axis = [&]<class Rule>(Rule const& rule) {
+            // Integrate each side of the discontinuous nodal trace.
+            if (basis.axes[d] == basis_function::Reconstruction::Constant)
+                tabulate(d, basis.axes[d], coordinates[d], Bisected<Rule> {rule});
+            else
+                tabulate(d, basis.axes[d], coordinates[d], rule);
+            ++d;
+        };
+        (add_axis(rules), ...);
+    }
+    template <class Coordinates, QuadratureConcept Rule>
+    static FormQuadrature dual(
+            basis_function::TensorProductBasis<Dimension> const& basis,
+            std::array<Coordinates, Dimension> const& coordinates,
+            std::array<bool, Dimension> const& periodic,
+            int fixed_axes,
+            Rule const& rule)
+    {
+        FormQuadrature result;
+        result.m_grid.periodic = periodic;
+        result.m_fixed_axes = fixed_axes;
+        for (int d = 0; d < Dimension; ++d) {
+            if (fixed_axes & (1 << d))
+                result.tabulate(d, basis.axes[d], coordinates[d], GaussLegendreQuadrature<1, 1> {});
+            else
+                result.tabulate(d, basis.axes[d], coordinates[d], Bisected<Rule> {rule});
+        }
+        return result;
+    }
+
+    KOKKOS_FUNCTION TensorProductComplex<Dimension> grid() const
+    {
+        return m_grid;
+    }
+    KOKKOS_FUNCTION int size() const
+    {
+        return m_size;
+    }
+    KOKKOS_FUNCTION Point point(int index) const
+    {
+        Point result {};
+        for (int d = 0; d < Dimension; ++d) {
+            int const count = m_rules[d].extent_int(0);
+            int const q = index % count;
+            index /= count;
+            result.cell[d] = index % m_grid.cells[d];
+            index /= m_grid.cells[d];
+            result.coordinates[d] = m_rules[d](q, 0);
+            result.line[d] = &m_lines[d](result.cell[d], q);
+            if (!(m_fixed_axes & (1 << d))) {
+                result.measure *= result.line[d]->width * m_rules[d](q, 1);
+                if (2 * q >= count)
+                    result.upper_half |= 1 << d;
+            }
+        }
+        return result;
+    }
+};
+
 template <class MemorySpace>
 class FormQuadrature3D
 {
     using Line = basis_function::FormBasisLine;
-    Kokkos::View<Line*, MemorySpace> m_lines[3];
+    basis_function::FormBasisTable<MemorySpace> m_lines[3];
     Kokkos::View<MapSample3D*, MemorySpace> m_maps;
-    Kokkos::View<basis_function::FourierWeight*, MemorySpace> m_kernels[3];
     GridTopology3D m_topology;
     std::array<bool, 3> m_periodic;
     int m_nx, m_ny, m_nz;
@@ -104,8 +248,7 @@ public:
         std::array<std::vector<double>, 3> widths;
         int axis = 0;
         for (auto const& coords : {x, y, z}) {
-            auto const h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), coords);
-            int const cells = h.extent(0) - 1;
+            int const cells = coords.extent_int(0) - 1;
             if (!cuts[axis].empty() && cuts[axis].size() != static_cast<std::size_t>(cells))
                 throw std::invalid_argument("Wrong number of material cuts");
             auto breaks = cuts[axis];
@@ -113,54 +256,24 @@ public:
                 breaks.resize(cells);
                 breaks[1] = true;
             }
-            bool const periodic = grid().periodic(axis);
-            bool const fourier = basis.axes[axis] == basis_function::Reconstruction::Fourier;
-            if (fourier && !periodic)
-                throw std::invalid_argument("Fourier factors require a periodic logical axis");
-            auto& kernel = m_kernels[axis];
-            int const order = basis_function::degree(basis.axes[axis]);
-            if (fourier) {
-                double const step = (h(cells) - h(0)) / cells;
+            m_lines[axis] = basis_function::FormBasisTable<MemorySpace>(
+                    // The lowest-order structured element uses constant
+                    // longitudinal edges and linear transverse traces.
+                    basis.axes[axis] == basis_function::Reconstruction::Constant
+                            ? basis_function::Reconstruction::Lagrange1
+                            : basis.axes[axis],
+                    coords,
+                    grid().periodic(axis),
+                    {m_nodes.data(), static_cast<std::size_t>(m_points)},
+                    breaks);
+            m_column_capacity
+                    *= global(axis) ? cells : basis_function::degree(basis.axes[axis]) + 1;
+            if (!geometry.empty()) {
+                auto const h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), coords);
                 for (int i = 0; i < cells; ++i)
-                    if (!(step > 0.) || std::abs(h(i + 1) - h(i) - step) > 1.e-10 * step)
-                        throw std::invalid_argument(
-                                "Fourier factors require uniform logical spacing");
-                // Material jumps change the constitutive law, never the period.
-                auto const weights = basis_function::fourier_weights(
-                        cells,
-                        step,
-                        {m_nodes.data(), static_cast<std::size_t>(m_points)});
-                kernel = Kokkos::View<
-                        basis_function::FourierWeight*,
-                        MemorySpace>("Fourier cardinal weights", weights.size());
-                auto mirror = Kokkos::create_mirror_view(kernel);
-                std::copy(weights.begin(), weights.end(), mirror.data());
-                Kokkos::deep_copy(kernel, mirror);
+                    widths[axis].push_back(h(i + 1) - h(i));
             }
-            auto const spans = fourier    ? std::vector<basis_function::IndexedSpan> {}
-                               : periodic ? basis_function::periodic_spans(cells, order, breaks)
-                                          : basis_function::uniform_spans(cells, order, h, breaks);
-            m_column_capacity *= fourier ? cells : order + 1;
-            auto& lines = m_lines[axis++];
-            lines = Kokkos::View<Line*, MemorySpace>("form basis", m_points * cells);
-            auto host = Kokkos::create_mirror_view(lines);
-            for (int i = 0; i < cells; ++i) {
-                double const dx = h(i + 1) - h(i);
-                if (!(dx > 0.))
-                    throw std::invalid_argument("Expected increasing logical coordinates");
-                widths[axis - 1].push_back(dx);
-                for (int q = 0; q < m_points; ++q) {
-                    Line& line = host(m_points * i + q);
-                    if (fourier) {
-                        line.first = i;
-                        line.width = dx;
-                        line.period = cells;
-                        line.kernel = kernel.data() + q * cells;
-                    } else
-                        line = Line::evaluate(spans[i], i, dx, m_nodes[q]);
-                }
-            }
-            Kokkos::deep_copy(lines, host);
+            ++axis;
         }
         if (!geometry.empty()) {
             if (geometry.size() != size() / points_per_cell())
@@ -185,7 +298,7 @@ public:
     }
     bool global(int axis) const
     {
-        return m_kernels[axis].extent(0) != 0;
+        return m_lines[axis].global();
     }
     KOKKOS_FUNCTION StructuredComplex3D grid() const
     {
@@ -220,9 +333,7 @@ public:
                 j,
                 k,
                 grid(),
-                {&m_lines[0](m_points * i + a),
-                 &m_lines[1](m_points * j + b),
-                 &m_lines[2](m_points * k + c)},
+                {&m_lines[0](i, a), &m_lines[1](j, b), &m_lines[2](k, c)},
                 m_maps.data() ? &m_maps(q) : nullptr,
                 m_weights[a] * m_weights[b] * m_weights[c],
                 {m_lower[a], m_lower[b], m_lower[c]}};

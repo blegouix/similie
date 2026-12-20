@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 #include <similie/basis_function/greville.hpp>
-#include <similie/exterior/laplacian/cartesian_scalar_laplacian.hpp>
+#include <similie/feec/cartesian_scalar.hpp>
 
 namespace {
 namespace splines = sil::basis_function::splines;

@@ -9,9 +9,6 @@
 #include <similie/basis_function/splines.hpp>
 #include <similie/exterior/codifferential/cartesian_codifferential.hpp>
 #include <similie/exterior/codifferential/codifferential.hpp>
-#include <similie/exterior/formulation.hpp>
-#include <similie/feec/cartesian_scalar.hpp>
-#include <similie/feec/quadratic_mass.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 
 namespace sil::exterior {
@@ -78,11 +75,82 @@ struct CartesianScalarFields
     Vector gradient;
 };
 
+template <
+        class Edge,
+        bool Local,
+        class Exec,
+        class GridX,
+        class GridY,
+        class Evaluator,
+        class Coefficients,
+        class Fields,
+        class Codifferential>
+auto make_strong_scalar_action(
+        Exec const& exec,
+        ddc::DiscreteDomain<GridX, GridY> const& mesh,
+        Evaluator const& evaluator,
+        Coefficients const& evaluation_coefficients,
+        Fields const& fields,
+        Codifferential const& codifferential)
+{
+    CartesianEdgeHodge<GridX, GridY, Evaluator> const hodge {mesh, evaluator};
+    return [=] {
+        if constexpr (Local)
+            codifferential(Cochain(fields.output), Cochain(fields.edges));
+        else
+            cartesian_codifferential<Edge>(
+                    exec,
+                    Cochain(fields.output),
+                    Cochain(fields.weighted_edges),
+                    hodge,
+                    evaluation_coefficients,
+                    codifferential);
+    };
+}
+
+template <
+        class Edge,
+        bool Local,
+        class Exec,
+        class GridX,
+        class GridY,
+        class Evaluator,
+        class Coefficients,
+        class Vector>
+void sample_gradient(
+        Exec const& exec,
+        ddc::DiscreteDomain<GridX, GridY> const& mesh,
+        std::array<double, 2> const& spacing,
+        Evaluator const& evaluator,
+        Coefficients const& evaluation_coefficients,
+        Vector const& gradient)
+{
+    using Node = ddc::DiscreteElement<GridX, GridY>;
+    using Point = basis_function::ReferenceCellPoint<GridX, GridY>;
+    ddc::parallel_for_each(
+            exec,
+            mesh,
+            KOKKOS_LAMBDA(Node node) {
+                Point point {node, {}};
+                if (!Local) {
+                    for (int axis = 0; axis < 2; ++axis)
+                        if (ddc::detail::array(node)[axis]
+                            == ddc::detail::array(mesh.back())[axis]) {
+                            --ddc::detail::array(point.cell)[axis];
+                            point.coordinates[axis] = 1.;
+                        }
+                }
+                std::array<double, 2> const reference = evaluator(point, evaluation_coefficients);
+                for (int axis = 0; axis < 2; ++axis)
+                    gradient.mem(node, ddc::DiscreteElement<Edge>(axis))
+                            = reference[axis] / spacing[axis];
+            });
+}
+
 /** Bind a scalar Laplacian to a uniform Cartesian patch with zero exterior flux.
  * \important This operator and documentation is fully AI-generated.
- * The input and output views are reused across applications. The forward
- * Hodge integrates reconstructed gradients. The inverse top-form Hodge
- * retains the usual dual-volume normalization. Export uses the same solve.
+ * The input and output views are reused across applications. The spatial
+ * action is bound once by the caller. Export reuses the same reconstruction.
  */
 template <
         class Edge,
@@ -99,7 +167,7 @@ template <
         class Input,
         class Field,
         class Vector,
-        class Codifferential>
+        class Action>
 std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
         Exec const& exec,
         ddc::DiscreteDomain<GridX, GridY> const& mesh,
@@ -111,12 +179,8 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
         EvaluationCoefficients const& evaluation_coefficients,
         Input const& samples,
         CartesianScalarFields<Field, Vector> const& fields,
-        Codifferential const& codifferential,
-        Formulation formulation = Formulation::StrongFormulation,
-        bool quadratic = false,
-        feec::MassQuadrature mass = feec::MassQuadrature::GaussLegendre)
+        Action apply)
 {
-    using Node = ddc::DiscreteElement<GridX, GridY>;
     using Point = basis_function::ReferenceCellPoint<GridX, GridY>;
     static_assert(basis_function::BasisFunctionBuilderNDConcept<Builder, Coefficients, Input>);
     static_assert(basis_function::BasisFunctionEvaluatorNDConcept<
@@ -124,25 +188,10 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
                   Point,
                   EvaluationCoefficients,
                   std::array<double, 2>>);
-    CartesianEdgeHodge<GridX, GridY, Evaluator> const hodge {mesh, evaluator};
-    bool const consistent = formulation == Formulation::FEEC && quadratic
-                            && mass == feec::MassQuadrature::GaussLegendre;
-    feec::QuadraticMassInverse<GridX, typename Exec::memory_space> inverse_x;
-    feec::QuadraticMassInverse<GridY, typename Exec::memory_space> inverse_y;
-    feec::SplineGradientGram<typename Exec::memory_space> spline_gram;
-    if constexpr (!std::is_same_v<Allocation, std::nullptr_t>) {
-        if (formulation == Formulation::FEEC)
-            spline_gram = feec::SplineGradientGram<
-                    typename Exec::memory_space>(coefficients.domain(), spacing);
-    }
-    if (consistent) {
-        inverse_x = feec::QuadraticMassInverse<GridX, typename Exec::memory_space>(
-                ddc::DiscreteDomain<GridX>(mesh));
-        inverse_y = feec::QuadraticMassInverse<GridY, typename Exec::memory_space>(
-                ddc::DiscreteDomain<GridY>(mesh));
-    }
-    return [=, builder = std::move(builder), storage = std::move(allocation)](
-                   bool export_gradient) {
+    return [=,
+            builder = std::move(builder),
+            storage = std::move(allocation),
+            apply = std::move(apply)](bool export_gradient) mutable {
         static_cast<void>(storage);
         deriv<Edge, Scalar>(
                 exec,
@@ -151,87 +200,15 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
                 tensor::ClampExtrapolationRule {});
         if (!Local || export_gradient)
             builder(coefficients, samples);
-        if (formulation == Formulation::FEEC) {
-            if constexpr (std::is_same_v<Allocation, std::nullptr_t>) {
-                if constexpr (!Local) {
-                    ddc::parallel_fill(exec, fields.weighted_edges, 0.);
-                    feec::gradient_gram<GaussLegendreQuadrature<2, 3>>(
-                            exec,
-                            mesh,
-                            spacing,
-                            evaluator,
-                            evaluation_coefficients,
-                            fields.weighted_edges);
-                }
-                feec::transpose_incidence<
-                        Edge,
-                        Scalar,
-                        Local>(exec, mesh, spacing, fields, quadratic, consistent);
-                if (consistent) {
-                    ddc::ChunkSpan<
-                            double,
-                            ddc::DiscreteDomain<GridX, GridY>,
-                            Kokkos::layout_right,
-                            typename Exec::memory_space> const
-                            output(fields.output.data_handle(), mesh);
-                    inverse_x(exec, output);
-                    inverse_y(exec, output);
-                }
-            } else {
-                // Solve in the constrained spline space, then sample the
-                // resulting scalar at the original physical vertices.
-                ddc::Chunk
-                        dual(coefficients.domain(),
-                             ddc::KokkosAllocator<double, typename Exec::memory_space>());
-                spline_gram(exec, evaluation_coefficients, dual.span_view());
-                spline_gram.solve_mass(exec, dual.span_view());
-                auto const solution = dual.span_cview();
-                ddc::parallel_for_each(
-                        exec,
-                        mesh,
-                        KOKKOS_LAMBDA(Node node) {
-                            ddc::Coordinate<
-                                    typename GridX::continuous_dimension_type,
-                                    typename GridY::continuous_dimension_type> const
-                                    point(node.template uid<GridX>()
-                                                  - mesh.front().template uid<GridX>(),
-                                          node.template uid<GridY>()
-                                                  - mesh.front().template uid<GridY>());
-                            fields.output.mem(node, ddc::DiscreteElement<Scalar>(0))
-                                    = evaluator.evaluator(point, solution);
-                        });
-            }
-        } else if constexpr (Local)
-            codifferential(Cochain(fields.output), Cochain(fields.edges));
-        else
-            cartesian_codifferential<Edge>(
-                    exec,
-                    Cochain(fields.output),
-                    Cochain(fields.weighted_edges),
-                    hodge,
-                    evaluation_coefficients,
-                    codifferential);
-        if (export_gradient) {
-            ddc::parallel_for_each(
+        apply();
+        if (export_gradient)
+            sample_gradient<Edge, Local>(
                     exec,
                     mesh,
-                    KOKKOS_LAMBDA(Node node) {
-                        Point point {node, {}};
-                        if (!Local) {
-                            for (int axis = 0; axis < 2; ++axis)
-                                if (ddc::detail::array(node)[axis]
-                                    == ddc::detail::array(mesh.back())[axis]) {
-                                    --ddc::detail::array(point.cell)[axis];
-                                    point.coordinates[axis] = 1.;
-                                }
-                        }
-                        std::array<double, 2> const reference
-                                = evaluator(point, evaluation_coefficients);
-                        for (int axis = 0; axis < 2; ++axis)
-                            fields.gradient.mem(node, ddc::DiscreteElement<Edge>(axis))
-                                    = reference[axis] / spacing[axis];
-                    });
-        }
+                    spacing,
+                    evaluator,
+                    evaluation_coefficients,
+                    fields.gradient);
     };
 }
 

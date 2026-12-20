@@ -5,10 +5,145 @@
 #pragma once
 
 #include <array>
+#include <concepts>
+#include <limits>
+#include <utility>
+
+#include <similie/tensor/tensor_indices/antisymmetric_tensor.hpp>
+#include <similie/tensor/tensor_indices/prime.hpp>
 
 #include <Kokkos_Core.hpp>
 
 namespace sil::exterior {
+
+// The orientation and layout of a control cochain are independent of
+// the field allocation and of the choice of basis along each axis.
+template <class Space>
+concept DiscreteFormSpaceConcept
+        = requires(Space const& space, int c, std::array<int, Space::dimension> const& index) {
+              { Space::components } -> std::convertible_to<int>;
+              { Space::mask(c) } -> std::convertible_to<int>;
+              { space.size() } -> std::convertible_to<int>;
+              { space.row(c, index) } -> std::convertible_to<int>;
+          };
+
+// Use the same canonical ordering as all other antisymmetric tensors.
+namespace detail {
+template <std::size_t... D, std::size_t... I>
+auto form_index(std::index_sequence<D...>, std::index_sequence<I...>)
+        -> tensor::TensorAntisymmetricIndex<tensor::prime<
+                tensor::TensorNaturalIndex<std::integral_constant<std::size_t, D>...>,
+                I>...>;
+}
+
+/** Compact cochain layout on a tensor product of intervals and circles.
+ * Each component occupies one block. Its bit mask lists the directions of
+ * the oriented cell in ascending order. An interval has one more vertex
+ * than edge, while a circle identifies its last vertex with its first.
+ * \important This operator and documentation is fully AI-generated.
+ */
+template <int Dimension>
+struct TensorProductComplex
+{
+    static_assert(Dimension > 0 && Dimension < std::numeric_limits<int>::digits);
+    using Index = std::array<int, Dimension>;
+    Index cells;
+    std::array<bool, Dimension> periodic;
+
+    template <int K>
+    struct Space
+    {
+        static_assert(K >= 0 && K <= Dimension);
+        static constexpr int dimension = Dimension;
+        using ComponentIndex = decltype(detail::form_index(
+                std::make_index_sequence<Dimension> {},
+                std::make_index_sequence<K> {}));
+        static constexpr int components = ComponentIndex::mem_size();
+        Index cells;
+        std::array<bool, Dimension> periodic;
+
+        KOKKOS_FUNCTION static constexpr int mask(int component)
+        {
+            int result = 0;
+            for (auto d : ComponentIndex::mem_id_to_canonical_natural_ids(component))
+                result |= 1 << d;
+            return result;
+        }
+        KOKKOS_FUNCTION int extent(int component, int d) const
+        {
+            return cells[d] + int(!periodic[d] && !(mask(component) & (1 << d)));
+        }
+        KOKKOS_FUNCTION int offset(int component) const
+        {
+            int result = 0;
+            for (int c = 0; c < component; ++c) {
+                int count = 1;
+                for (int d = 0; d < Dimension; ++d)
+                    count *= extent(c, d);
+                result += count;
+            }
+            return result;
+        }
+        KOKKOS_FUNCTION int size() const
+        {
+            return offset(components);
+        }
+        KOKKOS_FUNCTION int row(int component, Index const& index) const
+        {
+            int row = 0;
+            for (int d = Dimension - 1; d >= 0; --d) {
+                int const n = extent(component, d);
+                int i = index[d];
+                if (periodic[d]) {
+                    i %= n;
+                    if (i < 0)
+                        i += n;
+                }
+                KOKKOS_ASSERT(i >= 0 && i < n);
+                row = row * n + i;
+            }
+            return offset(component) + row;
+        }
+    };
+
+    template <int K>
+    KOKKOS_FUNCTION Space<K> space() const
+    {
+        return {cells, periodic};
+    }
+
+    // Visit each signed incidence once, for both D and its transpose.
+    template <int K, class Action>
+    KOKKOS_FUNCTION void boundary(int row, Action const& visit) const
+    {
+        Space<K + 1> const upper = space<K + 1>();
+        Space<K> const lower = space<K>();
+        int c = 0;
+        while (c + 1 < upper.components && row >= upper.offset(c + 1))
+            ++c;
+        row -= upper.offset(c);
+        Index index {};
+        for (int d = 0; d < Dimension; ++d) {
+            index[d] = row % upper.extent(c, d);
+            row /= upper.extent(c, d);
+        }
+        int const mask = upper.mask(c);
+        double sign = 1.;
+        for (int d = 0; d < Dimension; ++d) {
+            if (!(mask & (1 << d)))
+                continue;
+            int component = 0;
+            while (lower.mask(component) != (mask ^ (1 << d)))
+                ++component;
+            visit(lower.row(component, index), -sign);
+            ++index[d];
+            visit(lower.row(component, index), sign);
+            --index[d];
+            sign = -sign;
+        }
+    }
+};
+
 enum class GridTopology3D { Open, Cylindrical };
 
 // Edges use their direction as component. Faces use the cyclic normal

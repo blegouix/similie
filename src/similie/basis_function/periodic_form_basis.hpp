@@ -47,9 +47,7 @@ void visit_periodic_form_basis(int cells, Reconstruction method, Visit const& vi
         return;
     }
     if (method == Reconstruction::Constant) {
-        FormBasisLine line {};
-        line.degree = 1;
-        line.nodal[0] = line.edge[0] = 1.;
+        FormBasisLine const line = FormBasisLine::constant(0, 1.);
         visit(exterior::GaussLegendreQuadrature<1, 1>(), line, std::array {line});
         return;
     }

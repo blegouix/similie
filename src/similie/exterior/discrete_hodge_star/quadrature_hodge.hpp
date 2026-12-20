@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <similie/exterior/reduction_and_reconstruction/mapped_cell.hpp>
+#include <similie/exterior/reduction_and_reconstruction/structured_form.hpp>
 
 #include <Kokkos_Core.hpp>
 
@@ -81,6 +81,193 @@ void reduce_dual_faces(Output const& output, Point const& point, Field const& cu
     }
 }
 
+// CUDA extended lambdas require an addressable enclosing function.
+template <class Exec, class Quadrature, class Mapping>
+void validate_mapping(Exec const& exec, Quadrature const& quadrature, Mapping const& mapping)
+{
+    int invalid = 0;
+    Kokkos::parallel_reduce(
+            "validate quadrature mapping",
+            Kokkos::RangePolicy<Exec>(exec, 0, quadrature.size()),
+            KOKKOS_LAMBDA(int q, int& bad) {
+                auto const point = quadrature.point(q);
+                double const det = mapping(point.cell, point.coordinates).jacobian_determinant();
+                if (!Kokkos::isfinite(det) || !(det > 0.))
+                    ++bad;
+            },
+            invalid);
+    if (invalid)
+        throw std::invalid_argument("Singular or inverted quadrature mapping");
+}
+
+template <
+        class Exec,
+        class Quadrature,
+        class Evaluator,
+        class Input,
+        class Law,
+        class Reduce,
+        class Output>
+void quadrature_hodge(
+        Exec const& exec,
+        Quadrature const& quadrature,
+        Evaluator const& evaluator,
+        Input const& input,
+        Law const& law,
+        Reduce const& reduce,
+        Output const& dual)
+{
+    Kokkos::parallel_for(
+            "discrete Hodge",
+            Kokkos::RangePolicy<Exec>(exec, 0, quadrature.size()),
+            KOKKOS_LAMBDA(int q) {
+                auto const point = quadrature.point(q);
+                auto const value = evaluator(point, input);
+                reduce(evaluator, dual, point, law(q, point, value));
+            });
+}
+
+template <int K, class Mapping>
+struct MetricPairing
+{
+    Mapping mapping;
+    template <class Point, class Value>
+    KOKKOS_FUNCTION Value operator()(int, Point const& point, Value const& value) const
+    {
+        return mapping(point.cell, point.coordinates).template pairing<K>(value);
+    }
+};
+
+// Reconstruct, apply the metric in logical coordinates, then reduce.
+// A dual integral and a test-form pairing differ only in the sampling
+// domain and reduction. The orientation of each dual cell is chosen
+// so primal followed by dual has positive orientation.
+template <
+        int K,
+        class Exec,
+        class Quadrature,
+        class Mapping,
+        class Input,
+        class Output,
+        class Reduce>
+void apply_mapped_hodge(
+        Exec const& exec,
+        Quadrature const& quadrature,
+        Mapping const& mapping,
+        Input const& input,
+        Output const& output,
+        Reduce const& reduce,
+        bool accumulate = false)
+{
+    auto const space = quadrature.grid().template space<K>();
+    if (input.size() != space.size() || output.size() != input.size()
+        || input.data() == output.data())
+        throw std::invalid_argument("Expected distinct Hodge input and output of the space size");
+    TensorProductReconstruction const evaluator(space);
+    if (!accumulate)
+        Kokkos::deep_copy(exec, output, 0.);
+    quadrature_hodge(
+            exec,
+            quadrature,
+            evaluator,
+            input,
+            MetricPairing<K, Mapping> {mapping},
+            reduce,
+            output);
+}
+
+template <class Space>
+struct DualCellReduction
+{
+    Space space;
+    int component;
+    template <class Evaluator, class Output, class Point, class Field>
+    KOKKOS_FUNCTION void operator()(
+            Evaluator const&,
+            Output const& output,
+            Point const& point,
+            Field const& value) const
+    {
+        auto index = point.cell;
+        for (int d = 0; d < Space::dimension; ++d)
+            index[d] += (point.upper_half >> d) & 1;
+        Kokkos::atomic_add(&output(space.row(component, index)), point.weight() * value[component]);
+    }
+};
+
+/** Integrate the metric dual over median dual cells. Each primal
+ * direction fixes a midpoint. Each transverse direction contributes
+ * two half intervals, clipped at open boundaries. Output entries are
+ * dual integrals indexed by the corresponding primal oriented cells.
+ * \important This operator and documentation is fully AI-generated.
+ */
+template <int K, int Dimension, class Exec, class Mapping>
+class DualCellHodge
+{
+    using Space = typename TensorProductComplex<Dimension>::template Space<K>;
+    using Rule = FormQuadrature<Dimension, typename Exec::memory_space>;
+    Mapping m_mapping;
+    std::array<Rule, Space::components> m_rules;
+
+    template <class Coordinates, QuadratureConcept LineRule, std::size_t... C>
+    static std::array<Rule, Space::components> rules(
+            basis_function::TensorProductBasis<Dimension> const& basis,
+            std::array<Coordinates, Dimension> const& coordinates,
+            std::array<bool, Dimension> const& periodic,
+            LineRule const& line,
+            std::index_sequence<C...>)
+    {
+        return {Rule::dual(basis, coordinates, periodic, Space::mask(C), line)...};
+    }
+
+public:
+    template <class Coordinates, QuadratureConcept LineRule>
+    DualCellHodge(
+            Exec const& exec,
+            Mapping const& mapping,
+            basis_function::TensorProductBasis<Dimension> const& basis,
+            std::array<Coordinates, Dimension> const& coordinates,
+            std::array<bool, Dimension> const& periodic,
+            LineRule const& line)
+        : m_mapping(mapping)
+        , m_rules(
+                  rules(basis,
+                        coordinates,
+                        periodic,
+                        line,
+                        std::make_index_sequence<Space::components> {}))
+    {
+        for (auto const& rule : m_rules)
+            validate_mapping(exec, rule, mapping);
+    }
+    template <class Output, class Input>
+    void operator()(Exec const& exec, Output const& output, Input const& input) const
+    {
+        for (int c = 0; c < Space::components; ++c)
+            apply_mapped_hodge<K>(
+                    exec,
+                    m_rules[c],
+                    m_mapping,
+                    input,
+                    output,
+                    DualCellReduction<Space> {m_rules[c].grid().template space<K>(), c},
+                    c != 0);
+    }
+};
+
+namespace detail {
+template <class Law>
+struct IndexedLaw
+{
+    Law law;
+    template <class Point, class Value>
+    KOKKOS_FUNCTION auto operator()(int q, Point const&, Value const& value) const
+    {
+        return law(q, value);
+    }
+};
+} // namespace detail
+
 // Quadrature discrete Hodge. The pointwise law can be a continuous
 // Hodge star, a nonlinear material response, or its linearization.
 template <class Exec, class Quadrature, class Evaluator, class Input, class Law, class Reduce>
@@ -94,13 +281,14 @@ Kokkos::View<double**, typename Input::memory_space> quadrature_hodge(
 {
     Kokkos::View<double**, typename Input::memory_space>
             dual(Kokkos::view_alloc(exec, "dual cochain"), input.extent(0), 1);
-    Kokkos::parallel_for(
-            "discrete Hodge",
-            Kokkos::RangePolicy<Exec>(exec, 0, quadrature.size()),
-            KOKKOS_LAMBDA(int q) {
-                auto const point = quadrature.point(q);
-                reduce(evaluator, dual, point, law(q, evaluator(point, input)));
-            });
+    quadrature_hodge(
+            exec,
+            quadrature,
+            evaluator,
+            input,
+            detail::IndexedLaw<Law> {law},
+            reduce,
+            dual);
     return dual;
 }
 

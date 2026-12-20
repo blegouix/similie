@@ -13,6 +13,51 @@
 
 namespace sil::exterior {
 
+// The same oriented boundary supplies the forward action and its Euclidean transpose.
+template <int K, class Complex>
+struct Incidence
+{
+    Complex complex;
+
+    template <class Exec, class Output, class Input>
+    void operator()(Exec const& exec, Output const& output, Input const& input) const
+    {
+        auto const topology = complex;
+        int const rows = topology.template space<K + 1>().size();
+        if (input.data() == output.data() || input.size() != topology.template space<K>().size()
+            || output.size() != rows)
+            throw std::invalid_argument("Invalid incidence dimensions");
+        Kokkos::parallel_for(
+                "coboundary",
+                Kokkos::RangePolicy<Exec>(exec, 0, rows),
+                KOKKOS_LAMBDA(int row) {
+                    double sum = 0.;
+                    topology.template boundary<K>(row, [&](int col, double sign) {
+                        sum += sign * input(col);
+                    });
+                    output(row) = sum;
+                });
+    }
+    template <class Exec, class Output, class Input>
+    void adjoint(Exec const& exec, Output const& output, Input const& input) const
+    {
+        auto const topology = complex;
+        int const rows = topology.template space<K + 1>().size();
+        if (input.data() == output.data() || input.size() != rows
+            || output.size() != topology.template space<K>().size())
+            throw std::invalid_argument("Invalid transposed incidence dimensions");
+        Kokkos::deep_copy(exec, output, 0.);
+        Kokkos::parallel_for(
+                "transposed coboundary",
+                Kokkos::RangePolicy<Exec>(exec, 0, rows),
+                KOKKOS_LAMBDA(int row) {
+                    topology.template boundary<K>(row, [&](int col, double sign) {
+                        Kokkos::atomic_add(&output(col), sign * input(row));
+                    });
+                });
+    }
+};
+
 // Store the four signed entries of each row of the edge-to-face
 // coboundary. The supplied Coboundary::value stencils own the signs.
 // Encoding a column as ±(index+1) reserves zero for a missing edge.

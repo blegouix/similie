@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "patch.hpp"
 
 namespace sil::basis_function {
@@ -42,6 +44,20 @@ struct FormBasisLine
     {
         return period ? value(i == 0 ? period - 1 : i - 1, true) - value(i, true) : derivative[i];
     }
+    // A nodal constant occupies the surrounding dual interval. The
+    // edge constant occupies the primal interval. These traces do
+    // not commute with differentiation inside the cell.
+    static FormBasisLine constant(int i, double dx, bool upper = false)
+    {
+        FormBasisLine l {};
+        l.first = i;
+        l.width = dx;
+        l.degree = 1;
+        l.nodal[upper] = 1.;
+        l.edge[0] = 1. / dx;
+        return l;
+    }
+
     static FormBasisLine evaluate(Span const& s, int i, double dx, double fraction)
     {
         FormBasisLine l {};
@@ -64,22 +80,129 @@ struct FormBasisLine
     }
 };
 
-// Tensor products use E in each direction spanned by the simplex and
-// N in the transverse directions. Components are cyclic in three dimensions.
+/** Tabulate a compatible nodal/edge pair at offsets in each logical cell.
+ * A periodic coordinate array includes its upper endpoint for computing
+ * widths. The complex identifies the endpoint degrees of freedom.
+ * \important This operator and documentation is fully AI-generated.
+ */
+template <class Space>
+class FormBasisTable
+{
+    Kokkos::View<FormBasisLine*, Space> m_lines;
+    // Keep the storage referenced by the global cardinal functions alive.
+    Kokkos::View<FourierWeight*, Space> m_kernel;
+    int m_points = 0;
+
+public:
+    FormBasisTable() = default;
+
+    template <class Coordinates>
+    FormBasisTable(
+            Reconstruction method,
+            Coordinates const& coordinates,
+            bool periodic,
+            std::span<double const> offsets,
+            std::vector<bool> const& cuts = {})
+        : m_points(offsets.size())
+    {
+        auto const h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), coordinates);
+        int const cells = h.extent_int(0) - 1;
+        if (cells < 1 || offsets.empty() || (!cuts.empty() && int(cuts.size()) != cells))
+            throw std::invalid_argument("Invalid basis table dimensions");
+        for (int i = 0; i < cells; ++i)
+            if (!(h(i + 1) > h(i)) || !std::isfinite(h(i + 1) - h(i)))
+                throw std::invalid_argument("Expected increasing logical coordinates");
+        bool const fourier = method == Reconstruction::Fourier;
+        std::vector<IndexedSpan> spans;
+        if (fourier) {
+            if (!periodic)
+                throw std::invalid_argument("Fourier factors require a periodic logical axis");
+            double const step = (h(cells) - h(0)) / cells;
+            for (int i = 0; i < cells; ++i)
+                if (std::abs(h(i + 1) - h(i) - step) > 1.e-10 * step)
+                    throw std::invalid_argument("Fourier factors require uniform logical spacing");
+            auto const weights = fourier_weights(cells, step, offsets);
+            m_kernel = decltype(m_kernel)("Fourier cardinal weights", weights.size());
+            auto mirror = Kokkos::create_mirror_view(m_kernel);
+            std::copy(weights.begin(), weights.end(), mirror.data());
+            Kokkos::deep_copy(m_kernel, mirror);
+        } else if (method != Reconstruction::Constant) {
+            spans = periodic ? periodic_spans(cells, degree(method), cuts)
+                             : uniform_spans(cells, degree(method), h, cuts);
+        }
+        m_lines = decltype(m_lines)("compatible basis", cells * m_points);
+        auto host = Kokkos::create_mirror_view(m_lines);
+        for (int i = 0; i < cells; ++i) {
+            double const dx = h(i + 1) - h(i);
+            for (int q = 0; q < m_points; ++q) {
+                FormBasisLine& line = host(m_points * i + q);
+                if (method == Reconstruction::Constant)
+                    line = FormBasisLine::constant(
+                            i,
+                            dx,
+                            offsets[q] > .5 || (offsets[q] == .5 && 2 * q >= m_points));
+                else if (fourier) {
+                    line = {};
+                    line.first = i;
+                    line.width = dx;
+                    line.period = cells;
+                    line.kernel = m_kernel.data() + q * cells;
+                } else
+                    line = FormBasisLine::evaluate(spans[i], i, dx, offsets[q]);
+            }
+        }
+        Kokkos::deep_copy(m_lines, host);
+    }
+
+    bool global() const
+    {
+        return m_kernel.data() != nullptr;
+    }
+
+    KOKKOS_FUNCTION FormBasisLine const& operator()(int cell, int sample) const
+    {
+        return m_lines(cell * m_points + sample);
+    }
+};
+
+// The mask selects edge factors in the oriented directions and nodal
+// factors transversely. Layout and identification of rows belong to the
+// complex. The innermost loop is the first coordinate in every dimension.
+template <int Dimension, class Lines, class Visit>
+KOKKOS_FUNCTION void for_each_form_weight(Lines const& lines, int mask, Visit const& visit)
+{
+    std::array<int, Dimension> local {};
+    for (;;) {
+        std::array<int, Dimension> index {};
+        double weight = 1.;
+        for (int d = 0; d < Dimension; ++d) {
+            auto const& line = *lines[d];
+            index[d] = line.first + local[d];
+            weight *= line.value(local[d], mask & (1 << d));
+        }
+        visit(index, local, weight);
+        int d = 0;
+        for (; d < Dimension; ++d) {
+            if (++local[d] < lines[d]->count(mask & (1 << d)))
+                break;
+            local[d] = 0;
+        }
+        if (d == Dimension)
+            break;
+    }
+}
+
+// Components on the collapsed structured grid use cyclic order.
 template <int Degree>
 KOKKOS_FUNCTION std::array<double, 3> form_weight(
         int axis,
         FormBasisLine const* const* line,
-        int const* local,
+        std::array<int, 3> const& local,
+        double value,
         bool prism)
 {
     static_assert(Degree == 1 || Degree == 2);
     std::array<double, 3> w {};
-    double value = 1.;
-    for (int d = 0; d < 3; ++d) {
-        bool const spans = Degree == 1 ? axis == d : axis != d;
-        value *= line[d]->value(local[d], spans);
-    }
     w[axis] = value;
     if (prism) {
         // Whitney traces on a collapsed radial cell. The angular edge

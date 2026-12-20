@@ -8,6 +8,44 @@
 
 namespace sil::exterior {
 
+// Tangent columns are derivatives of the physical position with respect
+// to the logical coordinates. A one-form transforms by the inverse transpose.
+struct MapSample2D
+{
+    using Vector = std::array<double, 2>;
+    std::array<Vector, 2> tangent {};
+
+    KOKKOS_FUNCTION double jacobian_determinant() const
+    {
+        return tangent[0][0] * tangent[1][1] - tangent[1][0] * tangent[0][1];
+    }
+    KOKKOS_FUNCTION Vector pushforward(Vector const& logical) const
+    {
+        double const det = jacobian_determinant();
+        return {(logical[0] * tangent[1][1] - logical[1] * tangent[0][1]) / det,
+                (logical[1] * tangent[0][0] - logical[0] * tangent[1][0]) / det};
+    }
+    template <int K, class Value>
+    KOKKOS_FUNCTION Value pairing(Value value) const
+    {
+        static_assert(K >= 0 && K <= 2);
+        double const measure = Kokkos::abs(jacobian_determinant());
+        if constexpr (K == 1) {
+            Vector const physical = pushforward(value);
+            value[0] = physical[0] * tangent[1][1] - physical[1] * tangent[1][0];
+            value[1] = physical[1] * tangent[0][0] - physical[0] * tangent[0][1];
+            if (jacobian_determinant() < 0.) {
+                value[0] = -value[0];
+                value[1] = -value[1];
+            }
+        } else if constexpr (K == 0)
+            value[0] *= measure;
+        else
+            value[0] /= measure;
+        return value;
+    }
+};
+
 // Columns of DF and its cofactor matrix. Two-forms use cyclic (yz,zx,xy) order.
 struct MapSample3D
 {
@@ -27,6 +65,35 @@ struct MapSample3D
                 cofactor[a][i] = b[(i + 1) % 3] * c[(i + 2) % 3] - b[(i + 2) % 3] * c[(i + 1) % 3];
             determinant += tangent[0][a] * cofactor[0][a];
         }
+    }
+
+    KOKKOS_FUNCTION double jacobian_determinant() const
+    {
+        return determinant;
+    }
+
+    // Convert ordered two-forms (xy,xz,yz) to the cyclic convention
+    // for the pullback. The change of basis is its own transpose.
+    template <int K, class Value>
+    KOKKOS_FUNCTION Value pairing(Value value) const
+    {
+        static_assert(K >= 0 && K <= 3);
+        if constexpr (K == 0)
+            value[0] *= Kokkos::abs(determinant);
+        else if constexpr (K == 3)
+            value[0] /= Kokkos::abs(determinant);
+        else {
+            if constexpr (K == 2)
+                value = Value {value[2], -value[1], value[0]};
+            Field const physical = pushforward<K>(value);
+            value = pullback<3 - K>(physical);
+            if (determinant < 0.)
+                for (double& component : value)
+                    component = -component;
+            if constexpr (K == 2)
+                value = Value {value[2], -value[1], value[0]};
+        }
+        return value;
     }
 
     KOKKOS_FUNCTION double inverse_jacobian(int logical, int physical) const

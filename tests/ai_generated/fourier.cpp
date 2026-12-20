@@ -7,6 +7,7 @@
 #include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
 #include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
 #include <similie/exterior/reduction_and_reconstruction/mapped_vertex_derivative.hpp>
+#include <similie/feec/fourier_mass.hpp>
 #include <similie/feec/mapped_periodic_hodge.hpp>
 #include <similie/tensor/metric.hpp>
 #include <similie/tensor/tensor_indices/character.hpp>
@@ -449,6 +450,17 @@ void check_plane()
     using namespace sil::exterior;
     ddc::host_for_each(nodes.spectrum, [&](Basis::Mode k) {
         double const kx = nodes.angle(k, 0) / .25, ky = nodes.angle(k, 1) / .5;
+        double gram = 0.;
+        for (int d = 0; d < nodes.dimension; ++d) {
+            auto edge = nodes;
+            edge.integrated[d] = true;
+            double const diff = 2. * std::sin(.5 * nodes.angle(k, d));
+            gram += diff * diff * sil::feec::fourier_mass(edge, k);
+        }
+        EXPECT_NEAR(
+                fourier_laplacian_symbol(nodes, k, Formulation::FEEC),
+                gram / sil::feec::fourier_mass(nodes, k),
+                1.e-11);
         for (auto formulation : {Formulation::StrongFormulation, Formulation::FEEC})
             EXPECT_NEAR(fourier_laplacian_symbol(nodes, k, formulation), kx * kx + ky * ky, 1.e-11);
     });
