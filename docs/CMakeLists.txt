@@ -79,6 +79,7 @@ doxygen_add_docs(doc
     "${CMAKE_CURRENT_SOURCE_DIR}/examples.md"
     "${CMAKE_CURRENT_SOURCE_DIR}/tensor_module.md"
     "${CMAKE_CURRENT_SOURCE_DIR}/exterior_module.md"
+    "${CMAKE_CURRENT_SOURCE_DIR}/basis_function_module.md"
     "${CMAKE_CURRENT_SOURCE_DIR}/domain_decomposition.md"
     "${CMAKE_CURRENT_SOURCE_DIR}/physics_module.md"
     "${CMAKE_CURRENT_SOURCE_DIR}/examples/scalar_laplacian.md"

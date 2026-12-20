@@ -65,7 +65,15 @@ TEST(Elasticity, ReconstructedGradientAndVirtualWork)
     Equations const equations {
             similie::physics::elasticity::LinearElasticityHamiltonian<>(200.0, 0.3)};
     elasticity::detail::ElasticityOperator2D<Memory, Equations> const
-            op(2, 2, x, y, equations, active, clamped);
+            op(2,
+               2,
+               x,
+               y,
+               equations,
+               active,
+               clamped,
+               sil::basis_function::Reconstruction::Lagrange1,
+               sil::exterior::Formulation::FEEC);
     auto const data = elasticity::detail::assemble_matrix_data(op);
     std::array<std::array<double, 8>, 8> matrix {};
     for (auto const& entry : data.nonzeros)
@@ -181,7 +189,7 @@ TEST(Elasticity, FluxBalanceAndBackendAgreement)
     EXPECT_NEAR(rh(2 * 4 + 1, 0), 0.0, 1e-11);
 }
 
-TEST(Elasticity, ReconstructedEnergyConvergesUnderRefinement)
+TEST(Elasticity, GaussQuadratureIntegratesBilinearDisplacementEnergy)
 {
     using Memory = Kokkos::DefaultExecutionSpace::memory_space;
     using Equations = similie::physics::HamiltonEquations<
@@ -193,7 +201,6 @@ TEST(Elasticity, ReconstructedEnergyConvergesUnderRefinement)
     double const exact = (elasticity::detail::linear_elasticity_stress(equations, {.xx = 1.0}).xx
                           + elasticity::detail::linear_elasticity_stress(equations, {.xy = 0.5}).xy)
                          / 3.0;
-    double previous_error = 0.0;
     for (int cells : {2, 4}) {
         int const n = cells + 1;
         Kokkos::View<double*, Memory> x("x", n * n), y("y", n * n);
@@ -209,18 +216,39 @@ TEST(Elasticity, ReconstructedEnergyConvergesUnderRefinement)
         Kokkos::deep_copy(active, 1);
         Kokkos::deep_copy(clamped, 0);
         elasticity::detail::ElasticityOperator2D<Memory, Equations> const
-                op(n, n, x, y, equations, active, clamped);
+                op(n,
+                   n,
+                   x,
+                   y,
+                   equations,
+                   active,
+                   clamped,
+                   sil::basis_function::Reconstruction::Lagrange1,
+                   sil::exterior::Formulation::FEEC);
         auto const matrix = elasticity::detail::assemble_matrix_data(op);
         double work = 0.0;
         for (auto const& entry : matrix.nonzeros)
             if (entry.row % 2 == 0 && entry.column % 2 == 0)
                 work += x_host(entry.row / 2) * y_host(entry.row / 2) * entry.value
                         * x_host(entry.column / 2) * y_host(entry.column / 2);
-        double const error = std::abs(work - exact);
-        EXPECT_GT(work, 0.0);
-        if (previous_error > 0.0)
-            EXPECT_NEAR(error, previous_error / 4.0, 1e-10);
-        previous_error = error;
+        EXPECT_NEAR(work, exact, 1.e-10);
+        elasticity::detail::ElasticityOperator2D<Memory, Equations> const quadratic(
+                n,
+                n,
+                x,
+                y,
+                equations,
+                active,
+                clamped,
+                sil::basis_function::Reconstruction::Lagrange2,
+                sil::exterior::Formulation::FEEC);
+        double quadratic_work = 0.;
+        auto const higher = elasticity::detail::assemble_matrix_data(quadratic);
+        for (auto const& entry : higher.nonzeros)
+            if (entry.row % 2 == 0 && entry.column % 2 == 0)
+                quadratic_work += x_host(entry.row / 2) * y_host(entry.row / 2) * entry.value
+                                  * x_host(entry.column / 2) * y_host(entry.column / 2);
+        EXPECT_NEAR(quadratic_work, exact, 1.e-10);
     }
 }
 

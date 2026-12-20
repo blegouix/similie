@@ -291,7 +291,7 @@ jobs:
             export PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:${PATH}"
             git config --global --add safe.directory "*"
             nvidia-smi
-            ctest --output-on-failure
+            SIMILIE_REQUIRE_CONVERGENCE=1 ctest --output-on-failure
           '
 
   tests-omp-debug:
@@ -327,7 +327,7 @@ jobs:
             set -euo pipefail
             mkdir -p "${HOME}"
             git config --global --add safe.directory "*"
-            ctest --output-on-failure
+            SIMILIE_REQUIRE_CONVERGENCE=1 ctest --output-on-failure
           '
 
   example-2d_laplacian:

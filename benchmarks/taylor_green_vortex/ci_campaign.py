@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import h5py
@@ -21,7 +22,12 @@ import numpy as np
 from post_process import process
 from nsys_report import profile_command, summarize_profile
 
-MESH_SIZES = (64, 128)
+
+def basis_suite(basis, reference=False):
+    order = {"constant": 1, "lagrange": 2, "splines": 3, "fourier": 1}[basis]
+    return order, (64,) if reference and basis != "constant" else (64, 128)
+
+
 PERFORMANCE_STEPS = 5
 STRATEGY_RTOL = 1e-7
 STRATEGY_ATOL = 1e-9
@@ -65,6 +71,71 @@ STRATEGIES = (
         "--diagonal-reconstruction",
     ),
 )
+# CI uses the default FEEC strategy. The standalone strategy suite also
+# supports diagonal transfers.
+FEEC_STRATEGIES = ((), ("--diagonal-reduction", "--diagonal-reconstruction"))
+VARIANTS = tuple(
+    (basis, formulation)
+    for basis in ("constant", "lagrange", "splines", "fourier")
+    for formulation in ("strong-formulation", "feec")
+    if (basis, formulation) != ("constant", "feec")
+)
+
+
+@dataclass(frozen=True)
+class Case:
+    basis: str
+    formulation: str
+    n: int
+    strategy: int
+    reference: bool = False
+
+    @property
+    def order(self):
+        return basis_suite(self.basis)[0]
+
+    @property
+    def variant(self):
+        return f"{self.basis}-{self.order}-{self.formulation}"
+
+    @property
+    def flags(self):
+        strategies = FEEC_STRATEGIES if self.formulation == "feec" else STRATEGIES
+        return strategies[self.strategy]
+
+    @property
+    def label(self):
+        return "+".join(self.flags) or "default"
+
+    @property
+    def nvtx(self):
+        return f"TaylorGreen/N={self.n}/{self.variant}+{self.label}"
+
+    @property
+    def relative(self):
+        subdir = "" if self.reference else f"strategy-{self.strategy + 1}/"
+        return f"{self.variant}/{subdir}N{self.n}"
+
+    def benchmark_name(self, configuration):
+        suffix = "/iterations:1/repeats:1" if self.reference else ""
+        return (
+            f"TaylorGreen/{configuration}/N{self.n}/{self.variant}/{self.label}{suffix}"
+        )
+
+
+def suite_cases(reference=False):
+    for basis, formulation in VARIANTS:
+        feec = formulation == "feec"
+        strategies = (
+            (0 if feec else 3,)
+            if reference or basis != "constant"
+            else range(len(STRATEGIES))
+        )
+        for strategy in strategies:
+            for n in basis_suite(basis, reference)[1]:
+                yield Case(basis, formulation, n, strategy, reference)
+
+
 REFERENCE_URL = "https://cfd.ku.edu/hiocfd/data.tgz"
 REFERENCE_FILE = "spectral_Re1600_512.gdiag"
 REFERENCE_SLICE = "wn_slice_x0_08000.out"
@@ -125,6 +196,33 @@ def execute(command, directory, environment=None, timeout=None, stream_output=Tr
             )
 
 
+def initial_energy(n, basis, order, formulation="strong-formulation"):
+    # The initial potential is a product of first harmonics. Its face
+    # projection has two integrated directions and velocity has one.
+    a = np.pi / n
+    c = np.cos(2 * a)
+    projection = np.cos(a)
+    # The potential contributes one edge/nodal ratio via the
+    # codifferential. The energy pairing contributes edge * nodal**2,
+    # leaving just the cube of the one-dimensional edge factor.
+    edge = 1.0
+    if basis == "fourier":
+        projection = np.sinc(1 / n)
+        edge = 1 / projection ** (2 if formulation == "feec" else 1)
+    elif basis == "lagrange" and order == 2:
+        projection *= (7 - c) / 6
+        if formulation == "feec":
+            edge = (7 - c) / 6
+    elif basis == "splines" and order == 3:
+        projection *= (5 + c) / (2 * (2 + c))
+        if formulation == "feec":
+            edge = (66 + 52 * c + 2 * np.cos(4 * a)) / (120 * ((2 + c) / 3) ** 2)
+        else:
+            edge = 0.75 * (3 + c) / (2 + c)
+    amplitude = np.sinc(1 / n) * projection**2
+    return 0.125 * amplitude**2 * edge**3
+
+
 def validate_trajectory(path, configuration, n, reference=False):
     record = json.loads(path.read_text())
     if record["configuration"] != configuration or record["N"] != n:
@@ -169,12 +267,17 @@ def validate_trajectory(path, configuration, n, reference=False):
                 monitors[:, 11:13] <= 0
             ):
                 raise ValueError(f"Invalid final time, density, or pressure: {hdf}")
-            initial_energy = (
-                0.125 * np.sinc(1 / n) ** 2 * np.cos(np.pi / n) ** 4
+            expected_energy = (
+                initial_energy(
+                    n,
+                    record.get("basis", "constant"),
+                    record.get("order", 1),
+                    record.get("formulation", "strong-formulation"),
+                )
                 if configuration.startswith("incompressible")
                 else 0.125
             )
-            if abs(monitors[0, 1] - initial_energy) > 1e-10:
+            if abs(monitors[0, 1] - expected_energy) > 1e-10:
                 raise ValueError(
                     f"Incorrect initial Taylor-Green kinetic energy: {hdf}"
                 )
@@ -423,6 +526,7 @@ def validate_reference_comparisons(
     history_tolerance=REFERENCE_HISTORY_TOLERANCE,
     slice_tolerance=REFERENCE_SLICE_TOLERANCE,
     energy_tolerance=REFERENCE_ENERGY_TOLERANCE,
+    sizes=(64, 128),
 ):
     """Require bounded reference errors and improving HD history resolution.
 
@@ -434,10 +538,10 @@ def validate_reference_comparisons(
         if not np.isfinite(tolerance) or tolerance <= 0:
             raise ValueError("Reference tolerances must be finite and positive")
     observables = ("kinetic_energy", "dissipation", "enstrophy", "vorticity_norm_t8")
-    if set(comparisons) != {f"N{n}" for n in MESH_SIZES}:
+    if set(comparisons) != {f"N{n}" for n in sizes}:
         raise ValueError("Missing reference comparison resolution")
     failures = []
-    for n in MESH_SIZES:
+    for n in sizes:
         metrics = comparisons[f"N{n}"]
         if set(metrics) != set(observables):
             raise ValueError(f"Incomplete reference comparisons at N={n}")
@@ -459,9 +563,9 @@ def validate_reference_comparisons(
                 failures.append(
                     f"N={n} {name}: relative L2 error {error:g}, limit {limit:g}"
                 )
-    for name in observables[:3]:
-        coarse = comparisons[f"N{MESH_SIZES[0]}"][name]["relative_l2_error"]
-        fine = comparisons[f"N{MESH_SIZES[1]}"][name]["relative_l2_error"]
+    for name in observables[:3] if len(sizes) == 2 else ():
+        coarse = comparisons[f"N{sizes[0]}"][name]["relative_l2_error"]
+        fine = comparisons[f"N{sizes[1]}"][name]["relative_l2_error"]
         if fine > max(1.1 * coarse, 0.005):
             failures.append(
                 f"{name}: reference error worsens with refinement ({coarse:g} -> {fine:g})"
@@ -473,7 +577,7 @@ def validate_reference_comparisons(
 
 
 def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
-    """Compare against periodic cell averages centered at the simulation nodes."""
+    """Compare pointwise norms at common nodes, retaining the historical cell-average diagnostic."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -500,9 +604,24 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
             raise ValueError(
                 "Expected exactly one t=8 snapshot for vorticity comparison"
             )
-        simulation = np.linalg.norm(snapshots[0]["vorticity"][0], axis=-1)
+        field = snapshots[0]["vorticity"]
+        simulation = np.linalg.norm(field[0], axis=-1)
         position = data["position"][0]
-    n = simulation.shape[0]
+        # C3.5 specifies the periodic face. Also check the plane suggested
+        # by the x0 filename, without choosing a plane from the measured error.
+        # Taylor–Green is invariant under (x,y) -> (x+pi,y+pi), so confusing
+        # these planes puts structures half a period apart in y.
+        center = None
+        n = simulation.shape[0]
+        if n % 2 == 0 and field.shape == (n, n, n, 3):
+            midpoint = data["position"][n // 2]
+            if not np.allclose(midpoint[..., 0], 0, atol=1e-12) or not np.allclose(
+                midpoint[..., 1:], position[..., 1:], rtol=0, atol=1e-12
+            ):
+                raise ValueError("Invalid x/L=0 vorticity plane coordinates")
+            center = np.linalg.norm(field[n // 2], axis=-1)
+            if not np.isfinite(center).all():
+                raise ValueError("Nonfinite x/L=0 vorticity")
     coordinates = -np.pi + np.arange(n) * (2 * np.pi / n)
     if (
         simulation.shape != (n, n)
@@ -529,13 +648,23 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
             weight = min(0.5, stride / 2 - offset) - max(-0.5, -stride / 2 - offset)
             averaged += weight * np.roll(filtered, offset, axis=axis)
         filtered = averaged / stride
-    expected = filtered[::stride, ::stride]
+    cell_average = filtered[::stride, ::stride]
+    # The workshop reader and the exported vertex fields both sample
+    # [-pi, pi) at integer grid indices. Match those coordinates exactly.
+    expected = reference[::stride, ::stride]
     difference = simulation - expected
     metrics = {
         "source": REFERENCE_URL,
         "file": REFERENCE_SLICE,
         "time": 8,
         "plane": "x/L=-pi",
+        "reference_sampling": "coincident periodic nodes",
+        "cell_average_relative_l2_error": float(
+            np.linalg.norm(simulation - cell_average) / np.linalg.norm(cell_average)
+        ),
+        "cell_average_max_absolute_error": float(
+            np.max(np.abs(simulation - cell_average))
+        ),
         "reference_filter": {
             "method": "periodic centered cell average (piecewise bilinear reference)",
             "width": float(2 * np.pi / n),
@@ -550,8 +679,16 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
         "max_absolute_error": float(np.max(np.abs(difference))),
         "rms_absolute_error": float(np.sqrt(np.mean(difference**2))),
     }
+    if center is not None:
+        metrics["center_plane"] = {
+            "plane": "x/L=0",
+            "relative_l2_error": float(
+                np.linalg.norm(center - expected) / np.linalg.norm(expected)
+            ),
+            "max_absolute_error": float(np.max(np.abs(center - expected))),
+        }
     if tolerance is not None:
-        metrics["passed"] = metrics["relative_l2_error"] <= tolerance
+        metrics["passed"] = metrics["relative_l2_error"] < tolerance
     np.savetxt(
         hdf.with_suffix(".vorticity-comparison.csv"),
         np.column_stack(
@@ -561,10 +698,13 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
                 simulation.ravel(),
                 expected.ravel(),
                 difference.ravel(),
+                cell_average.ravel(),
+                *([center.ravel()] if center is not None else []),
             )
         ),
         delimiter=",",
-        header="y,z,simulation_vorticity_norm,filtered_reference_vorticity_norm,error",
+        header="y,z,simulation_vorticity_norm,reference_vorticity_norm,error,filtered_reference_vorticity_norm"
+        + (",center_plane_vorticity_norm" if center is not None else ""),
         comments="",
     )
     hdf.with_suffix(".vorticity-comparison.json").write_text(
@@ -573,7 +713,7 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
     figure, axes = plt.subplots(1, 3, figsize=(15, 4), constrained_layout=True)
     maximum = max(float(expected.max()), float(simulation.max()))
     for axis, grid, norm, label in (
-        (axes[0], coordinates, expected, f"UCL 512³, cell-filtered to N={n}"),
+        (axes[0], coordinates, expected, f"UCL 512³, sampled at N={n}"),
         (axes[1], coordinates, simulation, f"SimiLie N={n}"),
     ):
         image = axis.pcolormesh(
@@ -606,7 +746,7 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
     figure.savefig(hdf.with_suffix(".vorticity-comparison.png"), dpi=160)
     plt.close(figure)
     print(
-        f"Vorticity slice comparison {hdf.stem}: relative_L2_error={metrics['relative_l2_error']:.6g}, max_absolute_error={metrics['max_absolute_error']:.6g}"
+        f"Vorticity slice comparison {hdf.stem}: relative_L2_error={metrics['relative_l2_error']:.6g}, historical_cell_average_L2_error={metrics['cell_average_relative_l2_error']:.6g}, max_absolute_error={metrics['max_absolute_error']:.6g}"
     )
     return metrics
 
@@ -618,7 +758,7 @@ def write_report(output, phase, entries, error=None):
         lines.extend(
             (
                 "",
-                f"Final fluid/field states and final times are compared with the default strategy using rtol={STRATEGY_RTOL:g}, atol={STRATEGY_ATOL:g}. Monitoring can be enabled separately for validation.",
+                f"For the constant basis, final fluid/field states and final times are compared with the default strategy using rtol={STRATEGY_RTOL:g}, atol={STRATEGY_ATOL:g}. Other bases use the validation strategy for each formulation.",
             )
         )
         comparison_path = output / "strategy-comparison.json"
@@ -633,18 +773,37 @@ def write_report(output, phase, entries, error=None):
             )
             lines.extend(
                 (
-                    "| N | Strategy | Dataset | Max absolute error | Relative L2 error | Result |",
-                    "| ---: | ---: | --- | ---: | ---: | --- |",
+                    "| Basis and formulation | N | Strategy | Dataset | Max absolute error | Relative L2 error | Result |",
+                    "| --- | ---: | ---: | --- | ---: | ---: | --- |",
                 )
             )
             for case, datasets in comparisons.items():
-                strategy = int(case.split("/")[0].split("-")[-1])
+                variant, strategy_name, _ = case.split("/")
+                strategy = int(strategy_name.split("-")[-1])
                 n = int(case.rsplit("N", 1)[-1])
                 for name, metric in datasets.items():
                     lines.append(
-                        f"| {n} | {strategy} | {name} | {metric['max_absolute_error']:.6e} | {metric['relative_l2_error']:.6e} | {'PASS' if metric['passed'] else 'FAIL'} |"
+                        f"| {variant} | {n} | {strategy} | {name} | {metric['max_absolute_error']:.6e} | {metric['relative_l2_error']:.6e} | {'PASS' if metric['passed'] else 'FAIL'} |"
                     )
     if phase == "validation":
+        timed = [entry for entry in entries if "wall_seconds" in entry]
+        if timed:
+            lines.extend(
+                (
+                    "### Trajectory timings",
+                    "",
+                    "Wall time includes setup and all snapshots. Monitoring evaluates the first Runge–Kutta stage reused by the next step.",
+                    "",
+                    "| Basis | Formulation | N | Steps | Solver (s) | Monitoring (s) | Export (s) | Wall (s) |",
+                    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+                )
+            )
+            for entry in timed:
+                lines.append(
+                    f"| {entry['basis']} {entry['order']} | {entry['formulation']} | {entry['N']} | {entry['steps']} | "
+                    f"{entry['solver_seconds']:.2f} | {entry['monitor_seconds']:.2f} | {entry['export_seconds']:.2f} | {entry['wall_seconds']:.2f} |"
+                )
+            lines.append("")
         gate_path = output / "reference-validation.json"
         if gate_path.exists():
             gate = json.loads(gate_path.read_text())
@@ -659,20 +818,29 @@ def write_report(output, phase, entries, error=None):
         lines.extend(
             (
                 "",
-                "| N | Reference observable | Relative L2 error | Max absolute error |",
-                "| ---: | --- | ---: | ---: |",
+                "| Basis and formulation | N | Reference observable | Relative L2 error | Max absolute error |",
+                "| --- | ---: | --- | ---: | ---: |",
             )
         )
-        for path in sorted(output.glob("N*/*.reference-comparison.json")):
+        for path in sorted(output.glob("*/N*/*.reference-comparison.json")):
             for name, metric in json.loads(path.read_text()).items():
                 lines.append(
-                    f"| {path.parent.name[1:]} | {name} | {metric['relative_l2_error']:.3%} | {metric['max_absolute_error']:.6g} |"
+                    f"| {path.parent.parent.name} | {path.parent.name[1:]} | {name} | {metric['relative_l2_error']:.3%} | {metric['max_absolute_error']:.6g} |"
                 )
-        for path in sorted(output.glob("N*/*.vorticity-comparison.json")):
+        for path in sorted(output.glob("*/N*/*.vorticity-comparison.json")):
             metric = json.loads(path.read_text())
             lines.append(
-                f"| {path.parent.name[1:]} | vorticity norm at t=8, x/L=-pi | {metric['relative_l2_error']:.3%} | {metric['max_absolute_error']:.6g} |"
+                f"| {path.parent.parent.name} | {path.parent.name[1:]} | nodal vorticity norm at t=8, x/L=-pi | {metric['relative_l2_error']:.3%} | {metric['max_absolute_error']:.6g} |"
             )
+            if "center_plane" in metric:
+                center = metric["center_plane"]
+                lines.append(
+                    f"| {path.parent.parent.name} | {path.parent.name[1:]} | nodal vorticity norm at t=8, x/L=0 (diagnostic only) | {center['relative_l2_error']:.3%} | {center['max_absolute_error']:.6g} |"
+                )
+            if "cell_average_relative_l2_error" in metric:
+                lines.append(
+                    f"| {path.parent.parent.name} | {path.parent.name[1:]} | vorticity vs cell-averaged reference (historical, diagnostic only) | {metric['cell_average_relative_l2_error']:.3%} | {metric['cell_average_max_absolute_error']:.6g} |"
+                )
     if error:
         lines.extend(("", f"**FAILED:** {error}"))
     (output / "report.md").write_text("\n".join(lines) + "\n")
@@ -692,36 +860,35 @@ def profile_performance(command, directory, configuration):
     rows = []
     header_printed = False
     pending_profiles = []
-    for strategy, flags in enumerate(STRATEGIES, 1):
-        for n in MESH_SIZES:
-            name = f"TaylorGreen/{configuration}/N{n}/{'+'.join(flags) or 'default'}"
-            case = f"TaylorGreen/N={n}/{'+'.join(flags) or 'default'}"
-            capture = directory / "nsys" / f"strategy-{strategy}" / f"N{n}"
-            # Google Benchmark uses POSIX extended regex: \- is invalid
-            # outside brackets, while Python re.escape also escapes hyphens.
-            pattern = re.escape(name).replace(r"\-", "-")
-            profiled, environment = profile_command(
-                [
-                    *command,
-                    "--benchmark_color=true",
-                    f"--benchmark_filter=^{pattern}(/|$)",
-                ],
-                capture,
-            )
-            execute(profiled, capture, environment, stream_output=False)
-            for line in (capture / "run.log").read_text().splitlines():
-                plain_line = re.sub(r"\x1b\[[0-9;]*m", "", line)
-                if plain_line.startswith("Benchmark ") and not header_printed:
-                    print(line)
-                    print("-" * len(plain_line))
-                    header_printed = True
-                elif plain_line.startswith("TaylorGreen/"):
-                    print(line, flush=True)
-            current = json.loads((directory / "benchmark.json").read_text())
-            if benchmark is None:
-                benchmark = current
-            rows.extend(current["benchmarks"])
-            pending_profiles.append((capture, case))
+    for spec in suite_cases():
+        name = spec.benchmark_name(configuration)
+        case = spec.nvtx
+        capture = directory / "nsys" / spec.relative
+        # Google Benchmark uses POSIX extended regex: \- is invalid
+        # outside brackets, while Python re.escape also escapes hyphens.
+        pattern = re.escape(name).replace(r"\-", "-")
+        profiled, environment = profile_command(
+            [
+                *command,
+                "--benchmark_color=true",
+                f"--benchmark_filter=^{pattern}(/|$)",
+            ],
+            capture,
+        )
+        execute(profiled, capture, environment, stream_output=False)
+        for line in (capture / "run.log").read_text().splitlines():
+            plain_line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            if plain_line.startswith("Benchmark ") and not header_printed:
+                print(line)
+                print("-" * len(plain_line))
+                header_printed = True
+            elif plain_line.startswith("TaylorGreen/"):
+                print(line, flush=True)
+        current = json.loads((directory / "benchmark.json").read_text())
+        if benchmark is None:
+            benchmark = current
+        rows.extend(current["benchmarks"])
+        pending_profiles.append((capture, case))
     for capture, case in pending_profiles:
         print(f"Summarizing Nsight Systems timeline: {case}", flush=True)
         timings["cases"].update(
@@ -762,13 +929,13 @@ def campaign(
         f"--{fluid}",
         f"--{transport}",
         f"--{coupling}",
+        "--ci-suite",
         f"--output-dir={directory}",
         f"--benchmark_out={directory / 'benchmark.json'}",
         "--benchmark_out_format=json",
     ]
     if phase == "performance":
         command += [
-            "--strategy-suite",
             "--no-snapshots",
             f"--benchmark_min_time={PERFORMANCE_STEPS}x",
             "--benchmark_repetitions=1",
@@ -795,26 +962,15 @@ def campaign(
             for row in benchmark["benchmarks"]
             if row.get("run_type", "iteration") == "iteration"
         ]
-        if len(rows) != (
-            len(STRATEGIES) * len(MESH_SIZES)
-            if phase == "performance"
-            else len(MESH_SIZES)
-        ) or any(row.get("error_occurred") or row.get("skipped") for row in rows):
+        expected_names = {
+            spec.benchmark_name(configuration): spec
+            for spec in suite_cases(phase == "validation")
+        }
+        if len(rows) != len(expected_names) or any(
+            row.get("error_occurred") or row.get("skipped") for row in rows
+        ):
             raise ValueError("Incomplete Google Benchmark suite")
         benchmark_rows = {}
-        expected_cases = [
-            (strategy, n)
-            for strategy in (range(len(STRATEGIES)) if phase == "performance" else (3,))
-            for n in MESH_SIZES
-        ]
-        expected_names = {
-            f"TaylorGreen/{configuration}/N{n}/{'+'.join(STRATEGIES[strategy]) or 'default'}"
-            + ("/iterations:1/repeats:1" if phase == "validation" else ""): (
-                strategy,
-                n,
-            )
-            for strategy, n in expected_cases
-        }
         for row in rows:
             key = expected_names.get(row.get("run_name"))
             if key is None or key in benchmark_rows:
@@ -836,42 +992,38 @@ def campaign(
             )
         files = {}
         records = {}
-        for strategy in range(len(STRATEGIES)) if phase == "performance" else (3,):
-            for n in MESH_SIZES:
-                case = (
-                    directory / f"strategy-{strategy + 1}" / f"N{n}"
-                    if phase == "performance"
-                    else directory / f"N{n}"
-                )
-                trajectories = sorted(case.glob("*.performance.json"))
-                if len(trajectories) != 1:
-                    raise ValueError(f"Expected one trajectory in {case}")
-                record, hdf = validate_trajectory(
-                    trajectories[0], configuration, n, phase == "validation"
-                )
-                if record["strategy"] != strategy or record["flags"] != (
-                    "+".join(STRATEGIES[strategy]) or "default"
-                ):
-                    raise ValueError(f"Incorrect operator strategy in {case}")
-                entries.append(record)
-                row = benchmark_rows[strategy, n]
-                record["repeats"] = int(row.get("repeats", row["repetitions"]))
-                record["benchmark_iterations"] = int(row["iterations"])
-                if "setup_seconds" in row:
-                    record["setup_seconds"] = float(row["setup_seconds"])
-                files[strategy, n] = hdf
-                records[strategy, n] = record
+        for spec, row in benchmark_rows.items():
+            case = directory / spec.relative
+            trajectories = sorted(case.glob("*.performance.json"))
+            if len(trajectories) != 1:
+                raise ValueError(f"Expected one trajectory in {case}")
+            record, hdf = validate_trajectory(
+                trajectories[0], configuration, spec.n, spec.reference
+            )
+            if (
+                record.get("basis", "constant"),
+                record.get("order", 1),
+                record.get("formulation", "strong-formulation"),
+            ) != (spec.basis, spec.order, spec.formulation):
+                raise ValueError(f"Incorrect basis, order or formulation in {case}")
+            if record["strategy"] != spec.strategy or record["flags"] != spec.label:
+                raise ValueError(f"Incorrect operator strategy in {case}")
+            entries.append(record)
+            record["repeats"] = int(row.get("repeats", row["repetitions"]))
+            record["benchmark_iterations"] = int(row["iterations"])
+            if "setup_seconds" in row:
+                record["setup_seconds"] = float(row["setup_seconds"])
+            files[spec] = hdf
+            records[spec] = record
         if phase == "performance":
-            comparisons = {
-                f"strategy-{strategy + 1}/N{n}": compare_strategies(
-                    files[0, n],
-                    files[strategy, n],
-                    records[0, n],
-                    records[strategy, n],
+            comparisons = {}
+            for spec, hdf in files.items():
+                if spec.basis != "constant" or spec.strategy == 0:
+                    continue
+                default = replace(spec, strategy=0)
+                comparisons[spec.relative] = compare_strategies(
+                    files[default], hdf, records[default], records[spec]
                 )
-                for strategy in range(1, len(STRATEGIES))
-                for n in MESH_SIZES
-            }
             equivalence_passed = all(
                 result["passed"]
                 for comparison in comparisons.values()
@@ -895,22 +1047,23 @@ def campaign(
                 )
         else:
             comparisons = {}
-            for n in MESH_SIZES:
-                hdf = files[3, n]
+            for spec, hdf in files.items():
+                n = spec.n
+                metrics = comparisons.setdefault(spec.variant, {})
                 process(hdf, plots=True)
-                comparisons[f"N{n}"] = compare_reference(
+                metrics[f"N{n}"] = compare_reference(
                     hdf,
                     reference,
                     reference_relative_tolerance,
                     reference_energy_relative_tolerance,
                 )
-                comparisons[f"N{n}"]["vorticity_norm_t8"] = compare_vorticity_slice(
+                metrics[f"N{n}"]["vorticity_norm_t8"] = compare_vorticity_slice(
                     hdf,
                     directory / "reference-data",
                     reference_slice_relative_tolerance,
                 )
                 print(
-                    f"Trajectory checks N={n}: PASS (mass, positivity, reconstruction and incompressibility where applicable)"
+                    f"Trajectory checks {spec.variant} N={n}: PASS (mass, positivity, reconstruction and incompressibility where applicable)"
                 )
             gate = {
                 "fluid": fluid,
@@ -920,12 +1073,21 @@ def campaign(
                 "passed": False,
             }
             try:
-                validate_reference_comparisons(
-                    comparisons,
-                    reference_relative_tolerance,
-                    reference_slice_relative_tolerance,
-                    reference_energy_relative_tolerance,
-                )
+                failures = []
+                variants = {spec.variant: spec.basis for spec in files}
+                for variant, basis in variants.items():
+                    try:
+                        validate_reference_comparisons(
+                            comparisons[variant],
+                            reference_relative_tolerance,
+                            reference_slice_relative_tolerance,
+                            reference_energy_relative_tolerance,
+                            sizes=basis_suite(basis, reference=True)[1],
+                        )
+                    except ReferenceValidationError as error:
+                        failures.append(f"{variant}: {error}")
+                if failures:
+                    raise ReferenceValidationError("\n".join(failures))
                 gate["passed"] = True
             finally:
                 (directory / "reference-comparison.json").write_text(

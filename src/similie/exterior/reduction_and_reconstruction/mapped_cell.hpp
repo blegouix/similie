@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: 2026 Baptiste Legouix
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// AI-GENERATED
+
+#pragma once
+
+#include <similie/exterior/form.hpp>
+
+namespace sil::exterior {
+
+// Columns of DF and its cofactor matrix. Two-forms use cyclic (yz,zx,xy) order.
+struct MapSample3D
+{
+    using Vector = std::array<double, 3>;
+    using Field = Form<Vector>;
+    Vector position {};
+    std::array<Vector, 3> tangent {}, cofactor {};
+    double determinant = 0.;
+
+    KOKKOS_FUNCTION void finish()
+    {
+        determinant = 0.;
+        for (int a = 0; a < 3; ++a) {
+            auto const& b = tangent[(a + 1) % 3];
+            auto const& c = tangent[(a + 2) % 3];
+            for (int i = 0; i < 3; ++i)
+                cofactor[a][i] = b[(i + 1) % 3] * c[(i + 2) % 3] - b[(i + 2) % 3] * c[(i + 1) % 3];
+            determinant += tangent[0][a] * cofactor[0][a];
+        }
+    }
+
+    KOKKOS_FUNCTION double inverse_jacobian(int logical, int physical) const
+    {
+        return cofactor[logical][physical] / determinant;
+    }
+    KOKKOS_FUNCTION double metric(int a, int b) const
+    {
+        double g = 0.;
+        for (int i = 0; i < 3; ++i)
+            g += tangent[a][i] * tangent[b][i];
+        return g;
+    }
+
+    template <int Degree>
+    KOKKOS_FUNCTION Field pullback(Field const& physical) const
+    {
+        static_assert(Degree == 1 || Degree == 2);
+        Field result {};
+        auto const& columns = Degree == 1 ? tangent : cofactor;
+        for (int a = 0; a < 3; ++a)
+            for (int i = 0; i < 3; ++i)
+                result[a] += columns[a][i] * physical[i];
+        return result;
+    }
+
+    template <int Degree>
+    KOKKOS_FUNCTION Field pushforward(Field const& logical) const
+    {
+        static_assert(Degree == 1 || Degree == 2);
+        Field result {};
+
+        for (int a = 0; a < 3; ++a)
+            for (int i = 0; i < 3; ++i)
+                result[i] += (Degree == 1 ? inverse_jacobian(a, i) : tangent[a][i] / determinant)
+                             * logical[a];
+        return result;
+    }
+
+    template <int Degree>
+    KOKKOS_FUNCTION double pullback(double physical) const
+    {
+        static_assert(Degree == 0 || Degree == 3);
+        return Degree == 0 ? physical : physical * determinant;
+    }
+    template <int Degree>
+    KOKKOS_FUNCTION double pushforward(double logical) const
+    {
+        static_assert(Degree == 0 || Degree == 3);
+        return Degree == 0 ? logical : logical / determinant;
+    }
+};
+
+// Corner bits encode the local x, y and z indices. Coincident corners
+// are allowed on a collapsed face, never at interior quadrature points.
+struct MappedCell3D
+{
+    std::array<MapSample3D::Vector, 8> vertices;
+    KOKKOS_FUNCTION MapSample3D
+    operator()(MapSample3D::Vector const& u, MapSample3D::Vector const& widths) const
+    {
+        MapSample3D sample {};
+        for (int n = 0; n < 8; ++n) {
+            double w[3];
+            for (int d = 0; d < 3; ++d)
+                w[d] = n & (1 << d) ? u[d] : 1. - u[d];
+            for (int i = 0; i < 3; ++i) {
+                sample.position[i] += vertices[n][i] * w[0] * w[1] * w[2];
+                for (int d = 0; d < 3; ++d)
+                    sample.tangent[d][i] += vertices[n][i] * (n & (1 << d) ? 1. : -1.)
+                                            * w[(d + 1) % 3] * w[(d + 2) % 3] / widths[d];
+            }
+        }
+        sample.finish();
+        return sample;
+    }
+};
+
+// Finite-volume divergence on extruded cells. The cofactor at a face
+// centre is its oriented area vector. Shared faces use the same trace.
+template <class ReadTensor>
+std::array<double, 3> cylindrical_divergence(
+        MappedCell3D const& cell,
+        std::array<std::size_t, 3> index,
+        std::array<std::size_t, 3> const& shape,
+        ReadTensor const& tensor)
+{
+    std::array<double, 3> result {};
+    auto const& local = tensor(index);
+    double const volume = cell({.5, .5, .5}, {1., 1., 1.}).determinant;
+    for (int d = 0; d < 3; ++d)
+        for (int side = 0; side < 2; ++side) {
+            std::array<double, 3> u {.5, .5, .5};
+            u[d] = side;
+            auto const normal = cell(u, {1., 1., 1.}).cofactor[d];
+            auto neighbor = index;
+            if (d == 2)
+                neighbor[d] = (index[d] + shape[d] + 2 * side - 1) % shape[d];
+            else if (side ? index[d] + 1 < shape[d] : index[d] > 0)
+                neighbor[d] = side ? index[d] + 1 : index[d] - 1;
+            auto const& other = tensor(neighbor);
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) {
+                    int const component = i == j ? i : i + j + 2;
+                    result[i] += (side ? .5 : -.5) * normal[j]
+                                 * (local[component] + other[component]) / volume;
+                }
+        }
+    return result;
+}
+
+} // namespace sil::exterior

@@ -20,7 +20,10 @@
 #include <ddc/ddc.hpp>
 
 #include <similie/domain_decomposition/laplacian.hpp>
+#include <similie/exterior/formulation.hpp>
 #include <similie/exterior/integration/integration.hpp>
+#include <similie/exterior/laplacian/patch_laplacian.hpp>
+#include <similie/feec/galerkin.hpp>
 #include <similie/physics/hamilton_equations.hpp>
 #include <similie/physics/scalar_field/scalar_field_with_power_coupling.hpp>
 
@@ -30,8 +33,12 @@
 namespace similie::onelab_interface::potential_flow_onelab {
 
 
+using sil::basis_function::Reconstruction;
+using sil::basis_function::reconstruction_method;
+
 struct PotentialFlowSamples
 {
+    double jump = 0.;
     std::vector<std::array<double, 2>> differences;
     std::vector<std::array<double, 4>> cell_potentials;
 };
@@ -191,6 +198,8 @@ PotentialFlowSamples sample_potential_flow_field(
 
 struct Inputs
 {
+    sil::exterior::Formulation formulation = sil::exterior::Formulation::StrongFormulation;
+    Reconstruction reconstruction = Reconstruction::Lagrange1;
     double velocity = 100.0 / 3.6;
     double box_size = 7.0;
     double incidence = -10.0 * 3.14159265358979323846 / 180.0;
@@ -442,22 +451,68 @@ inline Result run(
     auto bind_samples = [&](auto const& fields) {
         return bind_potential_flow_domains(topology(1.0), fields, positions, equations);
     };
-    auto const base_domains = bind_indexed_domains(1.0);
-    solvers::AssembledLinearSystem const system
-            = sil::domain_decomposition::assemble_domain_decomposition_laplacian<GradientIndex>(
-                    Kokkos::DefaultExecutionSpace {},
-                    base_domains,
-                    node_count,
-                    [&](PotentialFlowPhysics const&) { return inputs.density; },
-                    0.0);
-    auto const response_domains = bind_indexed_domains(0.0);
-    Kokkos::View<double**> const jump_rhs
-            = sil::domain_decomposition::assemble_domain_decomposition_laplacian_rhs<GradientIndex>(
-                    Kokkos::DefaultExecutionSpace {},
-                    response_domains,
-                    system,
-                    [&](PotentialFlowPhysics const&) { return inputs.density; },
-                    1.0);
+    int const order = sil::basis_function::degree(inputs.reconstruction);
+    // Keep distinct traces on the two sides of the wake and at changes
+    // of boundary law. Never smooth through the airfoil trailing edge.
+    using sil::basis_function::Span;
+    std::vector<Span> spans(ni);
+    std::vector<int> ends;
+    auto const strip_point = [&](int u, int v) { return point(cut_node_i + u, v); };
+    int begin = 0;
+    for (int end = 1; end <= ni; ++end) {
+        std::size_t const col = (cut_node_i + end) % ni;
+        auto const p = strip_point(end, 0);
+        if (end != ni && !std::binary_search(side_start.begin(), side_start.end(), col)
+            && !(inputs.airfoil && std::hypot(p[0] - 1., p[1]) < 1.e-10))
+            continue;
+        for (int u = begin; u < end; ++u) {
+            spans[u] = Span::support(u - begin, end - begin, order, begin);
+        }
+        ends.push_back(end);
+        begin = end;
+    }
+    std::vector<std::array<double, 2>> geometry;
+    if (order == 3)
+        geometry = sil::basis_function::control_net(ni + 1, nodes_j, strip_point, ends);
+    auto const control = [&](int i, int j) {
+        return order == 3 ? geometry[i + (ni + 1) * j] : strip_point(i, j);
+    };
+    auto const [system, jump_rhs] = [&] {
+        if (order > 1 || inputs.formulation == sil::exterior::Formulation::FEEC)
+            return sil::exterior::assemble_strip_laplacian(
+                    spans,
+                    nodes_j,
+                    order,
+                    inputs.density,
+                    control,
+                    [&](int u, int v) { return index(cut_node_i + u, v); },
+                    [&](int row) -> std::optional<double> {
+                        if (boundary[row] == 10)
+                            return 0.;
+                        if (boundary[row] == 11)
+                            return inputs.velocity * inputs.box_size;
+                        return std::nullopt;
+                    },
+                    inputs.formulation);
+        auto const base_domains = bind_indexed_domains(1.0);
+        solvers::AssembledLinearSystem const system
+                = sil::domain_decomposition::assemble_domain_decomposition_laplacian<GradientIndex>(
+                        Kokkos::DefaultExecutionSpace {},
+                        base_domains,
+                        node_count,
+                        [&](PotentialFlowPhysics const&) { return inputs.density; },
+                        0.0);
+        auto const response_domains = bind_indexed_domains(0.0);
+        Kokkos::View<double**> const jump_rhs
+                = sil::domain_decomposition::assemble_domain_decomposition_laplacian_rhs<
+                        GradientIndex>(
+                        Kokkos::DefaultExecutionSpace {},
+                        response_domains,
+                        system,
+                        [&](PotentialFlowPhysics const&) { return inputs.density; },
+                        1.0);
+        return std::pair {system, jump_rhs};
+    }();
     Result result;
     result.domain_count = side_start.size();
     result.node_count = node_count;
@@ -480,42 +535,41 @@ inline Result run(
         base_ring[i] = base_host(i, 0);
         response_ring[i] = response_host(i, 0);
     }
-    PotentialFlowSamples const base_samples = sample_potential_flow_field(
-            base_ring,
-            0.0,
-            ni,
-            nodes_j,
-            side_start,
-            side_cells,
-            bind_samples);
-    PotentialFlowSamples const response_samples = sample_potential_flow_field(
-            response_ring,
-            1.0,
-            ni,
-            nodes_j,
-            side_start,
-            side_cells,
-            bind_samples);
+    auto const prepare = [&](std::vector<double> const& ring, double jump) {
+        PotentialFlowSamples field = sample_potential_flow_field(
+                ring,
+                jump,
+                ni,
+                nodes_j,
+                side_start,
+                side_cells,
+                bind_samples);
+        field.jump = jump;
+        return field;
+    };
+    PotentialFlowSamples const base_samples = prepare(base_ring, 0.);
+    PotentialFlowSamples const response_samples = prepare(response_ring, 1.);
     auto velocity = [&](PotentialFlowSamples const& samples,
                         std::size_t i,
                         std::size_t j,
                         double xi,
                         double eta) {
-        auto const a = point(i, j), b = point(i + 1, j);
-        auto const c = point(i + 1, j + 1), d = point(i, j + 1);
-        double const tx = (1.0 - eta) * (b[0] - a[0]) + eta * (c[0] - d[0]);
-        double const ty = (1.0 - eta) * (b[1] - a[1]) + eta * (c[1] - d[1]);
-        double const rx = (1.0 - xi) * (d[0] - a[0]) + xi * (c[0] - b[0]);
-        double const ry = (1.0 - xi) * (d[1] - a[1]) + xi * (c[1] - b[1]);
-        double const dt = (1.0 - eta) * samples.differences[index(i, j)][0]
-                          + eta * samples.differences[index(i, j + 1)][0];
-        double const dr = (1.0 - xi) * samples.differences[index(i, j)][1]
-                          + xi * samples.differences[index(i + 1, j)][1];
-        double const determinant = tx * ry - ty * rx;
-        if (std::abs(determinant) < 1.0e-16)
-            throw std::runtime_error("degenerate quad metric");
-        double const gradient_x = (dt * ry - ty * dr) / determinant;
-        double const gradient_y = (tx * dr - dt * rx) / determinant;
+        if (inputs.reconstruction == Reconstruction::Constant) {
+            xi = 0.;
+            eta = 0.;
+        }
+        int const u = (i + ni - cut_node_i) % ni;
+        sil::exterior::PatchGradient const patch {spans[u], Span::support(j, nodes_j - 1, order)};
+        auto const sample = patch(control, patch.x.parameter(u, xi), patch.y.parameter(j, eta));
+        double gradient_x = 0., gradient_y = 0.;
+        for (int a = 0; a < patch.count(); ++a) {
+            int const x = patch.i(a), y = patch.j(a);
+            auto const& cell
+                    = samples.cell_potentials[index(cut_node_i + x, y == nodes_j - 1 ? y - 1 : y)];
+            double const value = cell[y == nodes_j - 1 ? 3 : 0] - (x == ni ? samples.jump : 0.);
+            gradient_x += value * sample.gradient[a][0];
+            gradient_y += value * sample.gradient[a][1];
+        }
         FreeScalarFieldHamiltonian::State state {};
         state.moments = {0.0, gradient_x, gradient_y};
         return std::array<double, 2> {
@@ -637,14 +691,26 @@ inline Result run(
     std::vector<double> potential(node_count);
     for (std::size_t i = 0; i < node_count; ++i)
         potential[i] = base_ring[i] + result.circulation * response_ring[i];
-    PotentialFlowSamples const samples = sample_potential_flow_field(
-            potential,
-            result.circulation,
-            ni,
-            nodes_j,
-            side_start,
-            side_cells,
-            bind_samples);
+    PotentialFlowSamples const samples = prepare(potential, result.circulation);
+    if (order == 3) {
+        auto const coefficients = potential;
+        for (int u = 0; u < ni; ++u)
+            for (int j = 0; j < nodes_j; ++j) {
+                int const v = std::min(j, int(nodes_j) - 2);
+                sil::exterior::PatchGradient const
+                        patch {spans[u], Span::support(v, nodes_j - 1, order)};
+                potential[index(cut_node_i + u, j)] = patch.interpolate(
+                        [&](int a, int b) {
+                            return coefficients[index(cut_node_i + a, b)]
+                                   - (a == ni ? result.circulation : 0.);
+                        },
+                        u,
+                        v,
+                        0.,
+                        j - v);
+            }
+    }
+    auto const exported = prepare(potential, result.circulation);
     std::ofstream output(output_file);
     if (!output)
         throw std::runtime_error("cannot write potential-flow Gmsh view");
@@ -666,7 +732,7 @@ inline Result run(
         for (std::size_t j = 0; j < cells_per_patch_j; ++j) {
             write_quad(i, j, "SQ");
             for (int a = 0; a < 4; ++a) {
-                output << samples.cell_potentials[index(i, j)][a];
+                output << exported.cell_potentials[index(i, j)][a];
                 if (a != 3)
                     output << ',';
             }

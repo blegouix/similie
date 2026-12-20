@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -125,6 +126,8 @@ inline PreconditionerType parse_preconditioner(std::string_view name)
     throw std::runtime_error("unknown strong-formulation preconditioner: " + std::string(name));
 }
 
+enum class KrylovMethod { Automatic, Cg, Fcg, Gmres, Bicgstab, Gcr, Idr, Minres };
+
 struct StrongFormulationSolverSettings
 {
     unsigned int max_iterations = 2000U;
@@ -143,6 +146,11 @@ struct StrongFormulationSolverSettings
     double chebyshev_upper_bound = 1.5;
     unsigned int ir_iterations = 8U;
     double ir_relaxation_factor = 1.0;
+    double multigrid_relaxation_factor = 0.8;
+    // Zero retains the requested linear tolerance at every Newton step.
+    double max_newton_forcing = 0.;
+    KrylovMethod krylov_method = KrylovMethod::Automatic;
+    std::optional<int> gmres_krylov_dim;
 };
 
 struct StrongFormulationSolverDiagnostics
@@ -188,6 +196,24 @@ inline bool env_flag_enabled(char const* name)
 {
     char const* const value = std::getenv(name);
     return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+inline void require_convergence(
+        StrongFormulationSolverDiagnostics const& diagnostics,
+        double tolerance,
+        char const* stage)
+{
+    if (diagnostics.converged && std::isfinite(diagnostics.final_residual_l2)
+        && std::isfinite(diagnostics.final_relative_residual)
+        && diagnostics.final_relative_residual <= tolerance)
+        return;
+
+    std::ostringstream message;
+    message << "SimiLie " << stage << " solve did not converge after " << diagnostics.iterations
+            << " iterations, converged=" << diagnostics.converged
+            << ", true relative residual=" << diagnostics.final_relative_residual
+            << ", tolerance=" << tolerance;
+    throw std::runtime_error(message.str());
 }
 
 inline bool env_value_equals(char const* name, char const* expected)
@@ -451,11 +477,10 @@ double dot(ExecSpace const& exec_space, ViewType1 const& lhs, ViewType2 const& r
     double result = 0.0;
     Kokkos::parallel_reduce(
             "similie_dot",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<2>>(exec_space, {0, 0}, {lhs.extent(0), lhs.extent(1)}),
-            KOKKOS_LAMBDA(std::size_t row, std::size_t column, double& local_sum) {
-                local_sum += lhs(row, column) * rhs(row, column);
+            Kokkos::RangePolicy<ExecSpace>(exec_space, 0, lhs.extent(0)),
+            KOKKOS_LAMBDA(std::size_t row, double& local_sum) {
+                for (std::size_t column = 0; column < lhs.extent(1); ++column)
+                    local_sum += lhs(row, column) * rhs(row, column);
             },
             result);
     exec_space.fence();
@@ -468,31 +493,51 @@ double residual_norm_l2(ExecSpace const& exec_space, ViewType const& residual)
     return std::sqrt(dot(exec_space, residual, residual));
 }
 
+// A single right-hand side is stored as a dense matrix with one column.
+// Launch one thread per row in that case, preserving strides of mapped views.
+template <class ExecSpace, class View, class Operation>
+void for_each_dense_entry(
+        char const* label,
+        ExecSpace const& exec_space,
+        View const& view,
+        Operation const& operation)
+{
+    if (view.extent(1) == 1) {
+        Kokkos::parallel_for(
+                label,
+                Kokkos::RangePolicy<ExecSpace>(exec_space, 0, view.extent(0)),
+                KOKKOS_LAMBDA(std::size_t row) { operation(row, 0); });
+    } else {
+        Kokkos::parallel_for(
+                label,
+                Kokkos::MDRangePolicy<
+                        ExecSpace,
+                        Kokkos::Rank<2>>(exec_space, {0, 0}, {view.extent(0), view.extent(1)}),
+                operation);
+    }
+    exec_space.fence();
+}
+
 template <class ExecSpace, class ViewType>
 void fill(ExecSpace const& exec_space, ViewType const& view, double value)
 {
-    Kokkos::parallel_for(
+    for_each_dense_entry(
             "similie_fill",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<2>>(exec_space, {0, 0}, {view.extent(0), view.extent(1)}),
+            exec_space,
+            view,
             KOKKOS_LAMBDA(std::size_t row, std::size_t column) { view(row, column) = value; });
-    exec_space.fence();
 }
 
 template <class ExecSpace, class DestinationView, class SourceView>
 void copy(ExecSpace const& exec_space, DestinationView const& destination, SourceView const& source)
 {
-    Kokkos::parallel_for(
+    for_each_dense_entry(
             "similie_copy",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<
-                            2>>(exec_space, {0, 0}, {destination.extent(0), destination.extent(1)}),
+            exec_space,
+            destination,
             KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                 destination(row, column) = source(row, column);
             });
-    exec_space.fence();
 }
 
 template <class ExecSpace, class ViewType1, class ViewType2, class ViewType3>
@@ -504,16 +549,13 @@ void update_axpby(
         double beta,
         ViewType3 const& y)
 {
-    Kokkos::parallel_for(
+    for_each_dense_entry(
             "similie_axpby",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<
-                            2>>(exec_space, {0, 0}, {destination.extent(0), destination.extent(1)}),
+            exec_space,
+            destination,
             KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                 destination(row, column) = alpha * x(row, column) + beta * y(row, column);
             });
-    exec_space.fence();
 }
 
 template <class ExecSpace, class ViewType1, class ViewType2>
@@ -523,16 +565,13 @@ void axpy_inplace(
         double alpha,
         ViewType2 const& source)
 {
-    Kokkos::parallel_for(
+    for_each_dense_entry(
             "similie_axpy_inplace",
-            Kokkos::MDRangePolicy<
-                    ExecSpace,
-                    Kokkos::Rank<
-                            2>>(exec_space, {0, 0}, {destination.extent(0), destination.extent(1)}),
+            exec_space,
+            destination,
             KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                 destination(row, column) += alpha * source(row, column);
             });
-    exec_space.fence();
 }
 
 template <class KokkosViewType>
@@ -813,17 +852,14 @@ public:
         } else {
             m_operator_model->apply(m_exec_space, b_view, applied);
         }
-        Kokkos::parallel_for(
+        for_each_dense_entry(
                 "similie_matrix_free_linop_advanced_apply",
-                Kokkos::MDRangePolicy<
-                        ExecSpace,
-                        Kokkos::Rank<
-                                2>>(m_exec_space, {0, 0}, {x_view.extent(0), x_view.extent(1)}),
+                m_exec_space,
+                x_view,
                 KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                     x_view(row, column) = alpha_view(0, 0) * applied(row, column)
                                           + beta_view(0, 0) * x_view(row, column);
                 });
-        m_exec_space.fence();
         auto const apply_end = std::chrono::steady_clock::now();
         ++m_advanced_apply_count;
         m_advanced_apply_duration += std::chrono::duration<double>(apply_end - apply_start).count();
@@ -893,6 +929,13 @@ public:
         return true;
     }();
 
+    bool is_symmetric() const
+    {
+        if constexpr (requires { m_operator_model->is_symmetric(); })
+            return m_operator_model->is_symmetric();
+        return IS_SYMMETRIC;
+    }
+
     explicit StateDependentMatrixFreeLinOp(std::shared_ptr<gko::Executor const> exec)
         : base_type(std::move(exec))
         , m_exec_space()
@@ -957,17 +1000,14 @@ public:
         }
         auto const applied = m_advanced_applied;
         apply_jacobian(m_exec_space, *m_operator_model, m_state, b_view, applied);
-        Kokkos::parallel_for(
+        for_each_dense_entry(
                 "similie_state_dependent_linop_advanced_apply",
-                Kokkos::MDRangePolicy<
-                        ExecSpace,
-                        Kokkos::Rank<
-                                2>>(m_exec_space, {0, 0}, {x_view.extent(0), x_view.extent(1)}),
+                m_exec_space,
+                x_view,
                 KOKKOS_LAMBDA(std::size_t row, std::size_t column) {
                     x_view(row, column) = alpha_view(0, 0) * applied(row, column)
                                           + beta_view(0, 0) * x_view(row, column);
                 });
-        m_exec_space.fence();
     }
 };
 
@@ -980,6 +1020,34 @@ inline auto build_jacobi_preconditioner_factory(
             .on(gko_exec);
 }
 
+inline KrylovMethod selected_krylov_method(
+        StrongFormulationSolverSettings const& settings,
+        bool nonsymmetric)
+{
+    char const* const value = std::getenv("SIMILIE_SOLVER");
+    if (value && *value) {
+        std::string_view const name(value);
+        if (name == "cg")
+            return KrylovMethod::Cg;
+        if (name == "fcg")
+            return KrylovMethod::Fcg;
+        if (name == "gmres")
+            return KrylovMethod::Gmres;
+        if (name == "bicgstab")
+            return KrylovMethod::Bicgstab;
+        if (name == "gcr")
+            return KrylovMethod::Gcr;
+        if (name == "idr")
+            return KrylovMethod::Idr;
+        if (name == "minres")
+            return KrylovMethod::Minres;
+        throw std::invalid_argument("Unknown SIMILIE_SOLVER: " + std::string(name));
+    }
+    if (settings.krylov_method != KrylovMethod::Automatic)
+        return settings.krylov_method;
+    return nonsymmetric ? KrylovMethod::Gmres : KrylovMethod::Cg;
+}
+
 inline PreconditionerType selected_preconditioner(StrongFormulationSolverSettings const& settings)
 {
     char const* const value = std::getenv("SIMILIE_PRECONDITIONER");
@@ -990,6 +1058,29 @@ inline PreconditionerType selected_preconditioner(StrongFormulationSolverSetting
         return settings.preconditioner;
     }
     return parse_preconditioner(value);
+}
+
+template <class OperatorModel, class State>
+std::shared_ptr<gko::matrix::Csr<double, gko::int32>> build_solver_matrix(
+        std::shared_ptr<gko::Executor const> const& gko_exec,
+        OperatorModel const& model,
+        State const& state,
+        StrongFormulationSolverSettings const& settings)
+{
+    if constexpr (requires { model.assemble_diagonal(state); }) {
+        if (settings.use_matrix_free
+            && selected_preconditioner(settings) == PreconditionerType::Jacobi
+            && settings.jacobi_max_block_size == 1
+            && !env_flag_enabled("SIMILIE_MATRIX_DIAGNOSTICS")
+            && !env_flag_enabled("SIMILIE_COMPARE_MATRIX_FREE_APPLY")) {
+            auto const diagonal = model.assemble_diagonal(state);
+            return csr_from_matrix_data(gko_exec, diagonal);
+        }
+    }
+    if constexpr (OperatorModel::IS_LINEAR)
+        return build_matrix(gko_exec, model);
+    else
+        return build_matrix(gko_exec, model, state);
 }
 
 inline std::shared_ptr<gko::LinOp const> build_identity_preconditioner(
@@ -1015,7 +1106,7 @@ inline std::shared_ptr<gko::LinOp const> build_preconditioner(
         // Fixed smoothing keeps this V-cycle a linear preconditioner.
         auto coarse = gko::solver::Ir<double>::build()
                               .with_solver(build_jacobi_preconditioner_factory(gko_exec, settings))
-                              .with_relaxation_factor(0.8)
+                              .with_relaxation_factor(settings.multigrid_relaxation_factor)
                               .with_default_initial_guess(gko::solver::initial_guess_mode::zero)
                               .with_criteria(gko::stop::Iteration::build().with_max_iters(20U))
                               .on(gko_exec);
@@ -1024,7 +1115,7 @@ inline std::shared_ptr<gko::LinOp const> build_preconditioner(
                 .with_min_coarse_rows(32U)
                 .with_max_levels(20U)
                 .with_smoother_iters(2U)
-                .with_smoother_relax(0.8)
+                .with_smoother_relax(settings.multigrid_relaxation_factor)
                 .with_post_uses_pre(true)
                 .with_coarsest_solver(std::move(coarse))
                 .with_default_initial_guess(gko::solver::initial_guess_mode::zero)
@@ -1152,6 +1243,11 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
         diagnostics.initial_residual_l2 = 0.0;
         return diagnostics;
     }
+    bool const strict = env_flag_enabled("SIMILIE_REQUIRE_CONVERGENCE");
+    if (strict
+        && (!std::isfinite(diagnostics.rhs_norm_l2)
+            || !std::isfinite(diagnostics.initial_residual_l2)))
+        throw std::runtime_error("Nonfinite initial linear residual or right-hand side");
     if (diagnostics.initial_residual_l2 <= settings.relative_tolerance * diagnostics.rhs_norm_l2) {
         diagnostics.final_relative_residual
                 = diagnostics.initial_residual_l2 / diagnostics.rhs_norm_l2;
@@ -1162,38 +1258,49 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
         std::cout << "SimiLie linear solve stage: building solver factory" << std::endl;
     }
     auto const solver_factory_start = std::chrono::steady_clock::now();
-    auto residual_criterion = gko::stop::ResidualNorm<double>::build()
-                                      .with_reduction_factor(settings.relative_tolerance)
-                                      .with_baseline(gko::stop::mode::rhs_norm)
-                                      .on(gko_exec);
+    // Leave room for drift between the Krylov recurrence and the independently
+    // evaluated residual. Acceptance still uses the configured tolerance.
+    double const stopping_tolerance
+            = strict ? 0.5 * settings.relative_tolerance : settings.relative_tolerance;
+    std::shared_ptr<gko::stop::CriterionFactory const> residual_criterion
+            = gko::stop::ResidualNorm<double>::build()
+                      .with_reduction_factor(stopping_tolerance)
+                      .with_baseline(gko::stop::mode::rhs_norm)
+                      .on(gko_exec);
     auto iterations_criterion
             = gko::stop::Iteration::build().with_max_iters(settings.max_iterations).on(gko_exec);
     std::unique_ptr<gko::LinOpFactory> solver_factory;
-    bool const nonsymmetric_operator = [] {
+    bool const nonsymmetric_operator = [&] {
+        if constexpr (requires { operator_model.is_symmetric(); })
+            return !operator_model.is_symmetric();
         if constexpr (requires { OperatorModel::IS_SYMMETRIC; }) {
             return !OperatorModel::IS_SYMMETRIC;
         }
         return std::is_base_of_v<gko::LinOp, OperatorModel>;
     }();
-    bool const default_to_gmres = nonsymmetric_operator && std::getenv("SIMILIE_SOLVER") == nullptr;
-    gko::size_type const gmres_krylov_dim = static_cast<gko::size_type>(std::max(
-            1,
-            env_int_or("SIMILIE_GMRES_KRYLOV_DIM", nonsymmetric_operator ? 1500 : 100)));
-    if (detail::env_value_equals("SIMILIE_SOLVER", "minres")) {
+    KrylovMethod const method = selected_krylov_method(settings, nonsymmetric_operator);
+    gko::size_type const gmres_krylov_dim = static_cast<gko::size_type>(
+            std::
+                    max(1,
+                        env_int_or(
+                                "SIMILIE_GMRES_KRYLOV_DIM",
+                                settings.gmres_krylov_dim.value_or(
+                                        nonsymmetric_operator ? 1500 : 100))));
+    if (method == KrylovMethod::Minres) {
         solver_factory = gko::solver::Minres<double>::build()
                                  .with_generated_preconditioner(preconditioner)
                                  .with_criteria(
                                          std::move(residual_criterion),
                                          std::move(iterations_criterion))
                                  .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "fcg")) {
+    } else if (method == KrylovMethod::Fcg) {
         solver_factory = gko::solver::Fcg<double>::build()
                                  .with_generated_preconditioner(preconditioner)
                                  .with_criteria(
                                          std::move(residual_criterion),
                                          std::move(iterations_criterion))
                                  .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "gmres") || default_to_gmres) {
+    } else if (method == KrylovMethod::Gmres) {
         solver_factory = gko::solver::Gmres<double>::build()
                                  .with_generated_preconditioner(preconditioner)
                                  .with_criteria(
@@ -1201,14 +1308,14 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
                                          std::move(iterations_criterion))
                                  .with_krylov_dim(gmres_krylov_dim)
                                  .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "bicgstab")) {
+    } else if (method == KrylovMethod::Bicgstab) {
         solver_factory = gko::solver::Bicgstab<double>::build()
                                  .with_generated_preconditioner(preconditioner)
                                  .with_criteria(
                                          std::move(residual_criterion),
                                          std::move(iterations_criterion))
                                  .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "gcr")) {
+    } else if (method == KrylovMethod::Gcr) {
         solver_factory
                 = gko::solver::Gcr<double>::build()
                           .with_generated_preconditioner(preconditioner)
@@ -1219,7 +1326,7 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
                                   static_cast<gko::size_type>(
                                           std::max(1, env_int_or("SIMILIE_GCR_KRYLOV_DIM", 100))))
                           .on(gko_exec);
-    } else if (detail::env_value_equals("SIMILIE_SOLVER", "idr")) {
+    } else if (method == KrylovMethod::Idr) {
         solver_factory
                 = gko::solver::Idr<double>::build()
                           .with_generated_preconditioner(preconditioner)
@@ -1234,9 +1341,7 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
     } else {
         solver_factory = gko::solver::Cg<double>::build()
                                  .with_generated_preconditioner(preconditioner)
-                                 .with_criteria(
-                                         std::move(residual_criterion),
-                                         std::move(iterations_criterion))
+                                 .with_criteria(residual_criterion, std::move(iterations_criterion))
                                  .on(gko_exec);
     }
     auto const solver_factory_end = std::chrono::steady_clock::now();
@@ -1380,10 +1485,10 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
     diagnostics.converged = convergence_logger->has_converged();
     auto residual_norm_dense = dynamic_cast<gko::matrix::Dense<double> const*>(
             convergence_logger->get_residual_norm());
-    bool const check_final_residual = env_value_equals("SIMILIE_SOLVER", "minres")
-                                      || env_value_equals("SIMILIE_SOLVER", "bicgstab")
-                                      || env_value_equals("SIMILIE_SOLVER", "gcr")
-                                      || env_value_equals("SIMILIE_SOLVER", "idr");
+    bool const log_true_residual = env_flag_enabled("SIMILIE_TRUE_RESIDUAL_DIAGNOSTICS");
+    bool const check_final_residual = strict || log_true_residual || method == KrylovMethod::Minres
+                                      || method == KrylovMethod::Bicgstab
+                                      || method == KrylovMethod::Gcr || method == KrylovMethod::Idr;
     if (residual_norm_dense != nullptr && !check_final_residual) {
         auto host_dense = gko::matrix::Dense<
                 double>::create(gko_exec->get_master(), residual_norm_dense->get_size());
@@ -1397,35 +1502,56 @@ StrongFormulationSolverDiagnostics solve_linearized_system(
         Kokkos::View<double**, memory_space>
                 residual("similie_final_residual", rhs.extent(0), rhs.extent(1));
         auto residual_gko = to_gko_dense(gko_exec, residual);
-        system_matrix->apply(solution_gko.dense, residual_gko.dense);
-        gko_exec->synchronize();
-        copy_back_from_gko_dense_bridge(residual, residual_gko);
-        axpy_inplace(exec_space, residual, -1.0, rhs);
-        diagnostics.final_residual_l2 = residual_norm_l2(exec_space, residual);
+        auto true_residual = [&] {
+            system_matrix->apply(solution_gko.dense, residual_gko.dense);
+            gko_exec->synchronize();
+            copy_back_from_gko_dense_bridge(residual, residual_gko);
+            axpy_inplace(exec_space, residual, -1.0, rhs);
+            return residual_norm_l2(exec_space, residual);
+        };
+        diagnostics.final_residual_l2 = true_residual();
+        // CG's recursive residual can drift away from b-Ax on ill-conditioned
+        // systems. Restart once from x to rebuild it, keeping the original
+        // operator, preconditioner, RHS normalization and iteration budget.
+        if (strict && method == KrylovMethod::Cg && diagnostics.converged
+            && diagnostics.iterations < settings.max_iterations
+            && std::isfinite(diagnostics.final_residual_l2)
+            && diagnostics.final_residual_l2
+                       > settings.relative_tolerance * diagnostics.rhs_norm_l2) {
+            auto const start = std::chrono::steady_clock::now();
+            auto remaining
+                    = gko::stop::Iteration::build()
+                              .with_max_iters(settings.max_iterations - diagnostics.iterations)
+                              .on(gko_exec);
+            solver = gko::solver::Cg<double>::build()
+                             .with_generated_preconditioner(preconditioner)
+                             .with_criteria(residual_criterion, std::move(remaining))
+                             .on(gko_exec)
+                             ->generate(system_matrix);
+            auto const restart_log = std::shared_ptr<gko::log::Convergence<double>>(
+                    gko::log::Convergence<double>::create().release());
+            solver->add_logger(restart_log);
+            solver->apply(rhs_gko.dense, solution_gko.dense);
+            gko_exec->synchronize();
+            copy_back_from_gko_dense_bridge(solution, solution_gko);
+            diagnostics.duration
+                    += std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+                               .count();
+            diagnostics.iterations += static_cast<unsigned int>(restart_log->get_num_iterations());
+            diagnostics.converged = restart_log->has_converged();
+            diagnostics.final_residual_l2 = true_residual();
+        }
     }
     diagnostics.final_relative_residual
             = diagnostics.rhs_norm_l2 == 0.0
                       ? 0.0
                       : diagnostics.final_residual_l2 / diagnostics.rhs_norm_l2;
-    if (env_flag_enabled("SIMILIE_TRUE_RESIDUAL_DIAGNOSTICS")) {
-        using memory_space = typename SolutionViewType::memory_space;
-        Kokkos::View<double**, memory_space>
-                applied("similie_true_residual_applied", rhs.extent(0), rhs.extent(1));
-        Kokkos::View<double**, memory_space>
-                true_residual("similie_true_residual", rhs.extent(0), rhs.extent(1));
-        auto solution_gko_for_residual = to_gko_dense(gko_exec, solution);
-        auto applied_gko_for_residual = to_gko_dense(gko_exec, applied);
-        system_matrix->apply(solution_gko_for_residual.dense, applied_gko_for_residual.dense);
-        gko_exec->synchronize();
-        copy_back_from_gko_dense_bridge(applied, applied_gko_for_residual);
-        copy(exec_space, true_residual, rhs);
-        axpy_inplace(exec_space, true_residual, -1.0, applied);
-        double const true_residual_l2 = residual_norm_l2(exec_space, true_residual);
-        double const true_relative_residual
-                = diagnostics.rhs_norm_l2 == 0.0 ? 0.0 : true_residual_l2 / diagnostics.rhs_norm_l2;
-        std::cout << "SimiLie true residual diagnostics: residual_l2=" << true_residual_l2
-                  << " relative_residual=" << true_relative_residual << '\n';
-    }
+    if (log_true_residual)
+        std::cout << "SimiLie true residual diagnostics: residual_l2="
+                  << diagnostics.final_residual_l2
+                  << " relative_residual=" << diagnostics.final_relative_residual << '\n';
+    if (strict)
+        require_convergence(diagnostics, settings.relative_tolerance, "linear");
     return diagnostics;
 }
 
@@ -1521,7 +1647,7 @@ StrongFormulationSolverDiagnostics minimize_strong_formulation_residual(
                           << preconditioner_name(preconditioner_type) << '\n';
             preconditioner = detail::build_identity_preconditioner(gko_exec, operator_model.size());
         } else {
-            matrix = detail::build_matrix(gko_exec, operator_model);
+            matrix = detail::build_solver_matrix(gko_exec, operator_model, solution, settings);
             auto const actual_matrix_build_end = std::chrono::steady_clock::now();
             preconditioner = detail::build_preconditioner(
                     gko_exec,
@@ -1619,7 +1745,7 @@ StrongFormulationSolverDiagnostics minimize_strong_formulation_residual(
                 break;
             }
 
-            auto matrix = detail::build_matrix(gko_exec, operator_model, solution);
+            auto matrix = detail::build_solver_matrix(gko_exec, operator_model, solution, settings);
             auto preconditioner = detail::build_preconditioner(
                     gko_exec,
                     std::static_pointer_cast<gko::LinOp const>(matrix),
@@ -1628,6 +1754,11 @@ StrongFormulationSolverDiagnostics minimize_strong_formulation_residual(
             detail::copy(exec_space, correction_rhs, residual);
             StrongFormulationSolverSettings correction_settings = settings;
             correction_settings.use_initial_guess = false;
+            // Inexact Newton: bound the linear residual relative to the current
+            // nonlinear residual. Tighten the bound as the outer solve converges.
+            correction_settings.relative_tolerance = std::
+                    max(settings.relative_tolerance,
+                        std::min(settings.max_newton_forcing, diagnostics.final_relative_residual));
             if (settings.use_matrix_free) {
                 auto operator_model_ptr = std::shared_ptr<
                         OperatorModel const>(&operator_model, [](OperatorModel const*) {});
@@ -1727,6 +1858,12 @@ StrongFormulationSolverDiagnostics minimize_strong_formulation_residual(
                 = diagnostics.initial_residual_l2 == 0.0
                           ? 0.0
                           : diagnostics.final_residual_l2 / diagnostics.initial_residual_l2;
+        // The last permitted Newton update may itself reach the tolerance.
+        diagnostics.converged
+                = std::isfinite(diagnostics.final_relative_residual)
+                  && diagnostics.final_relative_residual <= settings.relative_tolerance;
+        if (detail::env_flag_enabled("SIMILIE_REQUIRE_CONVERGENCE"))
+            detail::require_convergence(diagnostics, settings.relative_tolerance, "nonlinear");
         return diagnostics;
     }
 }

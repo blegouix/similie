@@ -93,6 +93,7 @@ if(NOT "${SIMILIE_BUILD_ONLY_DOCUMENTATION}")
   target_link_libraries(similie INTERFACE
       DDC::core
       DDC::splines
+      DDC::fft
   )
   if("${SIMILIE_DEBUG_LOG}")
     target_compile_definitions(similie INTERFACE SIMILIE_DEBUG_LOG_)
@@ -111,6 +112,7 @@ if(NOT "${SIMILIE_BUILD_ONLY_DOCUMENTATION}")
   set(SIMILIE_INTERNAL_TARGETS
       csr
       exterior
+      feec
       mesher
       misc
       physics

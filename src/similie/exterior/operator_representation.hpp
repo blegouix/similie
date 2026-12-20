@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 
@@ -74,6 +75,26 @@ class OperatorActingOnCochainInPlaceOfForm
 {
     Operator m_operator;
 
+    template <class Exec, class Buffers, FormType Transformed, class... Arguments>
+    void apply(
+            Exec const& exec,
+            Buffers const& buffers,
+            Transformed const& transformed,
+            Arguments const&... arguments) const
+    {
+        std::tuple<Arguments...> const argument_tuple(arguments...);
+        ddc::parallel_for_each(
+                "similie_apply_representation_adapter",
+                exec,
+                transformed.non_indices_domain(),
+                detail::ApplyRepresentation<
+                        Operator,
+                        Transformed,
+                        Buffers,
+                        std::tuple<
+                                Arguments...>> {m_operator, transformed, buffers, argument_tuple});
+    }
+
 public:
     KOKKOS_DEFAULTED_FUNCTION OperatorActingOnCochainInPlaceOfForm() = default;
     KOKKOS_FUNCTION explicit OperatorActingOnCochainInPlaceOfForm(Operator const& operation)
@@ -120,6 +141,49 @@ public:
         return transfer_out(m_operator(transfer_in(inputs)...));
     }
 
+    /** Apply a pointwise operator wherever the reduction requests a sample.
+     * Each operand is prepared once. Reconstruction fills the form buffers at
+     * the requested point, and the reduction consumes the result before the
+     * next evaluation. No quadrature, boundary rule or form degree is assumed.
+     * \important This operator and documentation is fully AI-generated.
+     */
+    template <
+            class Exec,
+            CochainType Output,
+            CochainType... Inputs,
+            FormType... Buffers,
+            FormType Transformed,
+            class Reconstruction,
+            class Reduction,
+            class... Arguments>
+    Output integrate(
+            Exec const& exec,
+            Output const& output,
+            std::tuple<Inputs...> const& inputs,
+            std::tuple<Buffers...> const& buffers,
+            Transformed const& transformed,
+            Reconstruction& reconstruct,
+            Reduction const& reduce,
+            Arguments const&... arguments) const
+    {
+        static_assert(sizeof...(Inputs) == sizeof...(Buffers));
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            if (((std::get<I>(buffers).non_indices_domain() != transformed.non_indices_domain())
+                 || ...))
+                throw std::invalid_argument(
+                        "Pointwise form buffers must share the sampling domain");
+            // A single operand can itself have a tuple of prepared fields.
+            std::tuple<decltype(reconstruct.prepare(exec, I, std::get<I>(inputs)))...> const
+                    prepared {reconstruct.prepare(exec, I, std::get<I>(inputs))...};
+            reduce(exec, output, [&](auto const& point) {
+                (reconstruct(exec, std::get<I>(buffers), std::get<I>(prepared), point), ...);
+                apply(exec, buffers, transformed, arguments...);
+                return transformed;
+            });
+        }(std::index_sequence_for<Inputs...>());
+        return output;
+    }
+
     // Multiple operands share one geometric transfer policy. Its overloads
     // select the appropriate form degree and placement for each operand.
     template <
@@ -147,17 +211,7 @@ public:
         [&]<std::size_t... I>(std::index_sequence<I...>) {
             (transfer_in(exec, std::get<I>(buffers), std::get<I>(inputs)), ...);
         }(std::index_sequence_for<Inputs...>());
-        std::tuple<Arguments...> const argument_tuple(arguments...);
-        ddc::parallel_for_each(
-                "similie_apply_representation_adapter",
-                exec,
-                transformed.non_indices_domain(),
-                detail::ApplyRepresentation<
-                        Operator,
-                        Transformed,
-                        std::tuple<Buffers...>,
-                        std::tuple<
-                                Arguments...>> {m_operator, transformed, buffers, argument_tuple});
+        apply(exec, buffers, transformed, arguments...);
         transfer_out(exec, output, transformed);
         return output;
     }

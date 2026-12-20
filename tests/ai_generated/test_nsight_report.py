@@ -42,13 +42,15 @@ from nsight_report import (
     write_combined_report,
 )
 from nsys_report import (
+    LAUNCH_COLUMNS,
+    fft_stage_names,
     iteration_profiles,
     profile_command,
     summarize_profile,
     validate_iteration_setup,
 )
 
-CASE = "TaylorGreen/N=64/default"
+CASE = "TaylorGreen/N=64/constant-1-strong-formulation+default"
 SYMBOL = "_Zprobe_full_symbol"
 
 
@@ -88,6 +90,20 @@ class IterationSetupExclusion(unittest.TestCase):
 
 
 class ComputeLabelReconciliation(unittest.TestCase):
+    def test_compute_keeps_independent_fft_direction(self):
+        region = CASE + "/iteration/solver"
+        forward = "KokkosFFT::exec_plan[TPL_cufftExecD2Z]"
+        inverse = "KokkosFFT::exec_plan[TPL_cufftExecZ2D]"
+        plan = dict(
+            kernel_invocations={SYMBOL: 1},
+            sample_invocations=[[region, forward, SYMBOL, 1]],
+        )
+        sample = dict(region=region, label=inverse, symbol=SYMBOL, action_index=1)
+        reconcile_compute_invocations(
+            plan, dict(symbols=[SYMBOL], invocations=[1]), [sample]
+        )
+        self.assertEqual(sample["label"], inverse)
+
     def test_uses_invocation_to_reconcile_a_unique_label_mismatch(self):
         plan = {
             "kernel_invocations": {SYMBOL: 1},
@@ -393,6 +409,63 @@ def capture_fixture(path):
 
 
 class SystemsSummary(unittest.TestCase):
+    def test_fft_first_symbol_can_have_the_wrong_direction(self):
+        forward = "KokkosFFT::exec_plan[TPL_cufftExecD2Z]"
+        inverse = "KokkosFFT::exec_plan[TPL_cufftExecZ2D]"
+        real = ("_Z14vector_fft_r2c", "vector_fft_r2c")
+        complex_fft = ("_Z11regular_fft", "regular_fft")
+        back = ("_Z14vector_fft_c2r", "vector_fft_c2r")
+        counts = {real: 100, back: 5, complex_fft: 20}
+        self.assertEqual(fft_stage_names(inverse, 0, 2, counts), complex_fft)
+        self.assertEqual(fft_stage_names(inverse, 2, 2, counts), back)
+        self.assertEqual(fft_stage_names(forward, 0, 2, counts), real)
+        self.assertEqual(fft_stage_names(forward, 1, 2, counts), complex_fft)
+        with self.assertRaisesRegex(ValueError, "No compatible"):
+            fft_stage_names(inverse, 0, 2, {real: 100})
+
+    def test_fft_stage_names_follow_direction_position_and_launch_shape(self):
+        forward = "KokkosFFT::exec_plan[TPL_cufftExecD2Z]"
+        inverse = "KokkosFFT::exec_plan[TPL_cufftExecZ2D]"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "capture.sqlite"
+            capture_fixture(path)
+            with sqlite3.connect(path) as db:
+                for column in LAUNCH_COLUMNS:
+                    db.execute(
+                        f"ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD {column} INTEGER DEFAULT 1"
+                    )
+                db.execute("INSERT INTO StringIds VALUES(3, 'other_kernel')")
+                db.execute(
+                    "UPDATE NVTX_EVENTS SET text=? WHERE text='similie_probe'",
+                    (forward,),
+                )
+                db.execute(
+                    "UPDATE NVTX_EVENTS SET text=? WHERE text='library_probe'",
+                    (inverse,),
+                )
+                # First forward transform has two stages. The next transform's
+                # first stage is incorrectly named after the second stage.
+                db.execute(
+                    "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET mangledName=3 WHERE correlationId IN (3,4,5)"
+                )
+                db.execute(
+                    "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX=2 WHERE correlationId=5"
+                )
+                db.execute(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES(130,131,?,8)",
+                    ((1 << 24) + 7,),
+                )
+                db.execute(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL(start,end,deviceId,correlationId,globalPid,mangledName,demangledName) VALUES(1010,1011,0,8,?,3,2)",
+                    (1 << 24,),
+                )
+            plan = iteration_profiles(path)[CASE]
+        self.assertEqual(plan["fft_symbol_corrections"], 1)
+        self.assertEqual(plan["kernel_invocations"], {SYMBOL: 2, "other_kernel": 3})
+        region = CASE + "/iteration/solver"
+        self.assertIn([region, forward, "other_kernel", 1], plan["sample_invocations"])
+        self.assertIn([region, inverse, "other_kernel", 2], plan["sample_invocations"])
+
     def test_capture_starts_after_setup_and_stops_before_finalization(self):
         with tempfile.TemporaryDirectory() as temporary:
             with patch("nsys_report.profiling_environment", return_value={}):
@@ -953,7 +1026,7 @@ class IterationAttribution(unittest.TestCase):
             self.assertIn(f"--kernel-id=::regex:^({SYMBOL})$:^(1|4|5)$", command)
             self.assertIn("--range-filter=::^(1)$", command)
             self.assertIn(
-                "--nvtx-include=regex:^TaylorGreen\\/N=64\\/default\\/iteration\\/solver$/",
+                "--nvtx-include=regex:^TaylorGreen\\/N=64\\/constant\\-1\\-strong\\-formulation\\+default\\/iteration\\/solver$/",
                 command,
             )
             self.assertIn("--launch-count=3", command)
@@ -1203,7 +1276,7 @@ class CombinedReport(unittest.TestCase):
                 "Detailed profiling skipped",
                 (output / "nsight/report.md").read_text(),
             )
-            self.assertEqual(summary.count("\n## "), 14)
+            self.assertEqual(summary.count("\n## "), len(profiles))
             self.assertIn("\n\n\n## ", summary)
             for case, _, _, _ in case_specs():
                 self.assertIn(case.removeprefix("TaylorGreen/"), summary)
@@ -1448,15 +1521,15 @@ class CombinedReport(unittest.TestCase):
                 report.count(
                     "| Region | Kernel | GPU total (ms) | Calls | Mean kernel (µs) |"
                 ),
-                14,
+                len(profiles),
             )
             self.assertNotIn("NVTX (ms)", report)
-            self.assertEqual(report.count("|  | similie_probe |"), 14 * 4)
-            self.assertEqual(report.count("|  | Others |"), 14 * 4)
+            self.assertEqual(report.count("|  | similie_probe |"), len(profiles) * 4)
+            self.assertEqual(report.count("|  | Others |"), len(profiles) * 4)
             self.assertNotIn("similie_setup", report)
             self.assertEqual(
                 report.count("|  | void Kokkos::generic_kernel() (library_probe) |"),
-                14 * 3,
+                len(profiles) * 3,
             )
             for column in ("L1/TEX SOL (%)", "L2 SOL (%)", "DRAM SOL (%)"):
                 self.assertIn(column, report)
@@ -1499,7 +1572,7 @@ class CombinedReport(unittest.TestCase):
                 kernels[CASE + "/iteration/solver/A"]["rules"][0]["message"],
             )
             with (output / "nsight/report.csv").open() as source:
-                self.assertEqual(len(list(csv.DictReader(source))), 14 * 15)
+                self.assertEqual(len(list(csv.DictReader(source))), len(profiles) * 15)
 
     def test_missing_compute_data_still_reports_systems_times(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1512,8 +1585,11 @@ class CombinedReport(unittest.TestCase):
             errors = write_combined_report(output)
             self.assertIn("Missing Nsight Compute diagnostics", errors)
             report = (output / "nsight/report.md").read_text()
-            self.assertEqual(report.count("| Region | Kernel | GPU total (ms) |"), 14)
-            self.assertEqual(report.count("No solver data"), 13)
+            count = len(list(case_specs()))
+            self.assertEqual(
+                report.count("| Region | Kernel | GPU total (ms) |"), count
+            )
+            self.assertEqual(report.count("No solver data"), count - len(profiles))
             self.assertIn("Not sampled", report)
 
 
@@ -1531,7 +1607,7 @@ class WorkflowPublication(unittest.TestCase):
             directory = root / "results/nsight"
             directory.mkdir(parents=True)
             (directory / "report.md").write_text("x" * (2 * 1024 * 1024))
-            (directory / "summary.md").write_text("All fourteen cases\n")
+            (directory / "summary.md").write_text("All cases\n")
             (directory / "summary.ansi").write_text("Colored compact summary\n")
             summary = root / "job-summary.md"
             result = subprocess.run(
@@ -1543,7 +1619,7 @@ class WorkflowPublication(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertEqual(summary.read_text(), "All fourteen cases\n")
+            self.assertEqual(summary.read_text(), "All cases\n")
             self.assertEqual(result.stdout, "Colored compact summary\n")
 
     def test_cancellation_stops_the_compute_container(self):

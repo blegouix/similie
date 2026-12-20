@@ -8,7 +8,7 @@ if(BUILD_TESTING)
     add_executable(unit_tests_solver_initial_guess initial_guess.cpp ../../main.cpp)
     target_link_libraries(unit_tests_solver_initial_guess PRIVATE GTest::gtest sil::sil Ginkgo::ginkgo)
     gtest_discover_tests(unit_tests_solver_initial_guess DISCOVERY_MODE PRE_TEST)
-    foreach(solver minres bicgstab)
+    foreach(solver minres bicgstab gmres)
         add_test(NAME "SolverInitialGuess.${solver}"
             COMMAND unit_tests_solver_initial_guess --gtest_filter=SolverInitialGuess.*)
         set_tests_properties("SolverInitialGuess.${solver}" PROPERTIES

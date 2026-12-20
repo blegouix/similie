@@ -3,19 +3,24 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ddc/ddc.hpp>
-#include <ddc/kernels/splines.hpp>
 #include <ddc/pdi.hpp>
 
+#include <similie/basis_function/greville.hpp>
+#include <similie/exterior/laplacian/cartesian_scalar_laplacian.hpp>
+#include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
 #include <similie/physics/scalar_field/scalar_field_with_power_coupling.hpp>
 #include <similie/similie.hpp>
 
@@ -228,8 +233,6 @@ int write_xdmf(int Nx, int Ny, int total_steps, int exported_ids, double export_
     return 1;
 }
 
-static constexpr std::size_t s_degree = 3;
-
 struct T
 {
 };
@@ -249,8 +252,6 @@ using MetricIndex = sil::tensor::TensorIdentityIndex<
         sil::tensor::Covariant<sil::tensor::MetricIndex1<X, Y>>,
         sil::tensor::Covariant<sil::tensor::MetricIndex2<X, Y>>>;
 
-using MesherXY = sil::mesher::Mesher<s_degree, X, Y>;
-
 struct DDimX : ddc::UniformPointSampling<X>
 {
 };
@@ -258,24 +259,6 @@ struct DDimX : ddc::UniformPointSampling<X>
 struct DDimY : ddc::UniformPointSampling<Y>
 {
 };
-
-/*
-struct BSplinesX : MesherXY::template bsplines_type<X>
-{
-};
-
-struct DDimX : MesherXY::template discrete_dimension_type<X>
-{
-};
-
-struct BSplinesY : MesherXY::template bsplines_type<Y>
-{
-};
-
-struct DDimY : MesherXY::template discrete_dimension_type<Y>
-{
-};
-*/
 
 // Declare natural indices taking values in {X, Y}
 struct Alpha : sil::tensor::TensorNaturalIndex<X, Y>
@@ -294,8 +277,161 @@ using BetaLow = sil::tensor::Covariant<Beta>;
 
 using DummyIndex = sil::tensor::Covariant<sil::tensor::ScalarIndex>;
 
+using Exec = Kokkos::DefaultExecutionSpace;
+using Mesh = ddc::DiscreteDomain<DDimX, DDimY>;
+namespace basis = sil::basis_function;
+
+template <int Degree>
+struct SplineX : ddc::splines::UniformBSplines<X, Degree, false>
+{
+};
+
+template <int Degree>
+struct SplineY : ddc::splines::UniformBSplines<Y, Degree, false>
+{
+};
+
+template <int Degree, class Input, class Bind>
+std::move_only_function<void(bool)> make_spline_laplacian(
+        Input const& values,
+        Bind const& bind,
+        Mesh const& mesh_xy)
+{
+    ddc::DiscreteDomain<DDimX> const x_dom(mesh_xy);
+    ddc::DiscreteDomain<DDimY> const y_dom(mesh_xy);
+    namespace splines = sil::basis_function::splines;
+    using BX = SplineX<Degree>;
+    using BY = SplineY<Degree>;
+    using Space = Exec::memory_space;
+    constexpr auto closure = splines::SplineBuilderClosure::GREVILLE;
+    using GX = basis::GrevilleGrid<X>;
+    using GY = basis::GrevilleGrid<Y>;
+    using Bases = ddc::TypeSeq<BX, BY>;
+    using Grids = ddc::TypeSeq<GX, GY>;
+    using Builder = splines::SplineBuilderND<
+            Exec,
+            Space,
+            Bases,
+            Grids,
+            closure,
+            closure,
+            splines::SplineSolver::LAPACK>;
+    using Rule = splines::NullExtrapolationRule;
+    using Evaluator = splines::
+            SplineEvaluatorND<Exec, Space, Bases, Grids, ddc::TypeSeq<Rule, Rule, Rule, Rule>>;
+    // Unit knot spacing makes the linear Greville collocation matrix
+    // exactly diagonal. The Hodge applies the physical mesh spacing.
+    ddc::init_discrete_space<
+            BX>(ddc::Coordinate<X>(0.), ddc::Coordinate<X>(x_dom.size() - 1), x_dom.size() - 1);
+    ddc::init_discrete_space<
+            BY>(ddc::Coordinate<Y>(0.), ddc::Coordinate<Y>(y_dom.size() - 1), y_dom.size() - 1);
+    using PX = splines::GrevilleInterpolationPoints<BX, closure, closure>;
+    using PY = splines::GrevilleInterpolationPoints<BY, closure, closure>;
+    ddc::init_discrete_space<GX>(PX::template get_sampling<GX>());
+    ddc::init_discrete_space<GY>(PY::template get_sampling<GY>());
+    ddc::DiscreteDomain<GX, GY> const
+            grid(PX::template get_domain<GX>(), PY::template get_domain<GY>());
+    Builder builder(grid);
+    ddc::Chunk storage(builder.batched_spline_domain(grid), ddc::DeviceAllocator<double>());
+    auto const coefficients = storage.span_view();
+    auto const evaluation_coefficients = storage.span_cview();
+    static_assert(basis::BasisFunctionEvaluatorNDConcept<
+                  Evaluator,
+                  ddc::Coordinate<X, Y>,
+                  decltype(evaluation_coefficients),
+                  double>);
+    auto const samples = [&] {
+        if constexpr (Degree == 1)
+            return ddc::ChunkSpan<
+                    double const,
+                    ddc::DiscreteDomain<GX, GY>,
+                    Kokkos::layout_right,
+                    Space>(values.data_handle(), grid);
+        else
+            return values;
+    }();
+    auto prepare = [&] {
+        if constexpr (Degree == 1)
+            return std::move(builder);
+        else
+            return basis::GrevilleBuilder2D(Exec(), std::move(builder), grid);
+    }();
+    return bind.template operator()<false>(
+            std::move(prepare),
+            sil::exterior::SplineReferenceGradient<
+                    DDimX,
+                    DDimY,
+                    Evaluator,
+                    Degree> {Evaluator(Rule {}, Rule {}, Rule {}, Rule {}), mesh_xy.front()},
+            std::move(storage),
+            coefficients,
+            evaluation_coefficients,
+            samples);
+}
+
 int main(int argc, char** argv)
 {
+    std::string_view method = "cell-local-constant-form";
+    std::string_view order = "1";
+    std::string_view formulation = "StrongFormulation";
+    std::string_view mass_quadrature = "gauss-legendre";
+    bool explicit_mass = false;
+    bool explicit_order = false;
+    bool small_run = false;
+    int iterations = 0;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view option(argv[i]);
+        if (option == "--small")
+            small_run = true;
+        else if (option.starts_with("--iterations=")) {
+            option.remove_prefix(sizeof("--iterations=") - 1);
+            auto const [end, error]
+                    = std::from_chars(option.data(), option.data() + option.size(), iterations);
+            if (error != std::errc {} || end != option.data() + option.size() || iterations <= 0) {
+                std::cerr << "Expected a positive --iterations count.\n";
+                return EXIT_FAILURE;
+            }
+        } else if (option.starts_with("--reconstruction="))
+            method = option.substr(sizeof("--reconstruction=") - 1);
+        else if (option.starts_with("--formulation="))
+            formulation = option.substr(sizeof("--formulation=") - 1);
+        else if (option.starts_with("--mass-quadrature=")) {
+            mass_quadrature = option.substr(sizeof("--mass-quadrature=") - 1);
+            explicit_mass = true;
+        } else if (option == "--fourier")
+            method = "fourier";
+        else if (option == "--splines")
+            method = "splines";
+        else if (option.starts_with("--reconstruction-order=")) {
+            order = option.substr(sizeof("--reconstruction-order=") - 1);
+            explicit_order = true;
+        }
+    }
+    bool const local = method == "cell-local-constant-form";
+    bool const fourier = method == "fourier";
+    if (formulation != "StrongFormulation" && formulation != "FEEC") {
+        std::cerr << "Choose --formulation=StrongFormulation or --formulation=FEEC.\n";
+        return EXIT_FAILURE;
+    }
+    bool const cubic = method == "splines" && order == "3";
+    if (!(((local || fourier) && !explicit_order)
+          || (method == "lagrange" && (order == "1" || order == "2"))
+          || (method == "splines" && (order == "1" || cubic)))) {
+        std::cerr << "Choose --reconstruction=cell-local-constant-form, lagrange (order 1 or 2), "
+                     "splines (order 1 or 3), or fourier (periodic, no order). Default order is "
+                     "1.\n";
+        return EXIT_FAILURE;
+    }
+    bool const quadratic_feec = formulation == "FEEC" && method == "lagrange" && order == "2";
+    if (explicit_mass
+        && (!quadratic_feec
+            || (mass_quadrature != "gauss-legendre" && mass_quadrature != "simpson"))) {
+        std::cerr << "Use --mass-quadrature=gauss-legendre or simpson with quadratic Lagrange "
+                     "FEEC.\n";
+        return EXIT_FAILURE;
+    }
+    if (quadratic_feec)
+        std::cout << "Scalar mass quadrature: " << mass_quadrature << '\n';
     // Initialize PDI, Kokkos and DDC
     PC_tree_t conf_pdi = PC_parse_string(PDI_CFG);
     PC_errhandler(PC_NULL_HANDLER);
@@ -311,13 +447,16 @@ int main(int argc, char** argv)
     // Produce mesh
     ddc::Coordinate<X, Y> lower_bounds(-5., -5.);
     ddc::Coordinate<X, Y> upper_bounds(5., 5.);
-    ddc::DiscreteVector<DDimX, DDimY> nb_cells(2000, 2000);
-    /*
-    MesherXY mesher;
-    ddc::DiscreteDomain<DDimX, DDimY> mesh_xy = mesher.template mesh<
-            ddc::TypeSeq<DDimX, DDimY>,
-            ddc::TypeSeq<BSplinesX, BSplinesY>>(lower_bounds, upper_bounds, nb_cells);
-     */
+    int const grid_size = small_run ? 1000 : 2000;
+    // A Fourier period contains N independent vertices on [lower,upper).
+    if (fourier) {
+        ddc::get<X>(upper_bounds)
+                -= (ddc::get<X>(upper_bounds) - ddc::get<X>(lower_bounds)) / grid_size;
+        ddc::get<Y>(upper_bounds)
+                -= (ddc::get<Y>(upper_bounds) - ddc::get<Y>(lower_bounds)) / grid_size;
+        std::cout << "Periodic Fourier reconstruction, " << formulation << '\n';
+    }
+    ddc::DiscreteVector<DDimX, DDimY> const nb_cells(grid_size, grid_size);
     auto const x_dom = ddc::init_discrete_space<DDimX>(DDimX::init<DDimX>(
             ddc::select<X>(lower_bounds),
             ddc::select<X>(upper_bounds),
@@ -379,23 +518,34 @@ int main(int argc, char** argv)
     double const k = mass * v / std::sqrt(1. - v * v);
     double const omega = std::sqrt(k * k + mass * mass);
 
-    double const dx
-            = (ddc::get<X>(upper_bounds) - ddc::get<X>(lower_bounds)) / ddc::get<DDimX>(nb_cells);
-    double const dy
-            = (ddc::get<Y>(upper_bounds) - ddc::get<Y>(lower_bounds)) / ddc::get<DDimY>(nb_cells);
+    std::array<double, 2> const spacing {ddc::step<DDimX>(), ddc::step<DDimY>()};
+    double const dx = fourier ? spacing[0]
+                              : (ddc::get<X>(upper_bounds) - ddc::get<X>(lower_bounds))
+                                        / ddc::get<DDimX>(nb_cells);
+    double const dy = fourier ? spacing[1]
+                              : (ddc::get<Y>(upper_bounds) - ddc::get<Y>(lower_bounds))
+                                        / ddc::get<DDimY>(nb_cells);
     std::cout << "Space sampling = " << std::max(dx, dy)
               << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
-    double const dt_max
-            = 2.0 / std::sqrt(mass * mass + 4.0 / (dx * dx) + 4.0 / (dy * dy)); // TOJUSTIFY
+    // Largest 1D quadratic eigenvalues in units of 1/h² for each scalar mass.
+    double const max_wave = fourier          ? std::numbers::pi
+                            : quadratic_feec ? std::sqrt(mass_quadrature == "simpson" ? 6. : 15.)
+                                             : 2.;
+    double const dt_max = 2.
+                          / std::sqrt(
+                                  mass * mass + max_wave * max_wave / (dx * dx)
+                                  + max_wave * max_wave / (dy * dy));
     double const dt = 0.2 * dt_max;
     std::cout << "Time step = " << dt << " (2*pi/omega = " << 2 * std::numbers::pi / omega
-              << " while CFL condition estimates maximal dt = " << dt_max << ")" << std::endl;
-    std::cout << "Space sampling = " << std::max(dx, dy)
-              << " (2*pi/k = " << 2 * std::numbers::pi / k << ")" << std::endl;
-
+              << " while the linearized CFL estimate gives maximal dt = " << dt_max << ")"
+              << std::endl;
+    // Launch over spatial nodes. Including the singleton scalar index in the
+    // iteration domain leaves only one active lane per warp on CUDA.
     ddc::parallel_for_each(
-            potential.domain(),
-            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+            mesh_xy,
+            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                        elem(node, ddc::DiscreteElement<DummyIndex>());
                 double const x = ddc::coordinate(ddc::DiscreteElement<DDimX>(elem));
                 double const y = ddc::coordinate(ddc::DiscreteElement<DDimY>(elem));
                 // Two Gaussian wave packets
@@ -422,7 +572,7 @@ int main(int argc, char** argv)
     ddc::Chunk potential_grad_alloc(potential_grad_dom, ddc::DeviceAllocator<double>());
     sil::tensor::Tensor potential_grad(potential_grad_alloc);
 
-    // Spatial moments
+    // Scratch cochain for the basis-dependent forward Hodge.
     ddc::Chunk spatial_moments_alloc(potential_grad_dom, ddc::DeviceAllocator<double>());
     sil::tensor::Tensor spatial_moments(spatial_moments_alloc);
 
@@ -430,18 +580,6 @@ int main(int argc, char** argv)
     ddc::Chunk
             reconstructed_spatial_moments_alloc(potential_grad_dom, ddc::DeviceAllocator<double>());
     sil::tensor::Tensor reconstructed_spatial_moments(reconstructed_spatial_moments_alloc);
-    sil::exterior::StagedOperator<sil::exterior::Reconstruction<
-            ddc::TypeSeq<AlphaLow>,
-            decltype(position),
-            ddc::DiscreteElement<DDimX, DDimY>,
-            sil::exterior::CellComplex::Primal,
-            sil::tensor::TensorScalingIndex>>
-            reconstruct_spatial_moments {
-                    Kokkos::DefaultExecutionSpace(),
-                    sil::exterior::Form(reconstructed_spatial_moments),
-                    sil::exterior::Cochain(spatial_moments),
-                    position};
-
     auto spatial_moments_host = ddc::create_mirror_view_and_copy(
             Kokkos::DefaultHostExecutionSpace(),
             reconstructed_spatial_moments);
@@ -466,8 +604,10 @@ int main(int argc, char** argv)
     sil::tensor::Tensor temporal_moment(temporal_moment_alloc);
 
     ddc::parallel_for_each(
-            potential.domain(),
-            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+            mesh_xy,
+            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                        elem(node, ddc::DiscreteElement<DummyIndex>());
                 double const x = ddc::coordinate(ddc::DiscreteElement<DDimX>(elem));
                 double const y = ddc::coordinate(ddc::DiscreteElement<DDimY>(elem));
                 // Group velocity toward the right for left wave packet
@@ -487,21 +627,94 @@ int main(int argc, char** argv)
     auto h_hamiltonian
             = ddc::create_mirror_view_and_copy(Kokkos::DefaultHostExecutionSpace(), hamiltonian);
 
-    // Codifferential
-    auto codifferential
-            = sil::exterior::make_staged_codifferential<MetricIndex, AlphaLow, AlphaLow>(
-                    Kokkos::DefaultExecutionSpace(),
-                    sil::exterior::Cochain(spatial_moments),
-                    metric,
-                    position,
-                    sil::tensor::ConstantScalarExtrapolationRule {});
+    sil::exterior::Formulation const selected_formulation
+            = formulation == "FEEC" ? sil::exterior::Formulation::FEEC
+                                    : sil::exterior::Formulation::StrongFormulation;
+    auto const bind = [&]<bool Local>(
+                              auto builder,
+                              auto evaluator,
+                              auto storage,
+                              auto const& coefficients,
+                              auto const& evaluation_coefficients,
+                              auto const& samples) {
+        // Codifferential
+        auto codifferential
+                = sil::exterior::make_staged_codifferential<MetricIndex, AlphaLow, AlphaLow>(
+                        Kokkos::DefaultExecutionSpace(),
+                        sil::exterior::Cochain(spatial_moments),
+                        metric,
+                        position,
+                        sil::tensor::ConstantScalarExtrapolationRule {});
+
+        return sil::exterior::make_cartesian_scalar_laplacian<AlphaLow, DummyIndex, Local>(
+                Exec(),
+                mesh_xy,
+                spacing,
+                std::move(builder),
+                evaluator,
+                std::move(storage),
+                coefficients,
+                evaluation_coefficients,
+                samples,
+                sil::exterior::CartesianScalarFields {
+                        half_step_potential,
+                        minus_spatial_moments_div,
+                        potential_grad,
+                        spatial_moments,
+                        reconstructed_spatial_moments},
+                codifferential,
+                selected_formulation,
+                order == "2",
+                mass_quadrature == "simpson" ? sil::feec::MassQuadrature::Simpson
+                                             : sil::feec::MassQuadrature::GaussLegendre);
+    };
+    std::move_only_function<void(bool)> laplacian;
+    if (fourier) {
+        laplacian = sil::exterior::make_fourier_scalar_laplacian<AlphaLow>(
+                Exec(),
+                mesh_xy,
+                ddc::ChunkSpan<
+                        double const,
+                        Mesh,
+                        Kokkos::layout_right,
+                        Exec::memory_space>(half_step_potential_alloc.data_handle(), mesh_xy),
+                ddc::ChunkSpan<
+                        double,
+                        Mesh,
+                        Kokkos::layout_right,
+                        Exec::memory_space>(minus_spatial_moments_div_alloc.data_handle(), mesh_xy),
+                reconstructed_spatial_moments,
+                selected_formulation);
+    } else if (method == "splines") {
+        ddc::ChunkSpan<double const, Mesh, Kokkos::layout_right, Exec::memory_space> const
+                samples(half_step_potential_alloc.data_handle(), mesh_xy);
+        laplacian = cubic ? make_spline_laplacian<3>(samples, bind, mesh_xy)
+                          : make_spline_laplacian<1>(samples, bind, mesh_xy);
+    } else {
+        auto const make_reference = [&]<class Basis>() {
+            using Evaluator = basis::
+                    ReferenceCellEvaluator<Basis, decltype(potential_grad), AlphaLow, DDimX, DDimY>;
+            return bind.template operator()<std::is_same_v<Basis, basis::Constant>>(
+                    basis::ReferenceCellBuilder<Exec, DDimX, DDimY>(Exec(), mesh_xy),
+                    Evaluator(mesh_xy),
+                    nullptr,
+                    potential_grad,
+                    potential_grad,
+                    potential_grad);
+        };
+        laplacian = local          ? make_reference.template operator()<basis::Constant>()
+                    : order == "2" ? make_reference.template operator()<basis::Lagrange<2>>()
+                                   : make_reference.template operator()<basis::Lagrange<1>>();
+    }
 
     // ------------------
     // ----- SOLVER -----
     // ------------------
 
     int const nb_iter_between_exports = 100;
-    int const nb_iter = 20000;
+    int const nb_iter = iterations ? iterations : small_run ? nb_iter_between_exports + 1 : 20000;
+    std::cout << "Scalar field: " << method << ", " << formulation << ", " << grid_size << "x"
+              << grid_size << ", " << nb_iter << " iterations" << std::endl;
     ddc::expose_to_pdi("Nt", (nb_iter - 1) / nb_iter_between_exports + 1);
     std::remove("2d_scalar_field.h5");
 
@@ -548,8 +761,10 @@ int main(int argc, char** argv)
         // First half-advect phi by solving dphi/dx^0 = -dH/dpi_0
         ddc::parallel_for_each(
                 Kokkos::DefaultExecutionSpace(),
-                half_step_potential.domain(),
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+                mesh_xy,
+                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                    ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                            elem(node, ddc::DiscreteElement<DummyIndex>());
                     Hamiltonian::State state {};
                     state.potential[0] = potential(elem);
                     state.moments[0] = temporal_moment(elem);
@@ -560,26 +775,17 @@ int main(int argc, char** argv)
                                         * dt / 2.;
                 });
 
-        // Compute the potential gradient
-        sil::exterior::deriv<AlphaLow, DummyIndex>(
-                Kokkos::DefaultExecutionSpace(),
-                sil::exterior::Cochain(potential_grad),
-                sil::exterior::Cochain(half_step_potential),
-                sil::tensor::ClampExtrapolationRule {});
-
-        // For this scalar model, the spatial moments cochain is exactly dphi.
-        ddc::parallel_deepcopy(spatial_moments, potential_grad);
-        // Compute minus the divergence \delta \pi of the spatial moments
-        // The dual closure prescribes zero exterior flux on all four sides.
-        codifferential(
-                sil::exterior::Cochain(minus_spatial_moments_div),
-                sil::exterior::Cochain(spatial_moments));
+        // Here the constitutive law is the identity on spatial forms, so
+        // pi_h = d_h phi. Its Hodge star still depends on reconstruction.
+        laplacian(i % nb_iter_between_exports == 0);
 
         // Compute dpi_0/dx^0 = dH/dphi - \delta \pi from the DeDonder-Weyl equation then perform the whole-step advection
         ddc::parallel_for_each(
                 Kokkos::DefaultExecutionSpace(),
-                minus_spatial_moments_div.domain(),
-                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY, DummyIndex> elem) {
+                mesh_xy,
+                KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                    ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                            elem(node, ddc::DiscreteElement<DummyIndex>());
                     const double half_step_potential_ = half_step_potential(elem);
                     const double temporal_moment_ = temporal_moment(elem);
                     const double minus_spatial_moments_div_ = minus_spatial_moments_div(elem);
@@ -609,9 +815,6 @@ int main(int argc, char** argv)
                 });
 
         if (i % nb_iter_between_exports == 0) {
-            reconstruct_spatial_moments(
-                    sil::exterior::Form(reconstructed_spatial_moments),
-                    sil::exterior::Cochain(spatial_moments));
             ddc::parallel_deepcopy(spatial_moments_host, reconstructed_spatial_moments);
             ddc::parallel_deepcopy(temporal_moment_host, temporal_moment);
             ddc::parallel_deepcopy(potential_host, potential);
@@ -643,13 +846,14 @@ int main(int argc, char** argv)
                             potential.extent<DDimY>() / 2,
                             0));
             std::cout << "Potential center = " << central_potential_value << std::endl;
-#if defined(SIMILIE_ASSERT_EXAMPLE_RESULTS_CORRECTNESS)
             if (!std::isfinite(central_potential_value)) {
                 std::cerr << "ERROR: central potential is not finite at iteration " << i
                           << std::endl;
                 return EXIT_FAILURE;
             }
-            central_potential_values.push_back(central_potential_value);
+#if defined(SIMILIE_ASSERT_EXAMPLE_RESULTS_CORRECTNESS)
+            if (local && !small_run)
+                central_potential_values.push_back(central_potential_value);
 #endif
             double const time = i * dt;
             ddc::PdiEvent("export")
@@ -675,6 +879,24 @@ int main(int argc, char** argv)
     }
 
 #if defined(SIMILIE_ASSERT_EXAMPLE_RESULTS_CORRECTNESS)
+    // The last export can precede the final step by up to 99 iterations.
+    bool const finite = ddc::parallel_transform_reduce(
+            "Check final scalar field",
+            Exec(),
+            mesh_xy,
+            true,
+            ddc::reducer::land<bool>(),
+            KOKKOS_LAMBDA(ddc::DiscreteElement<DDimX, DDimY> node) {
+                ddc::DiscreteElement<DDimX, DDimY, DummyIndex> const
+                        elem(node, ddc::DiscreteElement<DummyIndex>());
+                return Kokkos::isfinite(potential(elem)) && Kokkos::isfinite(temporal_moment(elem));
+            });
+    if (!finite) {
+        std::cerr << "ERROR: nonfinite final scalar field or temporal moment\n";
+        return EXIT_FAILURE;
+    }
+    if (small_run || !local || nb_iter != 20000 || formulation == "FEEC")
+        return EXIT_SUCCESS;
     std::array<double, 200> const expected_central_potential_values
             = {0.67492215011843792,    -0.40246684614292494,   -0.1336233694933959,
                0.58230657047397394,    -0.64970537624010127,   0.29154778164661815,

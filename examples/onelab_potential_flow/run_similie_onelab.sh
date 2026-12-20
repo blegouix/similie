@@ -118,7 +118,10 @@ Mesh 2;
 OnelabRun("SimiLie", "${onelab_client}");
 CONTROL
 rm -f "${mesh_file}" "${result_file}"
+# Concurrent Gmsh processes can share HOME. Give each run its own socket
+# and allow time for cold CUDA initialization before the client connects.
 "${gmsh_executable}" -parse_and_exit -nopopup -v 3 \
+    -setnumber Solver.Timeout 120 -setstring Solver.SocketName ".gmshsock-${geometry_dir##*_}-" \
     -setnumber General.Terminal 1 \
     -setnumber Mesh.Binary 0 \
     -setnumber Mesh.MshFileVersion 2.2 \

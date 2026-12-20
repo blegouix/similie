@@ -142,7 +142,11 @@ Mesh 2;
 OnelabRun("SimiLie", "${onelab_client}");
 EOF
 
+# Separate sockets for jobs sharing HOME and allow for cold CUDA startup.
+socket_id="${control_file%.geo}"
 "${gmsh_executable}" \
+    -setnumber Solver.Timeout 120 \
+    -setstring Solver.SocketName ".gmshsock-${socket_id##*_}-" \
     -parse_and_exit \
     -nopopup \
     -v 3 \

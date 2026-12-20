@@ -628,7 +628,7 @@ orthogonalize(
 }
 
 // Function to find the number at the given index `n` with increasing Hamming weight
-std::vector<bool> index_hamming_weight_code(std::size_t index, std::size_t length)
+inline std::vector<bool> index_hamming_weight_code(std::size_t index, std::size_t length)
 {
     std::size_t count = 0;
     std::vector<bool> bits(length);
