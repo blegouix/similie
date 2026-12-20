@@ -940,6 +940,58 @@ class StrategyComparison(unittest.TestCase):
 
 
 class NumericalReference(unittest.TestCase):
+    def test_center_plane_is_diagnostic_and_does_not_replace_face_gate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            reference_history(root)
+            case = root / "fourier-1-feec" / "N8"
+            case.mkdir(parents=True)
+            hdf = case / "trajectory.h5"
+            reference = np.fromfile(root / "wn_slice_x0_08000.out", dtype="<f8")
+            expected = reference.reshape(512, 512)[::64, ::64]
+            grid = np.arange(8) * (np.pi / 4) - np.pi
+            with h5py.File(hdf, "w") as data:
+                data["position"] = np.stack(
+                    np.meshgrid(grid, grid, grid, indexing="ij"), axis=-1
+                )
+                data["snapshot_0/time"] = [8.0]
+                field = data.create_dataset(
+                    "snapshot_0/vorticity", (8, 8, 8, 3), dtype="f8"
+                )
+                field[4, ..., 2] = expected
+            metrics = compare_vorticity_slice(hdf, root, tolerance=0.1)
+            self.assertFalse(metrics["passed"])
+            self.assertEqual(metrics["relative_l2_error"], 1.0)
+            self.assertEqual(metrics["center_plane"]["relative_l2_error"], 0.0)
+            compared = np.loadtxt(
+                hdf.with_suffix(".vorticity-comparison.csv"), delimiter=",", skiprows=1
+            )
+            np.testing.assert_allclose(compared[:, 6], expected.ravel())
+            write_report(
+                root,
+                "validation",
+                [
+                    dict(
+                        basis="fourier",
+                        order=1,
+                        formulation="feec",
+                        N=8,
+                        steps=500,
+                        solver_seconds=12,
+                        monitor_seconds=6,
+                        export_seconds=2,
+                        wall_seconds=21,
+                    )
+                ],
+            )
+            report = (root / "report.md").read_text()
+            self.assertIn("x/L=0 (diagnostic only)", report)
+            self.assertIn("| 500 | 12.00 | 6.00 | 2.00 | 21.00 |", report)
+            with h5py.File(hdf, "r+") as data:
+                data["position"][4, 0, 0, 0] = 0.1
+            with self.assertRaisesRegex(ValueError, "plane coordinates"):
+                compare_vorticity_slice(hdf, root)
+
     def test_original_inputs_and_centered_periodic_slice_filter(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

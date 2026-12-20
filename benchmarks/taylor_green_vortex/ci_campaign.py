@@ -604,9 +604,24 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
             raise ValueError(
                 "Expected exactly one t=8 snapshot for vorticity comparison"
             )
-        simulation = np.linalg.norm(snapshots[0]["vorticity"][0], axis=-1)
+        field = snapshots[0]["vorticity"]
+        simulation = np.linalg.norm(field[0], axis=-1)
         position = data["position"][0]
-    n = simulation.shape[0]
+        # C3.5 specifies the periodic face. Also check the plane suggested
+        # by the x0 filename, without choosing a plane from the measured error.
+        # Taylor–Green is invariant under (x,y) -> (x+pi,y+pi), so confusing
+        # these planes puts structures half a period apart in y.
+        center = None
+        n = simulation.shape[0]
+        if n % 2 == 0 and field.shape == (n, n, n, 3):
+            midpoint = data["position"][n // 2]
+            if not np.allclose(midpoint[..., 0], 0, atol=1e-12) or not np.allclose(
+                midpoint[..., 1:], position[..., 1:], rtol=0, atol=1e-12
+            ):
+                raise ValueError("Invalid x/L=0 vorticity plane coordinates")
+            center = np.linalg.norm(field[n // 2], axis=-1)
+            if not np.isfinite(center).all():
+                raise ValueError("Nonfinite x/L=0 vorticity")
     coordinates = -np.pi + np.arange(n) * (2 * np.pi / n)
     if (
         simulation.shape != (n, n)
@@ -664,6 +679,14 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
         "max_absolute_error": float(np.max(np.abs(difference))),
         "rms_absolute_error": float(np.sqrt(np.mean(difference**2))),
     }
+    if center is not None:
+        metrics["center_plane"] = {
+            "plane": "x/L=0",
+            "relative_l2_error": float(
+                np.linalg.norm(center - expected) / np.linalg.norm(expected)
+            ),
+            "max_absolute_error": float(np.max(np.abs(center - expected))),
+        }
     if tolerance is not None:
         metrics["passed"] = metrics["relative_l2_error"] < tolerance
     np.savetxt(
@@ -676,10 +699,12 @@ def compare_vorticity_slice(hdf, reference_directory, tolerance=None):
                 expected.ravel(),
                 difference.ravel(),
                 cell_average.ravel(),
+                *([center.ravel()] if center is not None else []),
             )
         ),
         delimiter=",",
-        header="y,z,simulation_vorticity_norm,reference_vorticity_norm,error,filtered_reference_vorticity_norm",
+        header="y,z,simulation_vorticity_norm,reference_vorticity_norm,error,filtered_reference_vorticity_norm"
+        + (",center_plane_vorticity_norm" if center is not None else ""),
         comments="",
     )
     hdf.with_suffix(".vorticity-comparison.json").write_text(
@@ -761,6 +786,24 @@ def write_report(output, phase, entries, error=None):
                         f"| {variant} | {n} | {strategy} | {name} | {metric['max_absolute_error']:.6e} | {metric['relative_l2_error']:.6e} | {'PASS' if metric['passed'] else 'FAIL'} |"
                     )
     if phase == "validation":
+        timed = [entry for entry in entries if "wall_seconds" in entry]
+        if timed:
+            lines.extend(
+                (
+                    "### Trajectory timings",
+                    "",
+                    "Wall time includes setup and all snapshots. Monitoring evaluates the first Runge–Kutta stage reused by the next step.",
+                    "",
+                    "| Basis | Formulation | N | Steps | Solver (s) | Monitoring (s) | Export (s) | Wall (s) |",
+                    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+                )
+            )
+            for entry in timed:
+                lines.append(
+                    f"| {entry['basis']} {entry['order']} | {entry['formulation']} | {entry['N']} | {entry['steps']} | "
+                    f"{entry['solver_seconds']:.2f} | {entry['monitor_seconds']:.2f} | {entry['export_seconds']:.2f} | {entry['wall_seconds']:.2f} |"
+                )
+            lines.append("")
         gate_path = output / "reference-validation.json"
         if gate_path.exists():
             gate = json.loads(gate_path.read_text())
@@ -789,6 +832,11 @@ def write_report(output, phase, entries, error=None):
             lines.append(
                 f"| {path.parent.parent.name} | {path.parent.name[1:]} | nodal vorticity norm at t=8, x/L=-pi | {metric['relative_l2_error']:.3%} | {metric['max_absolute_error']:.6g} |"
             )
+            if "center_plane" in metric:
+                center = metric["center_plane"]
+                lines.append(
+                    f"| {path.parent.parent.name} | {path.parent.name[1:]} | nodal vorticity norm at t=8, x/L=0 (diagnostic only) | {center['relative_l2_error']:.3%} | {center['max_absolute_error']:.6g} |"
+                )
             if "cell_average_relative_l2_error" in metric:
                 lines.append(
                     f"| {path.parent.parent.name} | {path.parent.name[1:]} | vorticity vs cell-averaged reference (historical, diagnostic only) | {metric['cell_average_relative_l2_error']:.3%} | {metric['cell_average_max_absolute_error']:.6g} |"
