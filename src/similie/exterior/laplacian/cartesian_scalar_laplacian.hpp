@@ -7,8 +7,8 @@
 #include <functional>
 
 #include <similie/basis_function/splines.hpp>
-#include <similie/exterior/codifferential/cartesian_codifferential.hpp>
 #include <similie/exterior/codifferential/codifferential.hpp>
+#include <similie/exterior/discrete_hodge_star/cartesian_edge_hodge.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 
 namespace sil::exterior {
@@ -95,16 +95,12 @@ auto make_strong_scalar_action(
 {
     CartesianEdgeHodge<GridX, GridY, Evaluator> const hodge {mesh, evaluator};
     return [=] {
-        if constexpr (Local)
-            codifferential(Cochain(fields.output), Cochain(fields.edges));
-        else
-            cartesian_codifferential<Edge>(
-                    exec,
-                    Cochain(fields.output),
-                    Cochain(fields.weighted_edges),
-                    hodge,
-                    evaluation_coefficients,
-                    codifferential);
+        if constexpr (!Local)
+            hodge.template apply<
+                    Edge>(exec, Cochain(fields.weighted_edges), evaluation_coefficients);
+        codifferential(
+                Cochain(fields.output),
+                Cochain(Local ? fields.edges : fields.weighted_edges));
     };
 }
 

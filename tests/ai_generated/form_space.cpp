@@ -71,8 +71,7 @@ TEST(FormSpace, MixedMappedLaplacian)
                 EXPECT_EQ(size, 5 * n);
                 EXPECT_EQ(complex.space<1>().size(), 9 * n);
                 EXPECT_EQ(complex.space<2>().size(), 4 * n);
-                sil::feec::HodgeLaplacian<0, 2, decltype(complex), Exec::memory_space>
-                        lap(complex, size, 0, complex.space<1>().size());
+                sil::feec::HodgeLaplacian<0, 2, decltype(complex), Exec::memory_space> lap(complex);
                 Kokkos::View<double**> input("potential", size, 1), output("balance", size, 1);
                 auto values = Kokkos::create_mirror(input);
                 // The exact energy of sin(2 y) is 4 pi a, independent of shear.
@@ -90,8 +89,8 @@ TEST(FormSpace, MixedMappedLaplacian)
                 EXPECT_NEAR(energy, 6 * pi, 1.e-10);
                 EXPECT_NEAR(balance, 0., 1.e-11);
                 // Setting the upper flux to Du eliminates the mixed constraint.
-                sil::feec::MixedHodgeSystem<0, 2, decltype(complex), Exec::memory_space>
-                        mixed(complex, size, 0, complex.space<1>().size());
+                sil::feec::MixedHodgeSystem<0, 2, decltype(complex), Exec::memory_space> mixed(
+                        complex);
                 Kokkos::View<double**, Kokkos::LayoutLeft> state("mixed", mixed.size(), 1),
                         residual("residual", mixed.size(), 1);
                 Block const potential = Kokkos::subview(state, std::pair {0, size}, 0);
@@ -124,6 +123,79 @@ TEST(FormSpace, MixedMappedLaplacian)
             }
         }
     }
+}
+
+// With a cell-local constant basis and an orthogonal map each mass is diagonal.
+// Row sums include the clipped supports at the two open ends.
+struct DiagonalInverse
+{
+    std::array<Block, 2> diagonal;
+
+    template <int K>
+    void operator()(Exec const& exec, Block const& data) const
+    {
+        Block const weights = diagonal[K];
+        Kokkos::parallel_for(
+                "diagonal mass solve",
+                Kokkos::RangePolicy<Exec>(exec, 0, data.size()),
+                KOKKOS_LAMBDA(int i) { data(i) /= weights(i); });
+    }
+};
+
+void accumulate(Block const& target, Block const& term)
+{
+    Kokkos::parallel_for(
+            "sum fluxes",
+            target.size(),
+            KOKKOS_LAMBDA(int i) { target(i) += term(i); });
+}
+
+TEST(FormSpace, OneFormFluxElimination)
+{
+    Exec const exec;
+    GaussLegendreQuadrature<1, 1> const line;
+    sil::basis_function::TensorProductBasis<2> const basis({Method::Constant, Method::Constant});
+    Rule const rule(basis, std::array {axis(4, 1.), axis(4, 2.)}, {false, true}, line, line);
+    Shear const map {1.5, 0., .5};
+    sil::feec::GalerkinComplex pairing(exec, rule, map);
+    int const n = pairing.block_size<1>(), lower = pairing.block_size<0>();
+    DiagonalInverse inverse {{Block("node weights", lower), Block("edge weights", n)}};
+    Kokkos::deep_copy(inverse.diagonal[0], 1.);
+    Kokkos::deep_copy(inverse.diagonal[1], 1.);
+    pairing.mass<0>(inverse.diagonal[0]);
+    pairing.mass<1>(inverse.diagonal[1]);
+    sil::feec::GalerkinComplex complex(exec, rule, map, inverse);
+    sil::feec::HodgeLaplacian<1, 2, decltype(complex), Exec::memory_space> lap(complex);
+    // The mixed operator only needs the forward pairings.
+    sil::feec::MixedHodgeSystem<1, 2, decltype(pairing), Exec::memory_space> mixed(pairing);
+    Kokkos::View<double**, Kokkos::LayoutLeft> state("state", mixed.size(), 1),
+            residual("residual", mixed.size(), 1), weak("load", n, 1);
+    Block const u = Kokkos::subview(state, std::pair {0, n}, 0);
+    Block const sigma = Kokkos::subview(state, std::pair {n, n + lower}, 0);
+    Block const tau = Kokkos::subview(state, std::pair {n + lower, int(mixed.size())}, 0);
+    EXPECT_THROW(complex.inverse_mass<0>(u), std::invalid_argument);
+    auto values = Kokkos::create_mirror(u);
+    for (int i = 0; i < n; ++i)
+        values(i) = std::sin(.37 * i);
+    Kokkos::deep_copy(u, values);
+    Block work("work", n), result("laplacian", n);
+    Kokkos::deep_copy(work, u);
+    complex.derivative<1>(u, tau);
+    complex.codifferential<1>(work, sigma);
+    mixed.apply(exec, state, residual);
+    lap.apply(exec, state, weak);
+    Kokkos::deep_copy(work, u);
+    composed_laplacian<1, 2>(complex, work, result, sigma, tau, accumulate);
+    complex.mass<1>(result);
+    auto const rows = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), residual);
+    auto const direct = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), weak);
+    auto const load = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), result);
+    for (int i = 0; i < n; ++i) {
+        EXPECT_NEAR(load(i), direct(i, 0), 1.e-11);
+        EXPECT_NEAR(rows(i, 0), direct(i, 0), 1.e-11);
+    }
+    for (int i = n; i < mixed.size(); ++i)
+        EXPECT_NEAR(rows(i, 0), 0., 1.e-11);
 }
 
 TEST(FormSpace, DualCellsOnMappedStrip)

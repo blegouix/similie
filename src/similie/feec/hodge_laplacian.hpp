@@ -6,6 +6,8 @@
 
 #include <stdexcept>
 
+#include <similie/exterior/laplacian/composed_laplacian.hpp>
+
 #include <Kokkos_Core.hpp>
 
 namespace sil::feec {
@@ -28,6 +30,16 @@ class HodgeLaplacian
 
 public:
     static constexpr bool IS_LINEAR = true, IS_SYMMETRIC = true;
+    explicit HodgeLaplacian(Complex& complex)
+        : HodgeLaplacian(
+                  complex,
+                  complex.template block_size<K>(),
+                  complex.template block_size<K - 1>(),
+                  complex.template block_size<K + 1>())
+    {
+        static_assert(Complex::dimension == Dimension);
+    }
+
     HodgeLaplacian(Complex& complex, std::size_t primal, std::size_t lower, std::size_t upper)
         : m_complex(complex)
         , m_u("potential", primal)
@@ -54,13 +66,10 @@ public:
                 KOKKOS_LAMBDA(int i) { u(i) = source(i, 0); });
         if constexpr (K < Dimension) {
             m_complex.template derivative<K>(u, m_upper);
-            m_complex.template mass<K + 1>(m_upper);
-            m_complex.template transpose<K>(m_upper, balance);
+            exterior::codifferential_load<K + 1>(m_complex, m_upper, balance);
         }
         if constexpr (K > 0) {
-            m_complex.template mass<K>(u);
-            m_complex.template transpose<K - 1>(u, m_lower);
-            m_complex.template inverse_mass<K - 1>(m_lower);
+            exterior::composed_codifferential<K>(m_complex, u, m_lower);
             m_complex.template derivative<K - 1>(m_lower, u);
             m_complex.template mass<K>(u);
         }

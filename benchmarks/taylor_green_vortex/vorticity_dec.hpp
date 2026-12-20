@@ -64,7 +64,6 @@ class VorticityDEC
             Geometric<K, Tensor>,
             typename Geometric<K, Tensor>::staged_storage_type::template rebind<
                     Kokkos::DefaultExecutionSpace>>;
-    using OneCodifferential = Staged<1, VectorTensor>;
     using TwoCodifferential = Staged<2, TwoFormTensor>;
     using ThreeCodifferential = Staged<3, ThreeFormTensor>;
     using InverseMetric = sil::tensor::relabelize_indices_of_t<
@@ -101,7 +100,6 @@ class VorticityDEC
     Field m_one, m_two, m_two_output, m_physical_one, m_physical_two, m_three, m_axial;
     std::unique_ptr<LaplacianOperator<sil::exterior::Cochain<TwoFormTensor>>> m_laplacian;
     std::unique_ptr<TwoCodifferential> m_codifferential;
-    std::unique_ptr<OneCodifferential> m_one_codifferential;
     std::unique_ptr<ThreeCodifferential> m_three_codifferential;
 
     template <class Index, class Storage>
@@ -161,13 +159,6 @@ public:
         m_codifferential = std::make_unique<TwoCodifferential>(
                 Kokkos::DefaultExecutionSpace(),
                 sil::exterior::Cochain(tensor<TwoForm>(m_two)),
-                grid.euclidean_metric(),
-                grid.codifferential_geometry(),
-                sil::tensor::PeriodicExtrapolationRule {},
-                grid.variation());
-        m_one_codifferential = std::make_unique<OneCodifferential>(
-                Kokkos::DefaultExecutionSpace(),
-                sil::exterior::Cochain(tensor<Vector>(m_one)),
                 grid.euclidean_metric(),
                 grid.codifferential_geometry(),
                 sil::tensor::PeriodicExtrapolationRule {},
@@ -399,6 +390,16 @@ public:
                 });
         unpack(m_axial, output);
     }
+    static constexpr int dimension = 3;
+    template <int K>
+    std::size_t block_size() const
+    {
+        if constexpr (K < 0 || K > dimension)
+            return 0;
+        else
+            return m_grid.cells * FormIndex<K>::mem_size();
+    }
+
     // In coordinates scaled by cell measure, incidence is D/h and its
     // Euclidean transpose is h times the reference codifferential.
     // In mapped strong form the staged operator includes physical geometry.
@@ -419,7 +420,7 @@ public:
         auto const source = sil::exterior::Cochain(tensor<FormIndex<K + 1>>(input));
         auto const target = sil::exterior::Cochain(tensor<FormIndex<K>>(output));
         if constexpr (K == 0)
-            (*m_one_codifferential)(target, source);
+            m_grid.one_form_codifferential()(target, source);
         else if constexpr (K == 1)
             (*m_codifferential)(target, source);
         else
@@ -442,10 +443,7 @@ public:
     void pressure_load(Field const& force, Field const& output)
     {
         pack(force, m_one);
-        mass<1>(m_one);
-        (*m_one_codifferential)(
-                sil::exterior::Cochain(m_grid.scalar(output)),
-                sil::exterior::Cochain(tensor<Vector>(m_one)));
+        m_grid.one_form_load(m_one, output, 0);
     }
 
     void derivative_scalar(Field const& input, Field const& edges)
@@ -531,9 +529,7 @@ public:
     template <int K>
     void codifferential(Field const& input, Field const& output)
     {
-        mass<K>(input);
-        transpose<K - 1>(input, output);
-        inverse_mass<K - 1>(output);
+        sil::exterior::composed_codifferential<K>(*this, input, output);
     }
     void positive_laplacian(Field const& input, Field const& output)
     {
@@ -576,15 +572,7 @@ public:
     void negative_codifferential_one_form(Field const& one_cochain, Field const& output)
     {
         pack(one_cochain, m_one);
-        m_grid.mass<Vector>(m_one.data());
-        (*m_one_codifferential)(
-                sil::exterior::Cochain(m_grid.scalar(output)),
-                sil::exterior::Cochain(tensor<Vector>(m_one)));
-        m_grid.mass<Scalar>(output.data(), true);
-        Kokkos::parallel_for(
-                "physical_cochain_divergence",
-                m_grid.cells,
-                KOKKOS_LAMBDA(int i) { output(0, i) *= -1; });
+        m_grid.negative_codifferential(m_one, output, 0);
     }
 
     double closure_rms(Field const& two_cochain)

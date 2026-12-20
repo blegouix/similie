@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include <type_traits>
+#include <utility>
+
 #include <similie/exterior/coboundary/structured_coboundary.hpp>
 #include <similie/exterior/discrete_hodge_star/quadrature_hodge.hpp>
+#include <similie/exterior/laplacian/composed_laplacian.hpp>
 
 #include <Kokkos_Core.hpp>
 
@@ -43,22 +47,31 @@ struct TestFormReduction
  * metric pairing G, including the volume factor. W contributes the
  * logical integration weights exactly once. The same coefficient
  * coordinates are used for incidence, its transpose and the Gram.
+ * An optional inverse action solves M_K x = b in place via
+ * inverse.operator()<K>(exec, block). It is only needed for operators
+ * that return primal coefficients from a load.
  * \important This operator and documentation is fully AI-generated.
  */
-template <class Exec, class Quadrature, class Mapping>
+template <class Exec, class Quadrature, class Mapping, class Inverse = std::nullptr_t>
 class GalerkinComplex
 {
     Exec m_exec;
     Quadrature m_quadrature;
     Mapping m_mapping;
+    Inverse m_inverse;
     using Block = Kokkos::View<double*, typename Exec::memory_space>;
     Block m_work;
 
 public:
-    GalerkinComplex(Exec const& exec, Quadrature const& quadrature, Mapping const& mapping)
+    GalerkinComplex(
+            Exec const& exec,
+            Quadrature const& quadrature,
+            Mapping const& mapping,
+            Inverse inverse = {})
         : m_exec(exec)
         , m_quadrature(quadrature)
         , m_mapping(mapping)
+        , m_inverse(std::move(inverse))
     {
         exterior::validate_mapping(exec, quadrature, mapping);
     }
@@ -67,6 +80,35 @@ public:
     auto space() const
     {
         return m_quadrature.grid().template space<K>();
+    }
+
+    static constexpr int dimension
+            = decltype(std::declval<Quadrature const&>().grid().template space<0>())::dimension;
+
+    // Absent neighbours contribute no block at either end of the complex.
+    template <int K>
+    std::size_t block_size() const
+    {
+        if constexpr (K < 0 || K > dimension)
+            return 0;
+        else
+            return space<K>().size();
+    }
+
+    template <int K>
+    void inverse_mass(Block const& data)
+        requires(!std::is_null_pointer_v<Inverse>)
+    {
+        if (data.size() != space<K>().size())
+            throw std::invalid_argument("Invalid inverse mass dimensions");
+        m_inverse.template operator()<K>(m_exec, data);
+    }
+
+    template <int K>
+    void codifferential(Block const& work, Block const& output)
+        requires(!std::is_null_pointer_v<Inverse>)
+    {
+        exterior::composed_codifferential<K>(*this, work, output);
     }
 
     template <int K>

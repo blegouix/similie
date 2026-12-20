@@ -5,6 +5,7 @@
 #pragma once
 
 #include <similie/basis_function/constant.hpp>
+#include <similie/exterior/cochain.hpp>
 #include <similie/exterior/quadrature/quadrature.hpp>
 
 namespace sil::exterior {
@@ -23,6 +24,20 @@ struct CartesianEdgeHodge
     using Point = basis_function::ReferenceCellPoint<GridX, GridY>;
     ddc::DiscreteDomain<GridX, GridY> mesh;
     Evaluator evaluate;
+
+    template <class Edge, class Exec, CochainType Output, class Coefficients>
+    void apply(Exec const& exec, Output const& output, Coefficients const& coefficients) const
+    {
+        CartesianEdgeHodge const hodge = *this;
+        ddc::parallel_for_each(
+                exec,
+                hodge.mesh,
+                KOKKOS_LAMBDA(Node node) {
+                    for (int axis = 0; axis < 2; ++axis)
+                        output.mem(node, ddc::DiscreteElement<Edge>(axis))
+                                = hodge(node, axis, coefficients);
+                });
+    }
 
     template <class Coefficients>
     KOKKOS_FUNCTION double operator()(Node node, int axis, Coefficients const& coefficients) const

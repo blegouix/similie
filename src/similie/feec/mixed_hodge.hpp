@@ -7,6 +7,8 @@
 #include <cmath>
 #include <stdexcept>
 
+#include <similie/exterior/laplacian/composed_laplacian.hpp>
+
 #include <Kokkos_Core.hpp>
 
 namespace sil::feec {
@@ -32,6 +34,16 @@ class MixedHodgeSystem
 public:
     static constexpr int form_degree = K;
     static constexpr bool IS_LINEAR = true, IS_SYMMETRIC = true;
+
+    explicit MixedHodgeSystem(Complex& complex)
+        : MixedHodgeSystem(
+                  complex,
+                  complex.template block_size<K>(),
+                  complex.template block_size<K - 1>(),
+                  complex.template block_size<K + 1>())
+    {
+        static_assert(Complex::dimension == Dimension);
+    }
 
     MixedHodgeSystem(Complex& complex, std::size_t primal, std::size_t lower, std::size_t upper)
         : m_complex(complex)
@@ -75,12 +87,10 @@ public:
                     Kokkos::RangePolicy<>(exec, 0, tau.size()),
                     KOKKOS_LAMBDA(int i) { upper(i) -= tau(i); });
             m_complex.template mass<K + 1>(upper);
-            m_complex.template mass<K + 1>(tau);
-            m_complex.template transpose<K>(tau, balance);
+            exterior::codifferential_load<K + 1>(m_complex, tau, balance);
         }
         if constexpr (K > 0) {
-            m_complex.template mass<K>(u);
-            m_complex.template transpose<K - 1>(u, lower);
+            exterior::codifferential_load<K>(m_complex, u, lower);
             m_complex.template derivative<K - 1>(sigma, u);
             m_complex.template mass<K>(u);
             m_complex.template mass<K - 1>(sigma);
@@ -180,9 +190,10 @@ public:
                             });
                     for (int step = 1; step < m_steps; ++step) {
                         complex.template derivative<J>(x, derivative);
-                        if (!m_lumped)
-                            complex.template mass<J + 1>(derivative);
-                        complex.template transpose<J>(derivative, residual);
+                        if (m_lumped)
+                            complex.template transpose<J>(derivative, residual);
+                        else
+                            exterior::codifferential_load<J + 1>(complex, derivative, residual);
                         Kokkos::parallel_for(
                                 "graph load",
                                 range,
@@ -244,9 +255,10 @@ public:
                             });
                 }
                 if constexpr (K > 0) {
-                    if (!m_lumped)
-                        complex.template mass<K>(m_system.m_u);
-                    complex.template transpose<K - 1>(m_system.m_u, m_coupling);
+                    if (m_lumped)
+                        complex.template transpose<K - 1>(m_system.m_u, m_coupling);
+                    else
+                        exterior::codifferential_load<K>(complex, m_system.m_u, m_coupling);
                 }
             }
             if constexpr (K > 0)
