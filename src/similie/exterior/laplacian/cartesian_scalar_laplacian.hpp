@@ -175,7 +175,8 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
         EvaluationCoefficients const& evaluation_coefficients,
         Input const& samples,
         CartesianScalarFields<Field, Vector> const& fields,
-        Action apply)
+        Action apply,
+        bool needs_edges = true)
 {
     using Point = basis_function::ReferenceCellPoint<GridX, GridY>;
     static_assert(basis_function::BasisFunctionBuilderNDConcept<Builder, Coefficients, Input>);
@@ -189,11 +190,12 @@ std::move_only_function<void(bool)> make_cartesian_scalar_laplacian(
             storage = std::move(allocation),
             apply = std::move(apply)](bool export_gradient) mutable {
         static_cast<void>(storage);
-        deriv<Edge, Scalar>(
-                exec,
-                Cochain(fields.edges),
-                Cochain(fields.potential),
-                tensor::ClampExtrapolationRule {});
+        if (needs_edges || export_gradient)
+            deriv<Edge, Scalar>(
+                    exec,
+                    Cochain(fields.edges),
+                    Cochain(fields.potential),
+                    tensor::ClampExtrapolationRule {});
         if (!Local || export_gradient)
             builder(coefficients, samples);
         apply();

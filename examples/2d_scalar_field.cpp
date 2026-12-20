@@ -656,18 +656,18 @@ int main(int argc, char** argv)
                     evaluation_coefficients,
                     samples,
                     fields,
-                    std::move(action));
+                    std::move(action),
+                    selected_formulation == sil::exterior::Formulation::StrongFormulation);
         };
         if (selected_formulation == sil::exterior::Formulation::FEEC)
             return prepare(
-                    sil::feec::make_weak_scalar_action<AlphaLow, DummyIndex, Local>(
+                    sil::feec::make_weak_scalar_action<DummyIndex>(
                             Exec(),
                             mesh_xy,
                             spacing,
                             evaluator,
                             evaluation_coefficients,
                             fields,
-                            order == "2",
                             mass_quadrature == "simpson"
                                     ? sil::feec::MassQuadrature::Simpson
                                     : sil::feec::MassQuadrature::GaussLegendre));

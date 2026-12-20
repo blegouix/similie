@@ -132,13 +132,74 @@ TEST(Quadrature, QuadraticScalarMass)
         host(node) = mx[node.uid<X>() - 2] * my[node.uid<Y>() - 1];
     });
     ddc::parallel_deepcopy(field.span_view(), host.span_cview());
-    auto const inverse_x = sil::feec::quadratic_mass_inverse<Exec::memory_space>(x);
-    auto const inverse_y = sil::feec::quadratic_mass_inverse<Exec::memory_space>(y);
-    inverse_x.solve<X, 2>(Exec(), field.span_view());
-    inverse_y.solve<Y, 2>(Exec(), field.span_view());
+    sil::feec::TensorProductGradientGram const
+            gram {sil::feec::reference_gram<Exec::memory_space>(
+                          sil::basis_function::Lagrange<2> {},
+                          x.size() - 1,
+                          .5,
+                          sil::feec::MassQuadrature::GaussLegendre),
+                  sil::feec::reference_gram<Exec::memory_space>(
+                          sil::basis_function::Lagrange<2> {},
+                          y.size() - 1,
+                          2.,
+                          sil::feec::MassQuadrature::GaussLegendre)};
+    gram.solve_mass(Exec(), field.span_view());
     ddc::parallel_deepcopy(host.span_view(), field.span_cview());
     ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
         EXPECT_NEAR(host(node), double(node.uid<X>() == 4 && node.uid<Y>() == 3), 1.e-13);
+    });
+
+    // Apply the stiffness to the recovered unit vector. These are the
+    // exact third columns on the same unit cells, before metric scaling.
+    double const kx[] = {1. / 6., -4. / 3., 7. / 3., -4. / 3., 1. / 6.};
+    double const ky[] = {1. / 6., -4. / 3., 7. / 6. + 1., -1.};
+    ddc::Chunk load(mesh, ddc::DeviceAllocator<double>());
+    gram(Exec(), field.span_cview(), load.span_view());
+    ddc::parallel_deepcopy(host.span_view(), load.span_cview());
+    ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
+        int const i = node.uid<X>() - 2, j = node.uid<Y>() - 1;
+        EXPECT_NEAR(host(node), 4. * kx[i] * my[j] + .25 * mx[i] * ky[j], 1.e-13);
+    });
+}
+
+TEST(Quadrature, MixedLineGrams)
+{
+    using Exec = Kokkos::DefaultExecutionSpace;
+    using Space = Exec::memory_space;
+    using Rule = sil::feec::MassQuadrature;
+    ddc::DiscreteDomain<X, Y> const
+            mesh(ddc::DiscreteElement<X, Y>(3, 2), ddc::DiscreteVector<X, Y>(5, 4));
+    sil::feec::TensorProductGradientGram const
+            gram {sil::feec::reference_gram<
+                          Space>(sil::basis_function::Lagrange<2> {}, 4, 1., Rule::GaussLegendre),
+                  sil::feec::reference_gram<
+                          Space>(sil::basis_function::Constant {}, 3, 1., Rule::GaussLegendre)};
+    ddc::Chunk u(mesh, ddc::DeviceAllocator<double>()), load(mesh, ddc::DeviceAllocator<double>());
+    ddc::Chunk host(mesh, ddc::HostAllocator<double>());
+    // Unit slopes give only boundary fluxes, integrated with the mass
+    // of the other axis. The clipped constant supports have half weight.
+    double const wx[] = {1. / 3., 4. / 3., 2. / 3., 4. / 3., 1. / 3.};
+    double const wy[] = {.5, 1., 1., .5};
+    ddc::host_for_each(mesh, [&](auto node) {
+        host(node) = node.template uid<X>() + node.template uid<Y>();
+    });
+    ddc::parallel_deepcopy(u.span_view(), host.span_cview());
+    gram(Exec(), u.span_cview(), load.span_view());
+    ddc::parallel_deepcopy(host.span_view(), load.span_cview());
+    double const column[] = {-1. / 15., 2. / 15., 8. / 15., 2. / 15., -1. / 15.};
+    ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
+        int const i = node.uid<X>() - 3, j = node.uid<Y>() - 2;
+        EXPECT_NEAR(
+                host(node),
+                ((i == 4) - (i == 0)) * wy[j] + ((j == 3) - (j == 0)) * wx[i],
+                1.e-13);
+        host(node) = column[i] * wy[j];
+    });
+    ddc::parallel_deepcopy(load.span_view(), host.span_cview());
+    gram.solve_mass(Exec(), load.span_view());
+    ddc::parallel_deepcopy(host.span_view(), load.span_cview());
+    ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
+        EXPECT_NEAR(host(node), double(node.uid<X>() == 5), 1.e-13);
     });
 }
 
