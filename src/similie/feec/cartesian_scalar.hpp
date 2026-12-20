@@ -12,10 +12,35 @@
 #include <similie/exterior/laplacian/cartesian_scalar_laplacian.hpp>
 #include <similie/exterior/quadrature/quadrature.hpp>
 
-#include "quadratic_mass.hpp"
-#include "spline_mass.hpp"
+#include "banded_mass.hpp"
 
 namespace sil::feec {
+
+enum class MassQuadrature { Simpson, GaussLegendre };
+
+// The cell width cancels with the volume factor in the gradient Gram matrix.
+template <class Space, class Axis>
+BandedMassInverse<Space> quadratic_mass_inverse(ddc::DiscreteDomain<Axis> const& domain)
+{
+    int const n = domain.size();
+    if (n < 2)
+        throw std::invalid_argument("A scalar mass matrix requires at least one cell");
+    typename BandedMassInverse<Space>::Matrix factor("quadratic mass", n, 3);
+    for (int first = 0; first < n - 1; first += 2) {
+        // Match the linear last element when the cell count is odd.
+        int const p = std::min(2, n - 1 - first);
+        for (int i = 0; i <= p; ++i)
+            for (int j = 0; j <= i; ++j)
+                factor(first + i, i - j) += exterior::quadrature(
+                        exterior::GaussLegendreQuadrature<1, 3>(),
+                        [&](std::array<double, 1> const& point, std::size_t) {
+                            return basis_function::OpenBoundary::weight(i, p, p * point[0])
+                                   * basis_function::OpenBoundary::weight(j, p, p * point[0]);
+                        },
+                        [&](auto const&, std::size_t) { return double(p); });
+    }
+    return BandedMassInverse<Space>(factor);
+}
 
 // Nodal quadrature for the diagonal scalar mass in reference coordinates.
 // A quadratic macro-element spans two cells. An unpaired last cell is linear.
@@ -75,7 +100,51 @@ class SplineGradientGram
 {
     using Bands = Kokkos::View<double** [2], Space>;
     Bands m_x, m_y;
-    SplineMassInverse<Space> m_inverse_x, m_inverse_y;
+    BandedMassInverse<Space> m_inverse_x, m_inverse_y;
+
+    template <class Basis>
+    static BandedMassInverse<Space> mass_inverse(
+            ddc::DiscreteDomain<Basis> const& domain,
+            Bands const& bands)
+    {
+        constexpr int p = Basis::degree();
+        static_assert(p == 1 || p == 3);
+        int const n = domain.size();
+        if (n != bands.extent_int(0) || domain.front().uid() != 0)
+            throw std::invalid_argument("Expected the full spline coefficient domain");
+        typename BandedMassInverse<Space>::Matrix lower("spline mass", n, p + 1), columns;
+        auto const mass = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), bands);
+        for (int i = 0; i < n; ++i)
+            for (int d = 0; d <= p && d <= i; ++d)
+                lower(i, d) = mass(i, p - d, 0);
+        if constexpr (p == 3) {
+            if (n < 6)
+                throw std::invalid_argument("Cubic Greville closure needs four samples");
+            columns = decltype(columns)("Greville boundary constraints", n, 2);
+            auto const& basis = ddc::discrete_space<Basis>();
+            for (int side = 0; side < 2; ++side) {
+                // The two extra Greville values must match the one-sided
+                // interpolants of the first and last four physical samples.
+                auto add = [&](double t, double weight) {
+                    std::array<double, 4> values;
+                    int const first
+                            = basis.eval_basis(
+                                           Kokkos::mdspan<double, Kokkos::extents<std::size_t, 4>>(
+                                                   values.data()),
+                                           ddc::Coordinate<
+                                                   typename Basis::continuous_dimension_type>(
+                                                   side ? n - 3 - t : t))
+                                      .uid();
+                    for (int j = 0; j < 4; ++j)
+                        columns(first + j, side) += weight * values[j];
+                };
+                add(1. / 3., 1.);
+                for (int j = 0; j < 4; ++j)
+                    add(j, -basis_function::OpenBoundary::weight(j, 3, 1. / 3.));
+            }
+        }
+        return BandedMassInverse<Space>(lower, columns);
+    }
 
     template <class Basis>
     static Bands assemble(double spacing)
@@ -119,8 +188,8 @@ public:
             std::array<double, 2> const& spacing)
         : m_x(assemble<BX>(spacing[0]))
         , m_y(assemble<BY>(spacing[1]))
-        , m_inverse_x(ddc::DiscreteDomain<BX>(domain), m_x)
-        , m_inverse_y(ddc::DiscreteDomain<BY>(domain), m_y)
+        , m_inverse_x(mass_inverse(ddc::DiscreteDomain<BX>(domain), m_x))
+        , m_inverse_y(mass_inverse(ddc::DiscreteDomain<BY>(domain), m_y))
     {
     }
 
@@ -129,8 +198,8 @@ public:
             Exec const& exec,
             ddc::ChunkSpan<double, ddc::DiscreteDomain<BX, BY>, Layout, Space> const& field) const
     {
-        m_inverse_x.template solve<BX>(exec, field);
-        m_inverse_y.template solve<BY>(exec, field);
+        m_inverse_x.template solve<BX, BX::degree(), BX::degree() - 1>(exec, field);
+        m_inverse_y.template solve<BY, BY::degree(), BY::degree() - 1>(exec, field);
     }
 
     template <class Exec, class BX, class BY, class Layout, class Output>
@@ -230,12 +299,11 @@ auto make_weak_scalar_action(
         MassQuadrature mass)
 {
     bool const consistent = quadratic && mass == MassQuadrature::GaussLegendre;
-    QuadraticMassInverse<GridX, typename Exec::memory_space> inverse_x;
-    QuadraticMassInverse<GridY, typename Exec::memory_space> inverse_y;
+    BandedMassInverse<typename Exec::memory_space> inverse_x, inverse_y;
     if (consistent) {
-        inverse_x = QuadraticMassInverse<GridX, typename Exec::memory_space>(
+        inverse_x = quadratic_mass_inverse<typename Exec::memory_space>(
                 ddc::DiscreteDomain<GridX>(mesh));
-        inverse_y = QuadraticMassInverse<GridY, typename Exec::memory_space>(
+        inverse_y = quadratic_mass_inverse<typename Exec::memory_space>(
                 ddc::DiscreteDomain<GridY>(mesh));
     }
     return [=] {
@@ -259,8 +327,8 @@ auto make_weak_scalar_action(
                     ddc::DiscreteDomain<GridX, GridY>,
                     Kokkos::layout_right,
                     typename Exec::memory_space> const output(fields.output.data_handle(), mesh);
-            inverse_x(exec, output);
-            inverse_y(exec, output);
+            inverse_x.template solve<GridX, 2>(exec, output);
+            inverse_y.template solve<GridY, 2>(exec, output);
         }
     };
 }

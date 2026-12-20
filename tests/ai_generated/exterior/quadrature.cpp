@@ -6,7 +6,6 @@
 #include <similie/exterior/quadrature/quadrature.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_reconstructed_derivative.hpp>
 #include <similie/feec/cartesian_scalar.hpp>
-#include <similie/feec/quadratic_mass.hpp>
 
 namespace {
 struct X
@@ -133,14 +132,27 @@ TEST(Quadrature, QuadraticScalarMass)
         host(node) = mx[node.uid<X>() - 2] * my[node.uid<Y>() - 1];
     });
     ddc::parallel_deepcopy(field.span_view(), host.span_cview());
-    sil::feec::QuadraticMassInverse<X, Exec::memory_space> const inverse_x(x);
-    sil::feec::QuadraticMassInverse<Y, Exec::memory_space> const inverse_y(y);
-    inverse_x(Exec(), field.span_view());
-    inverse_y(Exec(), field.span_view());
+    auto const inverse_x = sil::feec::quadratic_mass_inverse<Exec::memory_space>(x);
+    auto const inverse_y = sil::feec::quadratic_mass_inverse<Exec::memory_space>(y);
+    inverse_x.solve<X, 2>(Exec(), field.span_view());
+    inverse_y.solve<Y, 2>(Exec(), field.span_view());
     ddc::parallel_deepcopy(host.span_view(), field.span_cview());
     ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
         EXPECT_NEAR(host(node), double(node.uid<X>() == 4 && node.uid<Y>() == 3), 1.e-13);
     });
+}
+
+TEST(Quadrature, InvalidBandedMass)
+{
+    using Inverse = sil::feec::BandedMassInverse<Kokkos::DefaultExecutionSpace::memory_space>;
+    Inverse::Matrix lower("mass", 3, 2), columns("constraints", 3, 2);
+    EXPECT_THROW((Inverse(lower)), std::invalid_argument);
+    for (int i = 0; i < 3; ++i) {
+        lower(i, 0) = 2.;
+        columns(i, 0) = i + 1.;
+        columns(i, 1) = 2. * columns(i, 0);
+    }
+    EXPECT_THROW((Inverse(lower, columns)), std::invalid_argument);
 }
 
 TEST(Quadrature, RejectsFoldedAndDegenerateReconstructionCells)
