@@ -241,6 +241,22 @@ std::vector<IndexedSpan> uniform_spans(
     return result;
 }
 
+// A centred reconstruction visits each possible element origin once.
+// Cardinal splines advance by one knot interval per cell.
+inline int periodic_origins(Reconstruction method)
+{
+    return method == Reconstruction::Lagrange2 ? 2 : 1;
+}
+
+inline Span periodic_span(int order, int cell)
+{
+    if (order < 1 || order > 3)
+        throw std::invalid_argument("Invalid periodic span order");
+    if (order == 3)
+        return {cell - 1, 3, 0, -1};
+    return {cell - cell % order, order};
+}
+
 // A smooth periodic cubic uses the four cardinal weights. At material
 // interfaces rotate the line to a cut and retain the shared end trace.
 // Consumers wrap the resulting support indices modulo the cell count.
@@ -249,13 +265,14 @@ inline std::vector<IndexedSpan> periodic_spans(
         int order,
         std::vector<bool> const& cuts = {})
 {
-    if (cells < order + 1 || (!cuts.empty() && cuts.size() != static_cast<std::size_t>(cells)))
+    if (order < 1 || order > 3 || cells < order + 1
+        || (!cuts.empty() && cuts.size() != static_cast<std::size_t>(cells)))
         throw std::invalid_argument("Invalid periodic span domain");
     auto const cut = std::find(cuts.begin(), cuts.end(), true);
     std::vector<IndexedSpan> result(cells);
-    if (order == 3 && cut == cuts.end()) {
+    if (cut == cuts.end() && (order == 3 || cells % order == 0)) {
         for (int i = 0; i < cells; ++i)
-            result[i] = {{i - 1, 3, 0, -1}, i};
+            result[i] = {periodic_span(order, i), order == 3 ? i : i / order};
         return result;
     }
     int const offset = cut == cuts.end() ? 0 : cut - cuts.begin();

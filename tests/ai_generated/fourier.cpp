@@ -4,7 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <similie/basis_function/periodic_filter.hpp>
-#include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
+#include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
 #include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
 #include <similie/exterior/reduction_and_reconstruction/mapped_vertex_derivative.hpp>
 #include <similie/feec/fourier_mass.hpp>
@@ -231,6 +231,36 @@ TEST(PeriodicStencil, HalfCellTracesAndSkewVertexDerivative)
             SCOPED_TRACE(n);
             SCOPED_TRACE(int(method));
             check_periodic_traces(n, method);
+        }
+}
+
+// Closed-form integrals on unit cells independently check the generated
+// transfer rows. The half-step average is applied by the caller.
+TEST(PeriodicStencil, PolynomialTransferSymbols)
+{
+    using sil::exterior::PeriodicFormSymbol;
+    for (int n : {7, 8, 64})
+        for (int k = 0; k <= n / 2; ++k) {
+            double const angle = 2. * std::numbers::pi * k / n;
+            double const c = std::cos(angle);
+            auto const check =
+                    [&](Reconstruction method, double mean, double projection, double observation) {
+                        SCOPED_TRACE(
+                                ::testing::Message()
+                                << "basis " << int(method) << " mode " << k << " of " << n);
+                        auto const symbol = PeriodicFormSymbol::evaluate(method, angle);
+                        EXPECT_NEAR(symbol.mean, mean, 1.e-12);
+                        EXPECT_NEAR(symbol.vertex_projection, projection, 1.e-12);
+                        EXPECT_NEAR(symbol.vertex_observation, observation, 1.e-12);
+                    };
+            check(Reconstruction::Constant, 1., 1., 1.);
+            check(Reconstruction::Lagrange1, (3. + c) / 4., 1., 1.);
+            check(Reconstruction::Spline1, (3. + c) / 4., 1., 1.);
+            check(Reconstruction::Lagrange2, (11. + c) / 12., (7. - c) / 6., (5. - c) / 4.);
+            check(Reconstruction::Spline3,
+                  (230. + 152. * c + 2. * std::cos(2. * angle)) / (128. * (2. + c)),
+                  (5. + c) / (2. * (2. + c)),
+                  (11. + c) / (4. * (2. + c)));
         }
 }
 

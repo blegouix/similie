@@ -11,7 +11,6 @@
 #include <ddc/ddc.hpp>
 
 #include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
-#include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
 #include <similie/exterior/exterior.hpp>
 #include <similie/exterior/interior_product/staged_vertex_form_composition.hpp>
 #include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>

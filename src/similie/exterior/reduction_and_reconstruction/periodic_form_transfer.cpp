@@ -4,8 +4,10 @@
 
 #include <numbers>
 
+#include <similie/basis_function/form_basis.hpp>
 #include <similie/basis_function/periodic_filter.hpp>
 #include <similie/basis_function/periodic_stencil.hpp>
+#include <similie/exterior/quadrature/quadrature.hpp>
 
 #include "periodic_form_transfer.hpp"
 
@@ -20,28 +22,53 @@ struct TransferRows
     std::vector<double> mean, collocation, projection, observation;
 };
 
+// VertexFormProjection supplies the average of neighbouring vertices.
+// Factor it out of a symmetric half-step row. If a_j is the sum of the
+// weights at -j and j+1, the remaining symmetric stencil satisfies
+// a_0 = c_0 + c_1/2 and 2 a_j = c_j + c_{j+1} for j > 0.
+void factor_average(std::vector<double>& row)
+{
+    double next = 0.;
+    for (int j = int(row.size()) - 1; j > 0; --j) {
+        row[j] = 2. * row[j] - next;
+        next = row[j];
+    }
+    row[0] -= .5 * next;
+}
+
 TransferRows transfer_rows(basis_function::Reconstruction basis)
 {
-    using Method = basis_function::Reconstruction;
-    switch (basis) {
-    case Method::Constant:
+    if (basis == basis_function::Reconstruction::Constant)
         return {{1.}, {1.}, {1.}, {1.}};
-    case Method::Lagrange1:
-    case Method::Spline1:
-        return {{.75, .25}, {1.}, {1.}, {1.}};
-    case Method::Lagrange2:
-        // Average the two quadratic half-step traces for reflection symmetry.
-        return {{11. / 12., 1. / 12.}, {1.}, {7. / 6., -1. / 6.}, {1.25, -.25}};
-    case Method::Spline3:
-        // The cubic collocation row is [1,4,1]/6. Integrating a cardinal
-        // cubic over a centred cell gives [1,76,230,76,1]/384.
-        return {{230. / 384., 152. / 384., 2. / 384.},
-                {2. / 3., 1. / 3.},
-                {5. / 6., 1. / 6.},
-                {11. / 12., 1. / 12.}};
-    default:
-        throw std::invalid_argument("Unknown periodic polynomial basis");
+    TransferRows rows;
+    rows.collocation = basis_function::periodic_collocation(basis);
+    int const origins = basis_function::periodic_origins(basis);
+    auto const add
+            = [&](std::vector<double>& row, int origin, double x, double weight, bool centered) {
+                  auto const line = basis_function::periodic_polynomial_line(basis, origin, x);
+                  for (int i = 0; i < line.count(false); ++i) {
+                      int const offset = line.first + i;
+                      std::size_t const j
+                              = centered ? std::abs(offset) : std::max(-offset, offset - 1);
+                      if (row.size() <= j)
+                          row.resize(j + 1);
+                      row[j] += weight * line.value(i, false);
+                  }
+              };
+    // A centred quadratic interpolant has its middle node at the
+    // sample. Vertex-to-edge transfers average both element origins.
+    GaussLegendreQuadrature<1, 2> const rule;
+    for (std::size_t q = 0; q < rule.size; ++q) {
+        double const x = rule.point(q)[0];
+        add(rows.mean, origins / 2, .5 * x, rule.weight(q), true);
+        for (int p = 0; p < origins; ++p)
+            add(rows.projection, p, x, rule.weight(q) / origins, false);
     }
+    for (int p = 0; p < origins; ++p)
+        add(rows.observation, p, .5, 1. / origins, false);
+    factor_average(rows.projection);
+    factor_average(rows.observation);
+    return rows;
 }
 } // namespace
 

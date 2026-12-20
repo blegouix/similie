@@ -55,6 +55,25 @@ struct MapSample3D
     std::array<Vector, 3> tangent {}, cofactor {};
     double determinant = 0.;
 
+    // Corner bits encode upper endpoints. Accumulate either physical
+    // positions or displacements added to an affine background map.
+    KOKKOS_FUNCTION void add_corner(
+            int corner,
+            Vector const& u,
+            Vector const& widths,
+            Vector const& vertex)
+    {
+        Vector w;
+        for (int d = 0; d < 3; ++d)
+            w[d] = corner & (1 << d) ? u[d] : 1. - u[d];
+        for (int i = 0; i < 3; ++i) {
+            position[i] += vertex[i] * w[0] * w[1] * w[2];
+            for (int d = 0; d < 3; ++d)
+                tangent[d][i] += vertex[i] * (corner & (1 << d) ? 1. : -1.) * w[(d + 1) % 3]
+                                 * w[(d + 2) % 3] / widths[d];
+        }
+    }
+
     KOKKOS_FUNCTION void finish()
     {
         determinant = 0.;
@@ -75,18 +94,18 @@ struct MapSample3D
     // Convert ordered two-forms (xy,xz,yz) to the cyclic convention
     // for the pullback. The change of basis is its own transpose.
     template <int K, class Value>
-    KOKKOS_FUNCTION Value pairing(Value value) const
+    KOKKOS_FUNCTION Value pairing(Value value, bool inverse = false) const
     {
         static_assert(K >= 0 && K <= 3);
-        if constexpr (K == 0)
-            value[0] *= Kokkos::abs(determinant);
-        else if constexpr (K == 3)
-            value[0] /= Kokkos::abs(determinant);
+        if constexpr (K == 0 || K == 3)
+            value[0] *= (K == 0) != inverse ? Kokkos::abs(determinant)
+                                            : 1. / Kokkos::abs(determinant);
         else {
             if constexpr (K == 2)
                 value = Value {value[2], -value[1], value[0]};
-            Field const physical = pushforward<K>(value);
-            value = pullback<3 - K>(physical);
+            // In cyclic coordinates G_2 = G_1^{-1}.
+            value = inverse ? pullback<K>(pushforward<3 - K>(value))
+                            : pullback<3 - K>(pushforward<K>(value));
             if (determinant < 0.)
                 for (double& component : value)
                     component = -component;
@@ -94,6 +113,18 @@ struct MapSample3D
                 value = Value {value[2], -value[1], value[0]};
         }
         return value;
+    }
+
+    // Adapter for interleaved components in tensor storage.
+    template <int K>
+    KOKKOS_FUNCTION void star(double* data, bool inverse = false) const
+    {
+        Form<std::array<double, K == 0 || K == 3 ? 1 : 3>> value;
+        for (std::size_t i = 0; i < value.size(); ++i)
+            value[i] = data[i];
+        value = pairing<K>(value, inverse);
+        for (std::size_t i = 0; i < value.size(); ++i)
+            data[i] = value[i];
     }
 
     KOKKOS_FUNCTION double inverse_jacobian(int logical, int physical) const
@@ -156,17 +187,8 @@ struct MappedCell3D
     operator()(MapSample3D::Vector const& u, MapSample3D::Vector const& widths) const
     {
         MapSample3D sample {};
-        for (int n = 0; n < 8; ++n) {
-            double w[3];
-            for (int d = 0; d < 3; ++d)
-                w[d] = n & (1 << d) ? u[d] : 1. - u[d];
-            for (int i = 0; i < 3; ++i) {
-                sample.position[i] += vertices[n][i] * w[0] * w[1] * w[2];
-                for (int d = 0; d < 3; ++d)
-                    sample.tangent[d][i] += vertices[n][i] * (n & (1 << d) ? 1. : -1.)
-                                            * w[(d + 1) % 3] * w[(d + 2) % 3] / widths[d];
-            }
-        }
+        for (int n = 0; n < 8; ++n)
+            sample.add_corner(n, u, widths, vertices[n]);
         sample.finish();
         return sample;
     }

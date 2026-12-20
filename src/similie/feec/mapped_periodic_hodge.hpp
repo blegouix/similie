@@ -54,11 +54,12 @@ public:
                     map.n * map.n * map.n,
                     KOKKOS_LAMBDA(int i, double& maximum) {
                         Map::Jacobian const j = map.jacobian(i, point);
-                        if (!(j.volume > 0.) || !Kokkos::isfinite(j.volume)) {
+                        if (!(j.determinant > 0.) || !Kokkos::isfinite(j.determinant)) {
                             maximum = HUGE_VAL;
                             return;
                         }
-                        maximum = Kokkos::max(maximum, Kokkos::max(j.volume, 1. / j.volume));
+                        maximum = Kokkos::
+                                max(maximum, Kokkos::max(j.determinant, 1. / j.determinant));
                         for (int a = 0; a < 3; ++a) {
                             double x[3] {}, y[3] {};
                             x[a] = y[a] = 1.;
@@ -99,14 +100,10 @@ public:
         m_residual = Buffer("mapped residual", size);
         m_velocity = Buffer("mapped velocity", size);
         m_form = Buffer("mapped form", size);
-        if (method == Method::Fourier)
-            tabulate(exterior::PeriodicTrapezoidQuadrature<2, 3>());
-        else if (method == Method::Spline3)
-            tabulate(exterior::GaussLegendreQuadrature<3, 4>());
-        else if (method == Method::Lagrange2)
-            tabulate(exterior::GaussLegendreQuadrature<3, 3>(), 8);
-        else
-            tabulate(exterior::GaussLegendreQuadrature<3, 2>());
+        int const origins = basis_function::periodic_origins(method);
+        with_periodic_gram_rule<3>(method, [&](auto const& rule) {
+            tabulate(rule, origins * origins * origins);
+        });
     }
 
     template <class Index>
@@ -246,7 +243,7 @@ public:
                         double* const w = value + 3 * i;
                         j.star<1>(v);
                         // Raise the velocity index and restore cochain units.
-                        double const scale = 1. / (j.volume * map.h * map.h);
+                        double const scale = 1. / (j.determinant * map.h * map.h);
                         auto const result = exterior::interior_product<2>(
                                 Map::Point {scale * v[0], scale * v[1], scale * v[2]},
                                 exterior::Form<Map::Point> {w[2], -w[1], w[0]});

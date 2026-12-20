@@ -5,16 +5,58 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <numbers>
 #include <span>
+#include <stdexcept>
+#include <vector>
 
 #include <similie/basis_function/periodic_filter.hpp>
 #include <similie/basis_function/periodic_stencil.hpp>
+#include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
 
-#include "periodic_hodge_symbol.hpp"
+#include "quadrature_hodge.hpp"
 
 namespace sil::exterior {
+
+struct PeriodicHodgeSymbol
+{
+    double nodal, edge;
+};
+
+// Each row groups opposite offsets. Both degrees use the same change
+// of coordinates from controls to cochains, by the commuting derivative.
+struct PeriodicHodgeRows
+{
+    std::vector<double> nodal, edge, collocation;
+
+    PeriodicHodgeSymbol symbol(double angle) const
+    {
+        auto evaluate = [angle](std::vector<double> const& row) {
+            double result = 0.;
+            for (std::size_t j = 0; j < row.size(); ++j)
+                result += row[j] * std::cos(j * angle);
+            return result;
+        };
+        double const scale = evaluate(collocation);
+        PeriodicHodgeSymbol const result {evaluate(nodal) / scale, evaluate(edge) / scale};
+        if (!(scale > 0. && result.nodal > 0. && result.edge > 0.))
+            throw std::invalid_argument("Invalid periodic Hodge factors");
+        return result;
+    }
+
+    std::vector<PeriodicHodgeSymbol> spectrum(int cells) const
+    {
+        std::vector<PeriodicHodgeSymbol> result(cells);
+        for (int k = 0; k <= cells / 2; ++k) {
+            result[k] = symbol(std::numbers::pi * (2. * k / cells));
+            if (k)
+                result[cells - k] = result[k];
+        }
+        return result;
+    }
+};
 
 /** Tensor-product Hodge factors on a uniform periodic cube.
  * The normalized factors G_k multiply the geometric stars. Consequently
@@ -204,4 +246,104 @@ public:
                 });
     }
 };
+
+namespace detail {
+// Stage the translation-invariant line action by applying the same
+// reconstruction and reduction as on a mapped grid to unit cochains.
+// A reference ring wider than twice the support avoids aliasing local
+// weights, even when the target grid has an odd number of cells.
+struct PeriodicLine
+{
+    using Rule = FormQuadrature<1, Kokkos::HostSpace>;
+    basis_function::TensorProductBasis<1> basis;
+    std::array<Kokkos::View<double*, Kokkos::HostSpace>, 1> coordinates;
+
+    explicit PeriodicLine(basis_function::Reconstruction method, int cells)
+        : basis(std::array {method})
+    {
+        int const n = method == basis_function::Reconstruction::Fourier ? cells
+                                                                        : 2 * (basis.radius() + 1);
+        coordinates[0] = Kokkos::View<double*, Kokkos::HostSpace>("unit line", n + 1);
+        for (int i = 0; i <= n; ++i)
+            coordinates[0](i) = i;
+    }
+
+    template <QuadratureConcept LineRule>
+    Rule volume(LineRule const& rule) const
+    {
+        return Rule(basis, coordinates, {true}, rule);
+    }
+
+    template <int K, class Reduction>
+    std::vector<double> response(Rule const& rule, Reduction const& reduce) const
+    {
+        auto const space = rule.grid().template space<K>();
+        TensorProductReconstruction const evaluator(space);
+        int const n = space.size();
+        Kokkos::View<double*, Kokkos::HostSpace> load("line response", n);
+        int const origins = basis_function::periodic_origins(basis.axes[0]);
+        std::vector<double> row(n / 2 + 1);
+        for (int p = 0; p < origins; ++p) {
+            Kokkos::deep_copy(load, 0.);
+            for (int q = 0; q < rule.size(); ++q) {
+                auto const point = rule.point(q);
+                auto const value
+                        = evaluator(point, [p] KOKKOS_FUNCTION(int i) { return double(i == p); });
+                reduce(evaluator, load, point, value);
+            }
+            for (int i = 0; i < n; ++i)
+                row[std::min(i, n - i)] += load((i + p) % n) / origins;
+        }
+        while (row.size() > 1 && row.back() == 0.)
+            row.pop_back();
+        return row;
+    }
+    template <int K>
+    std::vector<double> dual() const
+    {
+        auto const rule
+                = Rule::dual(basis, coordinates, {true}, K, GaussLegendreQuadrature<1, 2> {});
+        return response<K>(rule, DualCellReduction {rule.grid().template space<K>(), 0});
+    }
+};
+} // namespace detail
+
+inline PeriodicHodgeRows periodic_strong_rows(basis_function::Reconstruction method)
+{
+    if (method == basis_function::Reconstruction::Fourier)
+        throw std::invalid_argument("Fourier uses mode weights");
+    detail::PeriodicLine const line(method, 0);
+    return {line.dual<0>(), line.dual<1>(), basis_function::periodic_collocation(method)};
+}
+
+inline std::vector<PeriodicHodgeSymbol> periodic_strong_spectrum(
+        int cells,
+        basis_function::Reconstruction method)
+{
+    if (cells < 2)
+        throw std::invalid_argument("Invalid periodic line size");
+    if (method != basis_function::Reconstruction::Fourier)
+        return periodic_strong_rows(method).spectrum(cells);
+    std::vector<PeriodicHodgeSymbol> spectrum(cells);
+    for (int k = 0; k <= cells / 2; ++k) {
+        double const angle = std::numbers::pi * (2. * k / cells);
+        double const mean = PeriodicFormSymbol::evaluate(method, angle).mean;
+        spectrum[k] = {mean, 1. / mean};
+        if (k)
+            spectrum[cells - k] = spectrum[k];
+    }
+    return spectrum;
+}
+
+inline PeriodicHodge periodic_strong_hodge(
+        double h,
+        int cells,
+        basis_function::Reconstruction method)
+{
+    if (method == basis_function::Reconstruction::Constant)
+        return {};
+    if (method == basis_function::Reconstruction::Fourier)
+        return PeriodicHodge(h, periodic_strong_spectrum(cells, method));
+    return PeriodicHodge(h, cells, periodic_strong_rows(method));
+}
 } // namespace sil::exterior

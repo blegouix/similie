@@ -8,7 +8,7 @@
 #include <cmath>
 #include <stdexcept>
 
-#include <Kokkos_Core.hpp>
+#include <similie/exterior/reduction_and_reconstruction/mapped_cell.hpp>
 
 namespace sil::exterior {
 
@@ -27,48 +27,7 @@ struct PeriodicMapping
     int n;
     double h;
 
-    struct Jacobian
-    {
-        double j[3][3] {}, inverse[3][3] {}, volume;
-
-        KOKKOS_FUNCTION void factor()
-        {
-            for (int a = 0; a < 3; ++a)
-                for (int b = 0; b < 3; ++b)
-                    inverse[a][b] = j[(b + 1) % 3][(a + 1) % 3] * j[(b + 2) % 3][(a + 2) % 3]
-                                    - j[(b + 1) % 3][(a + 2) % 3] * j[(b + 2) % 3][(a + 1) % 3];
-            volume = 0.;
-            for (int a = 0; a < 3; ++a)
-                volume += j[0][a] * inverse[a][0];
-            if (volume > 0.)
-                for (auto& row : inverse)
-                    for (double& value : row)
-                        value /= volume;
-        }
-
-        template <int K>
-        KOKKOS_FUNCTION void star(double* field, bool invert = false) const
-        {
-            if constexpr (K == 0 || K == 3) {
-                *field *= (K == 0) != invert ? volume : 1. / volume;
-            } else {
-                // Stored two-form components are xy, xz, yz.
-                Point const x = K == 1 ? Point {field[0], field[1], field[2]}
-                                       : Point {field[2], -field[1], field[0]};
-                Point y {};
-                bool const dual = (K == 1) != invert;
-                for (int a = 0; a < 3; ++a)
-                    for (int b = 0; b < 3; ++b)
-                        for (int c = 0; c < 3; ++c)
-                            y[a] += x[b]
-                                    * (dual ? volume * inverse[a][c] * inverse[b][c]
-                                            : j[c][a] * j[c][b] / volume);
-                field[0] = K == 1 ? y[0] : y[2];
-                field[1] = K == 1 ? y[1] : -y[1];
-                field[2] = K == 1 ? y[2] : y[0];
-            }
-        }
-    };
+    using Jacobian = MapSample3D;
 
     KOKKOS_FUNCTION Point position(int i) const
     {
@@ -78,29 +37,34 @@ struct PeriodicMapping
         return x;
     }
 
-    KOKKOS_FUNCTION Jacobian jacobian(int cell, Point const& point) const
+    KOKKOS_FUNCTION Jacobian operator()(std::array<int, 3> const& cell, Point const& point) const
     {
         Jacobian result {};
-        for (int a = 0; a < 3; ++a)
-            result.j[a][a] = 1.;
-        for (int corner = 0; corner < 8; ++corner) {
-            int node = cell;
-            Point weight {};
-            for (int a = 0, step = n * n; a < 3; ++a, step /= n) {
-                bool const upper = corner & (1 << a);
-                if (upper)
-                    node += cell / step % n == n - 1 ? (1 - n) * step : step;
-                weight[a] = upper ? point[a] : 1. - point[a];
-            }
-            for (int a = 0; a < 3; ++a) {
-                double const factor = (corner & (1 << a) ? 1. : -1.) * weight[(a + 1) % 3]
-                                      * weight[(a + 2) % 3] / h;
-                for (int b = 0; b < 3; ++b)
-                    result.j[b][a] += factor * displacement(node, b);
+        for (int d = 0; d < 3; ++d) {
+            result.tangent[d][d] = 1.;
+            result.position[d] = (cell[d] + point[d] - .5 * n) * h;
+        }
+        if (displacement.data()) {
+            for (int corner = 0; corner < 8; ++corner) {
+                int node = 0;
+                for (int d = 0; d < 3; ++d) {
+                    int const i = cell[d] + ((corner >> d) & 1);
+                    node = node * n + (i == n ? 0 : i);
+                }
+                result.add_corner(
+                        corner,
+                        point,
+                        {h, h, h},
+                        {displacement(node, 0), displacement(node, 1), displacement(node, 2)});
             }
         }
-        result.factor();
+        result.finish();
         return result;
+    }
+
+    KOKKOS_FUNCTION Jacobian jacobian(int cell, Point const& point) const
+    {
+        return (*this)({cell / (n * n), cell / n % n, cell % n}, point);
     }
 
     // With cell-local reconstruction the physical components are
@@ -129,7 +93,7 @@ struct PeriodicMapping
         Jacobian const local = jacobian(cell, {0., 0., 0.});
         for (int a = 0; a < 3; ++a)
             for (int b = 0; b < 3; ++b)
-                edges[a] += h * local.j[b][a] * form[b];
+                edges[a] += h * local.tangent[a][b] * form[b];
     }
 
     // Check corner Jacobians and bound logical speeds in the one-norm.
@@ -149,12 +113,12 @@ struct PeriodicMapping
                                 {double(corner & 1),
                                  double((corner >> 1) & 1),
                                  double(corner >> 2)});
-                        if (!(jac.volume > 0.) || !Kokkos::isfinite(jac.volume))
+                        if (!(jac.determinant > 0.) || !Kokkos::isfinite(jac.determinant))
                             value = HUGE_VAL;
                         for (int a = 0; a < 3; ++a) {
                             double norm = 0.;
                             for (int b = 0; b < 3; ++b)
-                                norm += Kokkos::abs(jac.inverse[b][a]);
+                                norm += Kokkos::abs(jac.inverse_jacobian(b, a));
                             value = Kokkos::max(value, norm);
                         }
                     }

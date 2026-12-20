@@ -80,6 +80,37 @@ struct FormBasisLine
     }
 };
 
+// A representative cell of each translated polynomial patch. Offsets
+// are relative to the cell, so these rows also work across a periodic seam.
+inline FormBasisLine periodic_polynomial_line(Reconstruction method, int origin, double offset)
+{
+    if (method == Reconstruction::Fourier)
+        throw std::invalid_argument("Fourier factors have global support");
+    if (method == Reconstruction::Constant)
+        return FormBasisLine::constant(0, 1., offset > .5);
+    Span span = periodic_span(degree(method), origin);
+    span.first -= origin;
+    return FormBasisLine::evaluate(span, 0, 1., offset);
+}
+
+// Nodal samples and integral cochains use the same collocation row.
+// Store the diagonal and the sums of opposite offsets.
+inline std::vector<double> periodic_collocation(Reconstruction method)
+{
+    FormBasisLine const trace = periodic_polynomial_line(method, 0, 0.);
+    std::vector<double> row(1);
+    for (int i = 0; i < trace.count(false); ++i) {
+        double const w = trace.value(i, false);
+        if (w == 0.)
+            continue;
+        std::size_t const j = std::abs(trace.first + i);
+        if (j >= row.size())
+            row.resize(j + 1);
+        row[j] += w;
+    }
+    return row;
+}
+
 /** Tabulate a compatible nodal/edge pair at offsets in each logical cell.
  * A periodic coordinate array includes its upper endpoint for computing
  * widths. The complex identifies the endpoint degrees of freedom.

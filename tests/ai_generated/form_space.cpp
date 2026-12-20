@@ -6,12 +6,12 @@
 
 #include <gtest/gtest.h>
 #include <similie/exterior/concepts.hpp>
-#include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
+#include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
 #include <similie/exterior/quadrature/periodic_trapezoid.hpp>
 #include <similie/feec/galerkin.hpp>
 #include <similie/feec/hodge_laplacian.hpp>
 #include <similie/feec/mixed_hodge.hpp>
-#include <similie/feec/periodic_mass.hpp>
+#include <similie/feec/periodic_hodge.hpp>
 
 namespace {
 using namespace sil::exterior;
