@@ -1,0 +1,10 @@
+<map id="sil::exterior::PatchGradient::Sample" name="sil::exterior::PatchGradient::Sample">
+<area shape="rect" id="Node000001" title=" " alt="" coords="77,276,263,356"/>
+<area shape="rect" id="Node000002" title=" " alt="" coords="5,133,159,213"/>
+<area shape="poly" id="edge1_Node000001_Node000002" title=" " alt="" coords="109,212,139,261,135,264,104,215"/>
+<area shape="rect" id="Node000003" title=" " alt="" coords="87,5,253,71"/>
+<area shape="poly" id="edge2_Node000002_Node000003" title=" " alt="" coords="151,72,119,121,114,118,147,69"/>
+<area shape="rect" id="Node000004" title=" " alt="" coords="183,133,336,213"/>
+<area shape="poly" id="edge4_Node000004_Node000003" title=" " alt="" coords="198,69,215,93,231,118,226,121,210,96,193,73"/>
+<area shape="poly" id="edge3_Node000001_Node000004" title=" " alt="" coords="237,215,206,264,201,261,232,212"/>
+</map>

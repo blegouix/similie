@@ -8,7 +8,8 @@ var searchData=
   ['domaindecompositionoperator_5',['DomainDecompositionOperator',['../classsil_1_1domain__decomposition_1_1DomainDecompositionOperator.html',1,'sil::domain_decomposition']]],
   ['domainexecution_6',['DomainExecution',['../classsil_1_1domain__decomposition_1_1DomainExecution.html',1,'sil::domain_decomposition']]],
   ['domainreference_7',['DomainReference',['../structsil_1_1domain__decomposition_1_1DomainReference.html',1,'sil::domain_decomposition']]],
-  ['dualhodgecochain_8',['DualHodgeCochain',['../structsil_1_1exterior_1_1DualHodgeCochain.html',1,'sil::exterior']]],
-  ['dualsimplexvolume_9',['DualSimplexVolume',['../structsil_1_1exterior_1_1DualSimplexVolume.html',1,'sil::exterior']]],
-  ['dummy_10',['Dummy',['../namespacesil_1_1tensor.html#structsil_1_1tensor_1_1Dummy',1,'sil::tensor']]]
+  ['dualflux_8',['DualFlux',['../structsil_1_1exterior_1_1DualFlux.html',1,'sil::exterior']]],
+  ['dualhodgecochain_9',['DualHodgeCochain',['../structsil_1_1exterior_1_1DualHodgeCochain.html',1,'sil::exterior']]],
+  ['dualsimplexvolume_10',['DualSimplexVolume',['../structsil_1_1exterior_1_1DualSimplexVolume.html',1,'sil::exterior']]],
+  ['dummy_11',['Dummy',['../namespacesil_1_1tensor.html#structsil_1_1tensor_1_1Dummy',1,'sil::tensor']]]
 ];

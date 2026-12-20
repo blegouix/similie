@@ -1,0 +1,7 @@
+<map id="sil::basis_function::FormBasisLine" name="sil::basis_function::FormBasisLine">
+<area shape="rect" id="Node000001" title=" " alt="" coords="110,237,241,437"/>
+<area shape="rect" id="Node000002" title=" " alt="" coords="5,43,172,108"/>
+<area shape="poly" id="edge1_Node000001_Node000002" title=" " alt="" coords="102,108,140,221,135,222,97,109"/>
+<area shape="rect" id="Node000003" href="$namespacesil_1_1basis__function.html#structsil_1_1basis__function_1_1FourierWeight" title=" " alt="" coords="197,5,327,145"/>
+<area shape="poly" id="edge2_Node000001_Node000003" title=" " alt="" coords="244,146,222,214,219,223,214,221,217,212,239,145"/>
+</map>

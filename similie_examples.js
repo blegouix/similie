@@ -7,8 +7,8 @@ var similie_examples =
     [ "ONELAB wrench elasticity", "onelab_elasticity_example.html", null ],
     [ "ONELAB potential flow", "onelab_potential_flow_example.html", null ],
     [ "Taylor–Green vortex", "taylor_green_vortex.html", [
-      [ "Fluid problem", "taylor_green_vortex.html#autotoc_md41", null ],
-      [ "Electromagnetic extensions", "taylor_green_vortex.html#autotoc_md42", null ],
-      [ "Discretization and use", "taylor_green_vortex.html#autotoc_md43", null ]
+      [ "Fluid problem", "taylor_green_vortex.html#autotoc_md49", null ],
+      [ "Electromagnetic extensions", "taylor_green_vortex.html#autotoc_md50", null ],
+      [ "Discretization and use", "taylor_green_vortex.html#autotoc_md51", null ]
     ] ]
 ];

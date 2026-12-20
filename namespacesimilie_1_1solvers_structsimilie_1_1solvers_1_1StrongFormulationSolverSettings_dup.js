@@ -14,5 +14,9 @@ var namespacesimilie_1_1solvers_structsimilie_1_1solvers_1_1StrongFormulationSol
     [ "chebyshev_lower_bound", "namespacesimilie_1_1solvers.html#a4de7785f8718e769cb264e8d3d520d79", null ],
     [ "chebyshev_upper_bound", "namespacesimilie_1_1solvers.html#a1ba1f3c46dec2d4ecc1714880361128f", null ],
     [ "ir_iterations", "namespacesimilie_1_1solvers.html#ac2a6bbe29bac4e4b08516dbd0e8c0721", null ],
-    [ "ir_relaxation_factor", "namespacesimilie_1_1solvers.html#a26c3168a53c18438ae6132c23b4c3cce", null ]
+    [ "ir_relaxation_factor", "namespacesimilie_1_1solvers.html#a26c3168a53c18438ae6132c23b4c3cce", null ],
+    [ "multigrid_relaxation_factor", "namespacesimilie_1_1solvers.html#aedaab1d076c99660326bf5f32c4db490", null ],
+    [ "max_newton_forcing", "namespacesimilie_1_1solvers.html#a0b7d8bc1edab2701ce6561fc055a0769", null ],
+    [ "krylov_method", "namespacesimilie_1_1solvers.html#a1c150eee879466a228331644c8d1f3f8", null ],
+    [ "gmres_krylov_dim", "namespacesimilie_1_1solvers.html#a02226f6d99075ff0e193a9a4bcf5592f", null ]
 ];

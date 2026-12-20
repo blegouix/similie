@@ -1,0 +1,9 @@
+<map id="sil::basis_function::FourierBasis&lt; Grid &gt;" name="sil::basis_function::FourierBasis&lt; Grid &gt;">
+<area shape="rect" id="Node000001" title="One component of a periodic differential form on a uniform grid." alt="" coords="230,163,389,423"/>
+<area shape="rect" id="Node000002" title=" " alt="" coords="5,13,216,78"/>
+<area shape="poly" id="edge1_Node000001_Node000002" title=" " alt="" coords="138,76,222,179,217,182,134,80"/>
+<area shape="rect" id="Node000003" title=" " alt="" coords="240,5,379,85"/>
+<area shape="poly" id="edge2_Node000001_Node000003" title=" " alt="" coords="312,85,312,146,307,146,307,85"/>
+<area shape="rect" id="Node000004" title=" " alt="" coords="403,13,602,78"/>
+<area shape="poly" id="edge3_Node000001_Node000004" title=" " alt="" coords="480,80,401,179,397,176,476,76"/>
+</map>

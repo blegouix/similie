@@ -1,8 +1,19 @@
 var searchData=
 [
-  ['reconstruction_0',['Reconstruction',['../structsil_1_1exterior_1_1Reconstruction.html',1,'sil::exterior']]],
-  ['reduction_1',['Reduction',['../structsil_1_1exterior_1_1Reduction.html',1,'sil::exterior']]],
-  ['resistiveelectrodynamics_2',['ResistiveElectrodynamics',['../classelectrodynamics_1_1ResistiveElectrodynamics.html',1,'electrodynamics.ResistiveElectrodynamics'],['../classsimilie_1_1physics_1_1electrodynamics_1_1ResistiveElectrodynamics.html',1,'similie::physics::electrodynamics::ResistiveElectrodynamics']]],
-  ['resistiveelectromagnetism_3',['ResistiveElectromagnetism',['../classelectromagnetism_1_1ResistiveElectromagnetism.html',1,'electromagnetism.ResistiveElectromagnetism'],['../classsimilie_1_1physics_1_1electromagnetism_1_1ResistiveElectromagnetism.html',1,'similie::physics::electromagnetism::ResistiveElectromagnetism']]],
-  ['resistivemagnetodynamics_4',['ResistiveMagnetodynamics',['../classmagnetodynamics_1_1ResistiveMagnetodynamics.html',1,'magnetodynamics.ResistiveMagnetodynamics'],['../classsimilie_1_1physics_1_1magnetodynamics_1_1ResistiveMagnetodynamics.html',1,'similie::physics::magnetodynamics::ResistiveMagnetodynamics']]]
+  ['patchgradient_0',['PatchGradient',['../structsil_1_1exterior_1_1PatchGradient.html',1,'sil::exterior']]],
+  ['periodicextrapolationrule_1',['PeriodicExtrapolationRule',['../classsil_1_1tensor_1_1PeriodicExtrapolationRule.html',1,'sil::tensor']]],
+  ['periodicformprojection_2',['PeriodicFormProjection',['../classsil_1_1exterior_1_1PeriodicFormProjection.html',1,'sil::exterior']]],
+  ['periodicformreconstruction_3',['PeriodicFormReconstruction',['../classsil_1_1exterior_1_1PeriodicFormReconstruction.html',1,'sil::exterior']]],
+  ['periodicformsymbol_4',['PeriodicFormSymbol',['../structsil_1_1exterior_1_1PeriodicFormSymbol.html',1,'sil::exterior']]],
+  ['periodicformtransfer_5',['PeriodicFormTransfer',['../classsil_1_1exterior_1_1PeriodicFormTransfer.html',1,'sil::exterior']]],
+  ['periodichodge_6',['PeriodicHodge',['../classsil_1_1exterior_1_1PeriodicHodge.html',1,'sil::exterior']]],
+  ['periodichodgerows_7',['PeriodicHodgeRows',['../structsil_1_1exterior_1_1PeriodicHodgeRows.html',1,'sil::exterior']]],
+  ['periodichodgesymbol_8',['PeriodicHodgeSymbol',['../namespacesil_1_1exterior.html#structsil_1_1exterior_1_1PeriodicHodgeSymbol',1,'sil::exterior']]],
+  ['periodicmapping_9',['PeriodicMapping',['../structsil_1_1exterior_1_1PeriodicMapping.html',1,'sil::exterior']]],
+  ['periodictrapezoidquadrature_10',['PeriodicTrapezoidQuadrature',['../structsil_1_1exterior_1_1PeriodicTrapezoidQuadrature.html',1,'sil::exterior']]],
+  ['periodicvertexderivative_11',['PeriodicVertexDerivative',['../classsil_1_1exterior_1_1PeriodicVertexDerivative.html',1,'sil::exterior']]],
+  ['point_12',['Point',['../structsil_1_1exterior_1_1FormQuadrature3D_1_1Point.html',1,'sil::exterior::FormQuadrature3D']]],
+  ['preconditioner_13',['Preconditioner',['../classsil_1_1feec_1_1MixedHodgeSystem_1_1Preconditioner.html',1,'sil::feec::MixedHodgeSystem']]],
+  ['prescribedscalarextrapolationrule_14',['PrescribedScalarExtrapolationRule',['../structsil_1_1tensor_1_1PrescribedScalarExtrapolationRule.html',1,'sil::tensor']]],
+  ['prime_15',['prime',['../structsil_1_1tensor_1_1prime.html',1,'sil::tensor']]]
 ];

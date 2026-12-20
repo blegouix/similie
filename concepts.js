@@ -1,11 +1,19 @@
 var concepts =
 [
     [ "sil", "namespacesil.html", [
+      [ "basis_function", "namespacesil_1_1basis__function.html", [
+        [ "BasisFunctionBuilderConcept", "conceptsil_1_1basis__function_1_1BasisFunctionBuilderConcept.html", null ],
+        [ "BasisFunctionBuilderNDConcept", "conceptsil_1_1basis__function_1_1BasisFunctionBuilderNDConcept.html", null ],
+        [ "BasisFunctionEvaluatorConcept", "conceptsil_1_1basis__function_1_1BasisFunctionEvaluatorConcept.html", null ],
+        [ "BasisFunctionEvaluatorNDConcept", "conceptsil_1_1basis__function_1_1BasisFunctionEvaluatorNDConcept.html", null ],
+        [ "ReferenceCellBasis", "conceptsil_1_1basis__function_1_1ReferenceCellBasis.html", null ]
+      ] ],
       [ "exterior", "namespacesil_1_1exterior.html", [
         [ "CochainType", "conceptsil_1_1exterior_1_1CochainType.html", null ],
         [ "CoboundaryConcept", "conceptsil_1_1exterior_1_1CoboundaryConcept.html", null ],
         [ "DiscreteHodgeStarConcept", "conceptsil_1_1exterior_1_1DiscreteHodgeStarConcept.html", null ],
         [ "ContinuousHodgeStarConcept", "conceptsil_1_1exterior_1_1ContinuousHodgeStarConcept.html", null ],
+        [ "ReconstructionConcept", "conceptsil_1_1exterior_1_1ReconstructionConcept.html", null ],
         [ "ExteriorFieldType", "conceptsil_1_1exterior_1_1ExteriorFieldType.html", null ],
         [ "OperatorInputType", "conceptsil_1_1exterior_1_1OperatorInputType.html", null ],
         [ "OperatorOutputType", "conceptsil_1_1exterior_1_1OperatorOutputType.html", null ],
@@ -20,7 +28,8 @@ var concepts =
         [ "LinearStageableOperatorConcept", "conceptsil_1_1exterior_1_1LinearStageableOperatorConcept.html", null ],
         [ "BilinearStageableOperatorConcept", "conceptsil_1_1exterior_1_1BilinearStageableOperatorConcept.html", null ],
         [ "FormType", "conceptsil_1_1exterior_1_1FormType.html", null ],
-        [ "TensorFormType", "conceptsil_1_1exterior_1_1TensorFormType.html", null ]
+        [ "TensorFormType", "conceptsil_1_1exterior_1_1TensorFormType.html", null ],
+        [ "QuadratureConcept", "conceptsil_1_1exterior_1_1QuadratureConcept.html", null ]
       ] ],
       [ "misc", "namespacesil_1_1misc.html", [
         [ "Specialization", "conceptsil_1_1misc_1_1Specialization.html", null ],

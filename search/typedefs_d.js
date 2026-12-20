@@ -10,5 +10,6 @@ var searchData=
   ['relabelize_5findices_5fin_5ft_7',['relabelize_indices_in_t',['../namespacesil_1_1tensor.html#af08aa7105bc7c2cc41d21dafcef6a9ab',1,'sil::tensor']]],
   ['relabelize_5findices_5fof_5ft_8',['relabelize_indices_of_t',['../namespacesil_1_1tensor.html#a3318cc0d5802ebbef660dc7d3d4044d0',1,'sil::tensor']]],
   ['relabelize_5fmetric_5fin_5fdomain_5ft_9',['relabelize_metric_in_domain_t',['../namespacesil_1_1tensor.html#aefd22d918fda0d05cd9291c73899beda',1,'sil::tensor']]],
-  ['relabelize_5fmetric_5ft_10',['relabelize_metric_t',['../namespacesil_1_1tensor.html#a52cb456914fc937c75c4f9511d9beab2',1,'sil::tensor']]]
+  ['relabelize_5fmetric_5ft_10',['relabelize_metric_t',['../namespacesil_1_1tensor.html#a52cb456914fc937c75c4f9511d9beab2',1,'sil::tensor']]],
+  ['rule_11',['Rule',['../structsil_1_1exterior_1_1DualFlux.html#a5867ca7414af86bfba09ef7d48cec5cf',1,'sil::exterior::DualFlux']]]
 ];

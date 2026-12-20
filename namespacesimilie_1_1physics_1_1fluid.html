@@ -126,7 +126,8 @@ $(function(){initNavTree('namespacesimilie_1_1physics_1_1fluid.html',''); initRe
 
 <div class="header">
   <div class="summary">
-<a href="#nested-classes">Classes</a>  </div>
+<a href="#nested-classes">Classes</a> &#124;
+<a href="#func-members">Functions</a>  </div>
   <div class="headertitle"><div class="title">similie::physics::fluid Namespace Reference</div></div>
 </div><!--header-->
 <div class="contents">
@@ -136,7 +137,97 @@ Classes</h2></td></tr>
 <tr class="memitem:"><td class="memItemLeft" align="right" valign="top">class &#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classsimilie_1_1physics_1_1fluid_1_1IncompressibleNavierStokes.html">IncompressibleNavierStokes</a></td></tr>
 <tr class="memdesc:"><td class="mdescLeft">&#160;</td><td class="mdescRight">Constant-density incompressible Navier-Stokes in vorticity form.  <a href="classsimilie_1_1physics_1_1fluid_1_1IncompressibleNavierStokes.html#details">More...</a><br /></td></tr>
 <tr class="separator:"><td class="memSeparator" colspan="2">&#160;</td></tr>
+</table><table class="memberdecls">
+<tr class="heading"><td colspan="2"><h2 class="groupheader"><a id="func-members" name="func-members"></a>
+Functions</h2></td></tr>
+<tr class="memitem:a1a3e14256fb6ff12c34cdad50ec8d463" id="r_a1a3e14256fb6ff12c34cdad50ec8d463"><td class="memTemplParams" colspan="2">template&lt;class Physics &gt; </td></tr>
+<tr class="memitem:a1a3e14256fb6ff12c34cdad50ec8d463"><td class="memTemplItemLeft" align="right" valign="top">KOKKOS_FUNCTION Physics::Flux&#160;</td><td class="memTemplItemRight" valign="bottom"><a class="el" href="#a1a3e14256fb6ff12c34cdad50ec8d463">diffusive_flux</a> (Physics const &amp;physics, typename Physics::State const &amp;state, typename Physics::VelocityGradient const &amp;gradient, <a class="el" href="classsil_1_1exterior_1_1Form.html">sil::exterior::Form</a>&lt; std::array&lt; double, 3 &gt; &gt; const &amp;temperature_gradient, int normal)</td></tr>
+<tr class="separator:a1a3e14256fb6ff12c34cdad50ec8d463"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a7d39815b50a220e5acaa8e2167a6f2b1" id="r_a7d39815b50a220e5acaa8e2167a6f2b1"><td class="memTemplParams" colspan="2">template&lt;class Physics , class Derivative , class Sample &gt; </td></tr>
+<tr class="memitem:a7d39815b50a220e5acaa8e2167a6f2b1"><td class="memTemplItemLeft" align="right" valign="top">KOKKOS_FUNCTION Physics::Flux&#160;</td><td class="memTemplItemRight" valign="bottom"><a class="el" href="#a7d39815b50a220e5acaa8e2167a6f2b1">transport_divergence</a> (Physics const &amp;physics, Derivative const &amp;derivative, Sample const &amp;sample, int i, int axis)</td></tr>
+<tr class="separator:a7d39815b50a220e5acaa8e2167a6f2b1"><td class="memSeparator" colspan="2">&#160;</td></tr>
 </table>
+<h2 class="groupheader">Function Documentation</h2>
+<a id="a1a3e14256fb6ff12c34cdad50ec8d463" name="a1a3e14256fb6ff12c34cdad50ec8d463"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a1a3e14256fb6ff12c34cdad50ec8d463">&#9670;&#160;</a></span>diffusive_flux()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;class Physics &gt; </div>
+      <table class="memname">
+        <tr>
+          <td class="memname">KOKKOS_FUNCTION Physics::Flux similie::physics::fluid::diffusive_flux </td>
+          <td>(</td>
+          <td class="paramtype">Physics const &amp;</td>          <td class="paramname"><span class="paramname"><em>physics</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">typename Physics::State const &amp;</td>          <td class="paramname"><span class="paramname"><em>state</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">typename Physics::VelocityGradient const &amp;</td>          <td class="paramname"><span class="paramname"><em>gradient</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype"><a class="el" href="classsil_1_1exterior_1_1Form.html">sil::exterior::Form</a>&lt; std::array&lt; double, 3 &gt; &gt; const &amp;</td>          <td class="paramname"><span class="paramname"><em>temperature_gradient</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">int</td>          <td class="paramname"><span class="paramname"><em>normal</em></span>&#160;)</td>
+        </tr>
+      </table>
+</div><div class="memdoc">
+
+<p class="definition">Definition at line <a class="el" href="navier__stokes__fourier_8hpp_source.html#l00015">15</a> of file <a class="el" href="navier__stokes__fourier_8hpp_source.html">navier_stokes_fourier.hpp</a>.</p>
+
+</div>
+</div>
+<a id="a7d39815b50a220e5acaa8e2167a6f2b1" name="a7d39815b50a220e5acaa8e2167a6f2b1"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a7d39815b50a220e5acaa8e2167a6f2b1">&#9670;&#160;</a></span>transport_divergence()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;class Physics , class Derivative , class Sample &gt; </div>
+      <table class="memname">
+        <tr>
+          <td class="memname">KOKKOS_FUNCTION Physics::Flux similie::physics::fluid::transport_divergence </td>
+          <td>(</td>
+          <td class="paramtype">Physics const &amp;</td>          <td class="paramname"><span class="paramname"><em>physics</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">Derivative const &amp;</td>          <td class="paramname"><span class="paramname"><em>derivative</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">Sample const &amp;</td>          <td class="paramname"><span class="paramname"><em>sample</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">int</td>          <td class="paramname"><span class="paramname"><em>i</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">int</td>          <td class="paramname"><span class="paramname"><em>axis</em></span>&#160;)</td>
+        </tr>
+      </table>
+</div><div class="memdoc">
+
+<p class="definition">Definition at line <a class="el" href="navier__stokes__fourier_8hpp_source.html#l00035">35</a> of file <a class="el" href="navier__stokes__fourier_8hpp_source.html">navier_stokes_fourier.hpp</a>.</p>
+
+</div>
+</div>
 </div><!-- contents -->
 </div><!-- doc-content -->
 <!--

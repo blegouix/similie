@@ -1,4 +1,4 @@
 var searchData=
 [
-  ['stencilcoordinates_0',['StencilCoordinates',['../namespacesil_1_1domain__decomposition.html#a3c350af0ff4aecb53650a40496ebd26c',1,'sil::domain_decomposition']]]
+  ['krylovmethod_0',['KrylovMethod',['../namespacesimilie_1_1solvers.html#ad76e9f57bef63c8e066d00c303e0b34d',1,'similie::solvers']]]
 ];

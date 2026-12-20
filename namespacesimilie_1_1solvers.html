@@ -174,6 +174,25 @@ Enumerations</h2></td></tr>
 <br />
  }</td></tr>
 <tr class="separator:abe2dd397f1ada9f78cdbf2166698ab4d"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:ad76e9f57bef63c8e066d00c303e0b34d" id="r_ad76e9f57bef63c8e066d00c303e0b34d"><td class="memItemLeft" align="right" valign="top">enum class &#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34d">KrylovMethod</a> { <br />
+&#160;&#160;<a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34da086247a9b57fde6eefee2a0c4752242d">Automatic</a>
+, <br />
+&#160;&#160;<a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34da8ae552d52f3a24d1e36e99787dd9144d">Cg</a>
+, <br />
+&#160;&#160;<a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34da2dcbb606ea8fc942402856dc528ecfb1">Fcg</a>
+, <br />
+&#160;&#160;<a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34da2f32385635f1c6f2a886243e26b54d68">Gmres</a>
+, <br />
+&#160;&#160;<a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34daeb45fee9b0caf09fbd398009e1e8a22c">Bicgstab</a>
+, <br />
+&#160;&#160;<a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34da47ebd4117e917c12367957ee1d8cbe7a">Gcr</a>
+, <br />
+&#160;&#160;<a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34da19f2a9d021bba862d1d3d9ba8406390e">Idr</a>
+, <br />
+&#160;&#160;<a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34da6c86e4083cbc72334c9ef849de46fcf8">Minres</a>
+<br />
+ }</td></tr>
+<tr class="separator:ad76e9f57bef63c8e066d00c303e0b34d"><td class="memSeparator" colspan="2">&#160;</td></tr>
 </table><table class="memberdecls">
 <tr class="heading"><td colspan="2"><h2 class="groupheader"><a id="func-members" name="func-members"></a>
 Functions</h2></td></tr>
@@ -249,7 +268,7 @@ row_scales</td>
       </table>
 </div><div class="memdoc">
 <div class="textblock">
-<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00148">148</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00156">156</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
 </div><div class="dynheader">
 Collaboration diagram for similie::solvers::StrongFormulationSolverDiagnostics:</div>
 <div class="dyncontent">
@@ -318,15 +337,15 @@ converged = true</td>
       </table>
 </div><div class="memdoc">
 <div class="textblock">
-<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00128">128</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00131">131</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
 </div><div class="dynheader">
 Collaboration diagram for similie::solvers::StrongFormulationSolverSettings:</div>
 <div class="dyncontent">
 <div class="center"><img src="structsimilie_1_1solvers_1_1StrongFormulationSolverSettings__coll__graph.png" border="0" usemap="#asimilie_1_1solvers_1_1StrongFormulationSolverSettings_coll__map" alt="Collaboration graph"/></div>
 <map name="asimilie_1_1solvers_1_1StrongFormulationSolverSettings_coll__map" id="asimilie_1_1solvers_1_1StrongFormulationSolverSettings_coll__map">
-<area shape="rect" title=" " alt="" coords="5,148,195,503"/>
+<area shape="rect" title=" " alt="" coords="5,148,195,597"/>
 <area shape="rect" title=" " alt="" coords="25,5,175,85"/>
-<area shape="poly" title=" " alt="" coords="103,86,103,131,97,131,97,86"/>
+<area shape="poly" title=" " alt="" coords="103,86,103,132,97,132,97,86"/>
 </map>
 </div>
 <table class="fieldtable">
@@ -421,6 +440,30 @@ ir_iterations = 8U</td>
 ir_relaxation_factor = 1.0</td>
 <td class="fielddoc">
 </td></tr>
+<tr><td class="fieldtype">
+<a id="aedaab1d076c99660326bf5f32c4db490" name="aedaab1d076c99660326bf5f32c4db490"></a>double</td>
+<td class="fieldname">
+multigrid_relaxation_factor = 0.8</td>
+<td class="fielddoc">
+</td></tr>
+<tr><td class="fieldtype">
+<a id="a0b7d8bc1edab2701ce6561fc055a0769" name="a0b7d8bc1edab2701ce6561fc055a0769"></a>double</td>
+<td class="fieldname">
+max_newton_forcing = 0.</td>
+<td class="fielddoc">
+</td></tr>
+<tr><td class="fieldtype">
+<a id="a1c150eee879466a228331644c8d1f3f8" name="a1c150eee879466a228331644c8d1f3f8"></a><a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34d">KrylovMethod</a></td>
+<td class="fieldname">
+krylov_method = <a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34da086247a9b57fde6eefee2a0c4752242d">KrylovMethod::Automatic</a></td>
+<td class="fielddoc">
+</td></tr>
+<tr><td class="fieldtype">
+<a id="a02226f6d99075ff0e193a9a4bcf5592f" name="a02226f6d99075ff0e193a9a4bcf5592f"></a>optional&lt; int &gt;</td>
+<td class="fieldname">
+gmres_krylov_dim</td>
+<td class="fielddoc">
+</td></tr>
 </table>
 
 </div>
@@ -451,7 +494,7 @@ ir_relaxation_factor = 1.0</td>
 <tr><td class="fieldname"><a id="a4df37a982e48eea8d30f72d4cbad61c2a1a5f908574ab41634a61e159b4d89220" name="a4df37a982e48eea8d30f72d4cbad61c2a1a5f908574ab41634a61e159b4d89220"></a>PotentialAndMomentsTemporalDerivative&#160;</td><td class="fielddoc"></td></tr>
 </table>
 
-<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00051">51</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00052">52</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
 
 </div>
 </div>
@@ -486,7 +529,41 @@ ir_relaxation_factor = 1.0</td>
 <tr><td class="fieldname"><a id="abe2dd397f1ada9f78cdbf2166698ab4da3e418b9454f381f0f9dc17980803b03e" name="abe2dd397f1ada9f78cdbf2166698ab4da3e418b9454f381f0f9dc17980803b03e"></a>Multigrid&#160;</td><td class="fielddoc"></td></tr>
 </table>
 
-<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00057">57</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00058">58</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
+
+</div>
+</div>
+<a id="ad76e9f57bef63c8e066d00c303e0b34d" name="ad76e9f57bef63c8e066d00c303e0b34d"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#ad76e9f57bef63c8e066d00c303e0b34d">&#9670;&#160;</a></span>KrylovMethod</h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">enum class <a class="el" href="#ad76e9f57bef63c8e066d00c303e0b34d">similie::solvers::KrylovMethod</a></td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel">strong</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<table class="fieldtable">
+<tr><th colspan="2">Enumerator</th></tr><tr><td class="fieldname"><a id="ad76e9f57bef63c8e066d00c303e0b34da086247a9b57fde6eefee2a0c4752242d" name="ad76e9f57bef63c8e066d00c303e0b34da086247a9b57fde6eefee2a0c4752242d"></a>Automatic&#160;</td><td class="fielddoc"></td></tr>
+<tr><td class="fieldname"><a id="ad76e9f57bef63c8e066d00c303e0b34da8ae552d52f3a24d1e36e99787dd9144d" name="ad76e9f57bef63c8e066d00c303e0b34da8ae552d52f3a24d1e36e99787dd9144d"></a>Cg&#160;</td><td class="fielddoc"></td></tr>
+<tr><td class="fieldname"><a id="ad76e9f57bef63c8e066d00c303e0b34da2dcbb606ea8fc942402856dc528ecfb1" name="ad76e9f57bef63c8e066d00c303e0b34da2dcbb606ea8fc942402856dc528ecfb1"></a>Fcg&#160;</td><td class="fielddoc"></td></tr>
+<tr><td class="fieldname"><a id="ad76e9f57bef63c8e066d00c303e0b34da2f32385635f1c6f2a886243e26b54d68" name="ad76e9f57bef63c8e066d00c303e0b34da2f32385635f1c6f2a886243e26b54d68"></a>Gmres&#160;</td><td class="fielddoc"></td></tr>
+<tr><td class="fieldname"><a id="ad76e9f57bef63c8e066d00c303e0b34daeb45fee9b0caf09fbd398009e1e8a22c" name="ad76e9f57bef63c8e066d00c303e0b34daeb45fee9b0caf09fbd398009e1e8a22c"></a>Bicgstab&#160;</td><td class="fielddoc"></td></tr>
+<tr><td class="fieldname"><a id="ad76e9f57bef63c8e066d00c303e0b34da47ebd4117e917c12367957ee1d8cbe7a" name="ad76e9f57bef63c8e066d00c303e0b34da47ebd4117e917c12367957ee1d8cbe7a"></a>Gcr&#160;</td><td class="fielddoc"></td></tr>
+<tr><td class="fieldname"><a id="ad76e9f57bef63c8e066d00c303e0b34da19f2a9d021bba862d1d3d9ba8406390e" name="ad76e9f57bef63c8e066d00c303e0b34da19f2a9d021bba862d1d3d9ba8406390e"></a>Idr&#160;</td><td class="fielddoc"></td></tr>
+<tr><td class="fieldname"><a id="ad76e9f57bef63c8e066d00c303e0b34da6c86e4083cbc72334c9ef849de46fcf8" name="ad76e9f57bef63c8e066d00c303e0b34da6c86e4083cbc72334c9ef849de46fcf8"></a>Minres&#160;</td><td class="fielddoc"></td></tr>
+</table>
+
+<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00129">129</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
 
 </div>
 </div>
@@ -514,7 +591,7 @@ ir_relaxation_factor = 1.0</td>
 </table>
 </div><div class="memdoc">
 
-<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00069">69</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00070">70</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
 
 </div>
 </div>
@@ -541,7 +618,7 @@ ir_relaxation_factor = 1.0</td>
 </table>
 </div><div class="memdoc">
 
-<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00094">94</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l00095">95</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
 
 </div>
 </div>
@@ -584,7 +661,7 @@ template&lt;class ExecSpace , class RHSView , class SolutionView &gt; </div>
 <p>Solve independent loads with one native sparse matrix and preconditioner. </p>
 <dl class="section important"><dt>Important</dt><dd>This operator and documentation is fully AI-generated. An already assembled matrix uses Ginkgo's own application in every solve. Matrix-free evaluation remains available to ordinary operator models. </dd></dl>
 
-<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l01440">1440</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l01566">1566</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
 
 </div>
 </div>
@@ -624,7 +701,7 @@ template&lt;class ExecSpace , class OperatorModel , class RHSViewType , class So
       </table>
 </div><div class="memdoc">
 
-<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l01482">1482</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html#l01608">1608</a> of file <a class="el" href="minimize__strong__formulation__residual_8hpp_source.html">minimize_strong_formulation_residual.hpp</a>.</p>
 
 </div>
 </div>

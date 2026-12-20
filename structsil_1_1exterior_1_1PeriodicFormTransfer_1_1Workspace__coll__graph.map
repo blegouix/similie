@@ -1,0 +1,9 @@
+<map id="sil::exterior::PeriodicFormTransfer::Workspace" name="sil::exterior::PeriodicFormTransfer::Workspace">
+<area shape="rect" id="Node000001" title=" " alt="" coords="192,349,373,469"/>
+<area shape="rect" id="Node000002" title=" " alt="" coords="5,148,232,228"/>
+<area shape="poly" id="edge1_Node000001_Node000002" title=" " alt="" coords="150,227,231,335,227,338,146,230"/>
+<area shape="rect" id="Node000003" title=" " alt="" coords="43,5,195,85"/>
+<area shape="poly" id="edge2_Node000002_Node000003" title=" " alt="" coords="121,86,121,132,116,132,116,86"/>
+<area shape="rect" id="Node000004" title=" " alt="" coords="256,148,419,228"/>
+<area shape="poly" id="edge3_Node000001_Node000004" title=" " alt="" coords="330,229,304,334,299,333,325,228"/>
+</map>

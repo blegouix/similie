@@ -807,10 +807,10 @@ $(function(){initNavTree('exterior_2laplacian_2laplacian_8hpp_source.html',''); 
 <div class="line"><a id="l00680" name="l00680"></a><span class="lineno">  680</span>                ddc::parallel_for_each(</div>
 <div class="line"><a id="l00681" name="l00681"></a><span class="lineno">  681</span>                        <span class="stringliteral">&quot;similie_add_laplacian_contributions&quot;</span>,</div>
 <div class="line"><a id="l00682" name="l00682"></a><span class="lineno">  682</span>                        m_exec,</div>
-<div class="line"><a id="l00683" name="l00683"></a><span class="lineno">  683</span>                        output.domain(),</div>
-<div class="line"><a id="l00684" name="l00684"></a><span class="lineno">  684</span>                        KOKKOS_LAMBDA(<span class="keyword">typename</span> Tensor::discrete_element_type element) {</div>
-<div class="line"><a id="l00685" name="l00685"></a><span class="lineno">  685</span>                            output.mem(element) += contribution.mem(element);</div>
-<div class="line"><a id="l00686" name="l00686"></a><span class="lineno">  686</span>                        });</div>
+<div class="line"><a id="l00683" name="l00683"></a><span class="lineno">  683</span>                        output.non_indices_domain(),</div>
+<div class="line"><a id="l00684" name="l00684"></a><span class="lineno">  684</span>                        KOKKOS_LAMBDA(</div>
+<div class="line"><a id="l00685" name="l00685"></a><span class="lineno">  685</span>                                <span class="keyword">typename</span> Tensor::non_indices_domain_t::discrete_element_type</div>
+<div class="line"><a id="l00686" name="l00686"></a><span class="lineno">  686</span>                                        element) { output[element] += contribution[element]; });</div>
 <div class="line"><a id="l00687" name="l00687"></a><span class="lineno">  687</span>            } <span class="keywordflow">else</span></div>
 <div class="line"><a id="l00688" name="l00688"></a><span class="lineno">  688</span>                <a class="code hl_function" href="namespacesil_1_1exterior.html#aad823b87135ad51b7434d39537d97ae6">deriv&lt;Index, codifferential_index_t&lt;Index, Cochain&gt;</a>&gt;(m_exec, output, lower, primal);</div>
 <div class="line"><a id="l00689" name="l00689"></a><span class="lineno">  689</span>        }</div>
@@ -1264,9 +1264,9 @@ $(function(){initNavTree('exterior_2laplacian_2laplacian_8hpp_source.html',''); 
 <div class="line"><a id="l01129" name="l01129"></a><span class="lineno"> 1129</span>    ddc::parallel_for_each(</div>
 <div class="line"><a id="l01130" name="l01130"></a><span class="lineno"> 1130</span>            <span class="stringliteral">&quot;similie_add_coboundary_of_codifferential_contribution_to_laplacian&quot;</span>,</div>
 <div class="line"><a id="l01131" name="l01131"></a><span class="lineno"> 1131</span>            exec_space,</div>
-<div class="line"><a id="l01132" name="l01132"></a><span class="lineno"> 1132</span>            laplacian_tensor.domain(),</div>
-<div class="line"><a id="l01133" name="l01133"></a><span class="lineno"> 1133</span>            KOKKOS_LAMBDA(<span class="keyword">typename</span> TensorType::discrete_element_type elem) {</div>
-<div class="line"><a id="l01134" name="l01134"></a><span class="lineno"> 1134</span>                laplacian_tensor.mem(elem) += coboundary_of_codifferential_buffer.mem(elem);</div>
+<div class="line"><a id="l01132" name="l01132"></a><span class="lineno"> 1132</span>            laplacian_tensor.non_indices_domain(),</div>
+<div class="line"><a id="l01133" name="l01133"></a><span class="lineno"> 1133</span>            KOKKOS_LAMBDA(<span class="keyword">typename</span> TensorType::non_indices_domain_t::discrete_element_type elem) {</div>
+<div class="line"><a id="l01134" name="l01134"></a><span class="lineno"> 1134</span>                laplacian_tensor[elem] += coboundary_of_codifferential_buffer[elem];</div>
 <div class="line"><a id="l01135" name="l01135"></a><span class="lineno"> 1135</span>            });</div>
 <div class="line"><a id="l01136" name="l01136"></a><span class="lineno"> 1136</span> </div>
 <div class="line"><a id="l01137" name="l01137"></a><span class="lineno"> 1137</span>    <span class="keywordflow">return</span> laplacian_tensor;</div>
@@ -1328,7 +1328,7 @@ $(function(){initNavTree('exterior_2laplacian_2laplacian_8hpp_source.html',''); 
 <div class="ttc" id="aconceptsil_1_1misc_1_1Specialization_html"><div class="ttname"><a href="conceptsil_1_1misc_1_1Specialization.html">sil::misc::Specialization</a></div><div class="ttdef"><b>Definition</b> <a href="specialization_8hpp_source.html#l00023">specialization.hpp:23</a></div></div>
 <div class="ttc" id="aconceptsil_1_1tensor_1_1TensorIndex_html"><div class="ttname"><a href="conceptsil_1_1tensor_1_1TensorIndex.html">sil::tensor::TensorIndex</a></div><div class="ttdef"><b>Definition</b> <a href="tensor__impl_8hpp_source.html#l00112">tensor_impl.hpp:112</a></div></div>
 <div class="ttc" id="aconceptsil_1_1tensor_1_1TensorNatIndex_html"><div class="ttname"><a href="conceptsil_1_1tensor_1_1TensorNatIndex.html">sil::tensor::TensorNatIndex</a></div><div class="ttdef"><b>Definition</b> <a href="tensor__impl_8hpp_source.html#l00117">tensor_impl.hpp:117</a></div></div>
-<div class="ttc" id="anamespaceddc_html"><div class="ttname"><a href="namespaceddc.html">ddc</a></div><div class="ttdef"><b>Definition</b> <a href="signed__discrete__element_8hpp_source.html#l00080">signed_discrete_element.hpp:80</a></div></div>
+<div class="ttc" id="anamespaceddc_html"><div class="ttname"><a href="namespaceddc.html">ddc</a></div><div class="ttdef"><b>Definition</b> <a href="splines_8hpp_source.html#l00494">splines.hpp:494</a></div></div>
 <div class="ttc" id="anamespacesil_1_1exterior_html"><div class="ttname"><a href="namespacesil_1_1exterior.html">sil::exterior</a></div><div class="ttdef"><b>Definition</b> <a href="boundary_8hpp_source.html#l00017">boundary.hpp:17</a></div></div>
 <div class="ttc" id="anamespacesil_1_1exterior_html_a0f14b6579b8587a6d0e54359d6492140a68123c95275511243def4b27f64f4d97"><div class="ttname"><a href="namespacesil_1_1exterior.html#a0f14b6579b8587a6d0e54359d6492140a68123c95275511243def4b27f64f4d97">sil::exterior::CellComplex::Primal</a></div><div class="ttdeci">@ Primal</div></div>
 <div class="ttc" id="anamespacesil_1_1exterior_html_a20cae955e5ed41127556916fd92a2620"><div class="ttname"><a href="namespacesil_1_1exterior.html#a20cae955e5ed41127556916fd92a2620">sil::exterior::laplacian</a></div><div class="ttdeci">TensorType laplacian(ExecSpace const &amp;exec_space, TensorType const &amp;laplacian_tensor, TensorType const &amp;tensor, DerivativeHodgeStarType const &amp;hodge_star, DualDerivativeHodgeStarType const &amp;dual_hodge_star, DerivativeDualTensorBufferType const &amp;dual_tensor_buffer, PrimalExtrapolationRule const &amp;primal_extrapolation={}, DualExtrapolationRule const &amp;dual_extrapolation={})</div><div class="ttdef"><b>Definition</b> <a href="#l01033">exterior/laplacian/laplacian.hpp:1033</a></div></div>

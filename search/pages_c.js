@@ -1,8 +1,5 @@
 var searchData=
 [
-  ['taylor–green_20vortex_0',['Taylor–Green vortex',['../taylor_green_vortex.html',1,'similie_examples']]],
-  ['tensor_20module_1',['The tensor module',['../tensor_module.html',1,'similie_library']]],
-  ['the_20exterior_20module_2',['The exterior module',['../exterior_module.html',1,'similie_library']]],
-  ['the_20physics_20module_3',['The physics module',['../physics_module.html',1,'similie_library']]],
-  ['the_20tensor_20module_4',['The tensor module',['../tensor_module.html',1,'similie_library']]]
+  ['scalar_20field_0',['2D scalar field',['../scalar_field_example.html',1,'similie_examples']]],
+  ['scalar_20laplacian_1',['2D scalar Laplacian',['../scalar_laplacian_example.html',1,'similie_examples']]]
 ];

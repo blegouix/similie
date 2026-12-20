@@ -1,22 +1,6 @@
 var searchData=
 [
-  ['m_5felem_0',['m_elem',['../structsil_1_1exterior_1_1FillReductionOperatorMem.html#a42ffe54a2034c522f05a200507b88b1f',1,'sil::exterior::FillReductionOperatorMem::m_elem'],['../structsil_1_1exterior_1_1FillReconstructionOperatorMem.html#aa8f17a7ceb0370bfdfa4ba4aad6e34a1',1,'sil::exterior::FillReconstructionOperatorMem::m_elem']]],
-  ['m_5fposition_1',['m_position',['../structsil_1_1exterior_1_1FillReductionOperatorMem.html#abeeae2a611d7a813cfff4f53e38b5ce5',1,'sil::exterior::FillReductionOperatorMem::m_position'],['../structsil_1_1exterior_1_1FillReconstructionOperatorMem.html#a14ba4bc3183ee13040f301a64a3eb09c',1,'sil::exterior::FillReconstructionOperatorMem::m_position']]],
-  ['m_5freconstruction_5ftensor_2',['m_reconstruction_tensor',['../structsil_1_1exterior_1_1FillReconstructionOperatorMem.html#a3b59917c4faba6264dc49d05d4a518a1',1,'sil::exterior::FillReconstructionOperatorMem']]],
-  ['m_5freduction_5ftensor_3',['m_reduction_tensor',['../structsil_1_1exterior_1_1FillReductionOperatorMem.html#acd1f56b2fd731373f6413247f5c8f09f',1,'sil::exterior::FillReductionOperatorMem']]],
-  ['magnetic_4',['magnetic',['../classelectromagnetism_1_1Electromagnetism.html#adf168693b1279b5025c6b160639aceaf',1,'electromagnetism::Electromagnetism']]],
-  ['magnetic_5fenergy_5',['magnetic_energy',['../classmagnetodynamics_1_1Magnetodynamics.html#a2ebbce2dceb235d77e3ebdb5ebd65745',1,'magnetodynamics::Magnetodynamics']]],
-  ['magnetic_5ffield_6',['magnetic_field',['../classelectromagnetism_1_1Electromagnetism.html#a2f3930df35ce531ba3fdb0402d3e69dd',1,'electromagnetism.Electromagnetism.magnetic_field'],['../classmagnetodynamics_1_1Magnetodynamics.html#a97c20d701fa8918d4a33d2fc7f326423',1,'magnetodynamics.Magnetodynamics.magnetic_field']]],
-  ['magnetic_5fforce_7',['magnetic_force',['../classelectromagnetic__coupling_1_1ElectromagneticInteraction.html#a0cd37d310f62a24da470ae2f36fc8222',1,'electromagnetic_coupling::ElectromagneticInteraction']]],
-  ['magnetic_5fforce_5fdensity_8',['magnetic_force_density',['../classelectromagnetic__coupling_1_1ElectromagneticInteraction.html#ad5fc6ef1116402e97a3831284aa8dff2',1,'electromagnetic_coupling::ElectromagneticInteraction']]],
-  ['magnetic_5fpower_9',['magnetic_power',['../classelectromagnetic__coupling_1_1ElectromagneticInteraction.html#a0015fb76016581a5da1c3896a1cc4067',1,'electromagnetic_coupling::ElectromagneticInteraction']]],
-  ['mass_10',['mass',['../classelectromagnetic__coupling_1_1ElectromagneticInteraction.html#af289681fb4129211b9ab9ac49ce0579e',1,'electromagnetic_coupling::ElectromagneticInteraction']]],
-  ['matrix_11',['matrix',['../namespacesimilie_1_1solvers.html#a88cf46ac1cefd9f80bf45c58bdcef98a',1,'similie::solvers::AssembledLinearSystem']]],
-  ['max_5fiterations_12',['max_iterations',['../namespacesimilie_1_1solvers.html#ade4cdbaae3f1c5df0d998c58c2ffc1b1',1,'similie::solvers::StrongFormulationSolverSettings']]],
-  ['max_5fsize_13',['MAX_SIZE',['../classsil_1_1exterior_1_1LocalChain.html#aa3b893ad84097a496dcadcf4fff20d03',1,'sil::exterior::LocalChain']]],
-  ['measures_14',['measures',['../classsil_1_1exterior_1_1VertexReconstructedDerivative.html#a649560e3ec41548ff11cdc041446398e',1,'sil::exterior::VertexReconstructedDerivative']]],
-  ['mechanical_5fforce_15',['mechanical_force',['../classelectromagnetic__coupling_1_1ElectromagneticInteraction.html#a905c22a5e2d3a0779925f79c366536f8',1,'electromagnetic_coupling::ElectromagneticInteraction']]],
-  ['momentum_16',['momentum',['../classelectromagnetic__coupling_1_1ElectromagneticInteraction.html#a68f82d7d7c2c2c1f47a1ff8e56111c2b',1,'electromagnetic_coupling.ElectromagneticInteraction.momentum'],['../classnavier__stokes__fourier_1_1NavierStokesFourier.html#a6d7e55f684abe52999bd2cd347ae07ea',1,'navier_stokes_fourier.NavierStokesFourier.momentum']]],
-  ['momentum_5fflux_17',['momentum_flux',['../classmagnetodynamics_1_1Magnetodynamics.html#a375a3f1ea8b00c31097ef3c4af3890b5',1,'magnetodynamics::Magnetodynamics']]],
-  ['momentum_5fsource_18',['momentum_source',['../structsimilie_1_1physics_1_1coupling_1_1ElectromagneticExchange.html#a7a28ce7a9d6ec143ba35ad5ba32585d1',1,'similie::physics::coupling::ElectromagneticExchange']]]
+  ['line_0',['line',['../structsil_1_1exterior_1_1FormQuadrature3D_1_1Point.html#a07ccf0d9fe0a82a873ad45f474af70b1',1,'sil::exterior::FormQuadrature3D::Point']]],
+  ['lorentz_5fforce_1',['lorentz_force',['../classmagnetodynamics_1_1Magnetodynamics.html#a246b536ff41d0373b0e818e48c507af3',1,'magnetodynamics::Magnetodynamics']]],
+  ['lower_2',['lower',['../structsil_1_1exterior_1_1DualFlux.html#a6da3e31644abffad564c6a1ddfffca1a',1,'sil::exterior::DualFlux::lower'],['../structsil_1_1exterior_1_1FormQuadrature3D_1_1Point.html#a890b699cb41b271c72d513a5fd6508aa',1,'sil::exterior::FormQuadrature3D::Point::lower']]]
 ];

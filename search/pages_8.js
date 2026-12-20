@@ -1,7 +1,4 @@
 var searchData=
 [
-  ['onelab_20inductor_0',['ONELAB inductor',['../onelab_inductor_example.html',1,'similie_examples']]],
-  ['onelab_20interface_1',['ONELAB Interface',['../onelab_interface.html',1,'']]],
-  ['onelab_20potential_20flow_2',['ONELAB potential flow',['../onelab_potential_flow_example.html',1,'similie_examples']]],
-  ['onelab_20wrench_20elasticity_3',['ONELAB wrench elasticity',['../onelab_elasticity_example.html',1,'similie_examples']]]
+  ['module_0',['module',['../domain_decomposition.html',1,'Domain decomposition module'],['../basis_function_module.html',1,'The basis_function module'],['../exterior_module.html',1,'The exterior module'],['../physics_module.html',1,'The physics module'],['../tensor_module.html',1,'The tensor module']]]
 ];

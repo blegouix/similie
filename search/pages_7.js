@@ -1,4 +1,5 @@
 var searchData=
 [
-  ['module_0',['module',['../domain_decomposition.html',1,'Domain decomposition module'],['../exterior_module.html',1,'The exterior module'],['../physics_module.html',1,'The physics module'],['../tensor_module.html',1,'The tensor module']]]
+  ['laplacian_0',['Laplacian',['../scalar_laplacian_example.html',1,'2D scalar Laplacian'],['../vector_laplacian_example.html',1,'2D vector Laplacian']]],
+  ['library_1',['Library',['../similie_library.html',1,'']]]
 ];

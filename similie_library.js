@@ -30,16 +30,27 @@ var similie_library =
         [ "Laplacian", "exterior_module.html#autotoc_md33", null ]
       ] ]
     ] ],
+    [ "The basis_function module", "basis_function_module.html", [
+      [ "Compatibility with the exterior derivative", "basis_function_module.html#autotoc_md34", null ],
+      [ "The four basis families", "basis_function_module.html#autotoc_md35", [
+        [ "Cell-local constant form", "basis_function_module.html#autotoc_md36", null ],
+        [ "Lagrange polynomials", "basis_function_module.html#autotoc_md37", null ],
+        [ "B-splines", "basis_function_module.html#autotoc_md38", null ],
+        [ "Fourier modes", "basis_function_module.html#autotoc_md39", null ]
+      ] ],
+      [ "Mixing bases on a mapped mesh", "basis_function_module.html#autotoc_md40", null ],
+      [ "Builders, evaluators and adjoints", "basis_function_module.html#autotoc_md41", null ]
+    ] ],
     [ "Domain decomposition module", "domain_decomposition.html", [
-      [ "Domain graph and field ownership", "domain_decomposition.html#autotoc_md34", null ],
-      [ "Differential operators and assembly", "domain_decomposition.html#autotoc_md35", null ]
+      [ "Domain graph and field ownership", "domain_decomposition.html#autotoc_md42", null ],
+      [ "Differential operators and assembly", "domain_decomposition.html#autotoc_md43", null ]
     ] ],
     [ "The physics module", "physics_module.html", [
-      [ "Scalar field", "physics_module.html#autotoc_md36", null ],
-      [ "Potential flow", "physics_module.html#autotoc_md37", null ],
-      [ "Magnetostatics", "physics_module.html#autotoc_md38", null ],
-      [ "Elasticity", "physics_module.html#autotoc_md39", [
-        [ "Local material Hodge in 2D", "physics_module.html#autotoc_md40", null ]
+      [ "Scalar field", "physics_module.html#autotoc_md44", null ],
+      [ "Potential flow", "physics_module.html#autotoc_md45", null ],
+      [ "Magnetostatics", "physics_module.html#autotoc_md46", null ],
+      [ "Elasticity", "physics_module.html#autotoc_md47", [
+        [ "Local material Hodge in 2D", "physics_module.html#autotoc_md48", null ]
       ] ]
     ] ]
 ];

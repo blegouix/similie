@@ -138,7 +138,7 @@ Collaboration diagram for sil::exterior::OperatorActingOnCochainInPlaceOfForm&lt
 <div class="dyncontent">
 <div class="center"><img src="classsil_1_1exterior_1_1OperatorActingOnCochainInPlaceOfForm__coll__graph.png" border="0" usemap="#asil_1_1exterior_1_1OperatorActingOnCochainInPlaceOfForm_3_01Operator_01_4_coll__map" alt="Collaboration graph"/></div>
 <map name="asil_1_1exterior_1_1OperatorActingOnCochainInPlaceOfForm_3_01Operator_01_4_coll__map" id="asil_1_1exterior_1_1OperatorActingOnCochainInPlaceOfForm_3_01Operator_01_4_coll__map">
-<area shape="rect" title=" " alt="" coords="5,5,272,195"/>
+<area shape="rect" title=" " alt="" coords="5,5,272,215"/>
 </map>
 </div>
 <table class="memberdecls">
@@ -155,6 +155,10 @@ Public Member Functions</h2></td></tr>
 requires (sizeof...(Inputs) &gt; 0 &amp;&amp; ((CochainType&lt;Inputs&gt; || misc::Specialization&lt;Inputs, <a class="el" href="classsil_1_1exterior_1_1Cosimplex.html">Cosimplex</a>&gt;) &amp;&amp; ...) &amp;&amp; requires(Operator const&amp; operation, TransferIn const&amp; transfer_in, TransferOut const&amp; transfer_out, Inputs const&amp;... inputs) { requires (FormType&lt;decltype(transfer_in(inputs))&gt; &amp;&amp; ...); requires FormType&lt;decltype(operation(transfer_in(inputs)...))&gt;; requires (CochainType&lt;decltype(transfer_out(operation(transfer_in(inputs)...)))&gt; || misc::Specialization&lt;decltype(transfer_out(operation(transfer_in(inputs)...))), <a class="el" href="classsil_1_1exterior_1_1Cosimplex.html">Cosimplex</a>&gt;); })</td></tr>
 <tr class="memitem:a0acb59641e2f82f3dc842cd23fb9ebb9"><td class="memTemplItemLeft" align="right" valign="top">KOKKOS_FUNCTION auto&#160;</td><td class="memTemplItemRight" valign="bottom"><a class="el" href="#a0acb59641e2f82f3dc842cd23fb9ebb9">operator()</a> (TransferIn const &amp;transfer_in, TransferOut const &amp;transfer_out, Inputs const &amp;... inputs) const</td></tr>
 <tr class="separator:a0acb59641e2f82f3dc842cd23fb9ebb9"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a57be8d8dcd074d6bb112de538516fa1c" id="r_a57be8d8dcd074d6bb112de538516fa1c"><td class="memTemplParams" colspan="2">template&lt;class Exec , CochainType Output, CochainType... Inputs, FormType... Buffers, FormType Transformed, class <a class="el" href="structsil_1_1exterior_1_1Reconstruction.html">Reconstruction</a> , class <a class="el" href="structsil_1_1exterior_1_1Reduction.html">Reduction</a> , class... Arguments&gt; </td></tr>
+<tr class="memitem:a57be8d8dcd074d6bb112de538516fa1c"><td class="memTemplItemLeft" align="right" valign="top">Output&#160;</td><td class="memTemplItemRight" valign="bottom"><a class="el" href="#a57be8d8dcd074d6bb112de538516fa1c">integrate</a> (Exec const &amp;exec, Output const &amp;output, std::tuple&lt; Inputs... &gt; const &amp;inputs, std::tuple&lt; Buffers... &gt; const &amp;buffers, Transformed const &amp;transformed, <a class="el" href="structsil_1_1exterior_1_1Reconstruction.html">Reconstruction</a> &amp;reconstruct, <a class="el" href="structsil_1_1exterior_1_1Reduction.html">Reduction</a> const &amp;reduce, Arguments const &amp;... arguments) const</td></tr>
+<tr class="memdesc:a57be8d8dcd074d6bb112de538516fa1c"><td class="mdescLeft">&#160;</td><td class="mdescRight">Apply a pointwise operator wherever the reduction requests a sample.  <br /></td></tr>
+<tr class="separator:a57be8d8dcd074d6bb112de538516fa1c"><td class="memSeparator" colspan="2">&#160;</td></tr>
 <tr class="memitem:a041573deeb6dccd04ae2b765e715b616" id="r_a041573deeb6dccd04ae2b765e715b616"><td class="memTemplParams" colspan="2">template&lt;class Exec , CochainType Output, class... Inputs, class... Buffers, FormType Transformed, class TransferIn , class TransferOut , class... Arguments&gt; </td></tr>
 <tr class="memitem:a041573deeb6dccd04ae2b765e715b616"><td class="memTemplItemLeft" align="right" valign="top">Output&#160;</td><td class="memTemplItemRight" valign="bottom"><a class="el" href="#a041573deeb6dccd04ae2b765e715b616">operator()</a> (Exec const &amp;exec, Output const &amp;output, std::tuple&lt; Inputs... &gt; const &amp;inputs, std::tuple&lt; Buffers... &gt; const &amp;buffers, Transformed const &amp;transformed, TransferIn const &amp;transfer_in, TransferOut const &amp;transfer_out, Arguments const &amp;... arguments) const</td></tr>
 <tr class="separator:a041573deeb6dccd04ae2b765e715b616"><td class="memSeparator" colspan="2">&#160;</td></tr>
@@ -162,7 +166,7 @@ requires (sizeof...(Inputs) &gt; 0 &amp;&amp; ((CochainType&lt;Inputs&gt; || mis
 <a name="details" id="details"></a><h2 class="groupheader">Detailed Description</h2>
 <div class="textblock"><div class="compoundTemplParams">template&lt;class Operator&gt;<br />
 class sil::exterior::OperatorActingOnCochainInPlaceOfForm&lt; Operator &gt;</div>
-<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00073">73</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00074">74</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
 </div><h2 class="groupheader">Constructor &amp; Destructor Documentation</h2>
 <a id="afd1724664675a3e1f6972232c662f385" name="afd1724664675a3e1f6972232c662f385"></a>
 <h2 class="memtitle"><span class="permalink"><a href="#afd1724664675a3e1f6972232c662f385">&#9670;&#160;</a></span>OperatorActingOnCochainInPlaceOfForm() <span class="overload">[1/2]</span></h2>
@@ -216,7 +220,7 @@ template&lt;class Operator &gt; </div>
 </table>
 </div><div class="memdoc">
 
-<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00079">79</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00100">100</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
 
 </div>
 </div>
@@ -277,7 +281,7 @@ template&lt;CochainType Output, CochainType Input, FormType Reconstructed, FormT
 </table>
 </div><div class="memdoc">
 
-<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00092">92</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00113">113</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
 
 </div>
 </div>
@@ -318,7 +322,75 @@ requires (sizeof...(Inputs) &gt; 0 &amp;&amp; ((CochainType&lt;Inputs&gt; || mis
 </table>
 </div><div class="memdoc">
 
-<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00117">117</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00138">138</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
+
+</div>
+</div>
+<a id="a57be8d8dcd074d6bb112de538516fa1c" name="a57be8d8dcd074d6bb112de538516fa1c"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a57be8d8dcd074d6bb112de538516fa1c">&#9670;&#160;</a></span>integrate()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;class Operator &gt; </div>
+<div class="memtemplate">
+template&lt;class Exec , CochainType Output, CochainType... Inputs, FormType... Buffers, FormType Transformed, class <a class="el" href="structsil_1_1exterior_1_1Reconstruction.html">Reconstruction</a> , class <a class="el" href="structsil_1_1exterior_1_1Reduction.html">Reduction</a> , class... Arguments&gt; </div>
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">Output <a class="el" href="classsil_1_1exterior_1_1OperatorActingOnCochainInPlaceOfForm.html">sil::exterior::OperatorActingOnCochainInPlaceOfForm</a>&lt; Operator &gt;::integrate </td>
+          <td>(</td>
+          <td class="paramtype">Exec const &amp;</td>          <td class="paramname"><span class="paramname"><em>exec</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">Output const &amp;</td>          <td class="paramname"><span class="paramname"><em>output</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">std::tuple&lt; Inputs... &gt; const &amp;</td>          <td class="paramname"><span class="paramname"><em>inputs</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">std::tuple&lt; Buffers... &gt; const &amp;</td>          <td class="paramname"><span class="paramname"><em>buffers</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">Transformed const &amp;</td>          <td class="paramname"><span class="paramname"><em>transformed</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype"><a class="el" href="structsil_1_1exterior_1_1Reconstruction.html">Reconstruction</a> &amp;</td>          <td class="paramname"><span class="paramname"><em>reconstruct</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype"><a class="el" href="structsil_1_1exterior_1_1Reduction.html">Reduction</a> const &amp;</td>          <td class="paramname"><span class="paramname"><em>reduce</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">Arguments const &amp;...</td>          <td class="paramname"><span class="paramname"><em>arguments</em></span>&#160;) const</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel">inline</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+
+<p>Apply a pointwise operator wherever the reduction requests a sample. </p>
+<p>Each operand is prepared once. <a class="el" href="structsil_1_1exterior_1_1Reconstruction.html">Reconstruction</a> fills the form buffers at the requested point, and the reduction consumes the result before the next evaluation. No quadrature, boundary rule or form degree is assumed. </p><dl class="section important"><dt>Important</dt><dd>This operator and documentation is fully AI-generated. </dd></dl>
+
+<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00159">159</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
 
 </div>
 </div>
@@ -383,7 +455,7 @@ template&lt;class Exec , CochainType Output, class... Inputs, class... Buffers, 
 </table>
 </div><div class="memdoc">
 
-<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00134">134</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
+<p class="definition">Definition at line <a class="el" href="operator__representation_8hpp_source.html#l00198">198</a> of file <a class="el" href="operator__representation_8hpp_source.html">operator_representation.hpp</a>.</p>
 
 </div>
 </div>

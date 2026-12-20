@@ -1,0 +1,3 @@
+<map id="sil::exterior::PeriodicMapping" name="sil::exterior::PeriodicMapping">
+<area shape="rect" id="Node000001" title="Trilinear periodic mesh given by the displacement at each logical vertex." alt="" coords="5,5,209,191"/>
+</map>
