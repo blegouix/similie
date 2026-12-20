@@ -7,8 +7,9 @@
 #include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
 #include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
 #include <similie/exterior/reduction_and_reconstruction/mapped_vertex_derivative.hpp>
-#include <similie/feec/fourier_mass.hpp>
+#include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
 #include <similie/feec/mapped_periodic_hodge.hpp>
+#include <similie/feec/periodic_hodge.hpp>
 #include <similie/tensor/metric.hpp>
 #include <similie/tensor/tensor_indices/character.hpp>
 
@@ -357,6 +358,27 @@ TEST(PeriodicStrong, DualCellAndMidpointSpectra)
     }
 }
 
+TEST(PeriodicFEEC, FourierPairingMatchesQuadrature)
+{
+    EXPECT_THROW(
+            sil::feec::periodic_mass_spectrum(1, Reconstruction::Fourier),
+            std::invalid_argument);
+    for (int n : {2, 7, 8, 32}) {
+        // Integrate trial and test forms independently with the mapped
+        // path's two samples per cell, including the real Nyquist modes.
+        auto const integrated
+                = sil::feec::periodic_mass_rows(n, Reconstruction::Fourier).spectrum(n);
+        auto const exact = sil::feec::periodic_mass_spectrum(n, Reconstruction::Fourier);
+        for (int k = 0; k < n; ++k) {
+            SCOPED_TRACE(::testing::Message() << "n=" << n << ", k=" << k);
+            EXPECT_NEAR(exact[k].nodal, integrated[k].nodal, 1.e-12);
+            EXPECT_NEAR(exact[k].edge, integrated[k].edge, 1.e-12);
+            double const angle = 2. * std::numbers::pi * std::min(k, n - k) / n;
+            EXPECT_NEAR(exact[k].laplacian(angle, .5), 4. * angle * angle, 1.e-12);
+        }
+    }
+}
+
 TEST(PeriodicFEEC, NodalAndEdgeSpectra)
 {
     for (int n : {7, 8, 32}) {
@@ -480,6 +502,23 @@ void check_plane()
     using namespace sil::exterior;
     ddc::host_for_each(nodes.spectrum, [&](Basis::Mode k) {
         double const kx = nodes.angle(k, 0) / .25, ky = nodes.angle(k, 1) / .5;
+        // Check the physical factors before taking the Laplacian ratio.
+        // A common normalization error would cancel in that ratio.
+        for (int mask = 0; mask < 4; ++mask) {
+            auto component = nodes;
+            double dual = 1., measure = 1.;
+            for (int d = 0; d < 2; ++d) {
+                component.integrated[d] = mask & (1 << d);
+                double const factor = Kokkos::abs(component.edge_factor(k, d));
+                dual *= component.integrated[d] ? factor : 1. / factor;
+                measure *= component.spacing[d] * (component.nyquist(k, d) ? .5 : 1.);
+            }
+            EXPECT_NEAR(fourier_hodge(component, k), dual, 1.e-12);
+            EXPECT_NEAR(
+                    sil::feec::fourier_mass(component, k),
+                    measure * Kokkos::norm(component.correction(k)),
+                    1.e-11);
+        }
         double gram = 0.;
         for (int d = 0; d < nodes.dimension; ++d) {
             auto edge = nodes;

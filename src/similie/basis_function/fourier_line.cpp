@@ -47,8 +47,7 @@ std::vector<FourierWeight> fourier_weights(int cells, double width, std::span<do
                 auto host
                         = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), modes.span_view());
                 ddc::host_for_each(basis.spectrum, [&](Basis::Mode k) {
-                    double const x = .5 * basis.angle(k, 0);
-                    double const sinc = x == 0. ? 1. : std::sin(x) / x;
+                    double const sinc = fourier_cell_mean(basis.angle(k, 0));
                     host(k) *= sinc * (edge ? width : 1.) * (basis.nyquist(k, 0) ? 2. : 1.);
                 });
                 ddc::parallel_deepcopy(modes.span_view(), host);

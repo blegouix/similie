@@ -12,9 +12,10 @@
 #include <stdexcept>
 #include <vector>
 
+#include <similie/basis_function/fourier.hpp>
 #include <similie/basis_function/periodic_filter.hpp>
 #include <similie/basis_function/periodic_stencil.hpp>
-#include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
+#include <similie/exterior/formulation.hpp>
 
 #include "quadrature_hodge.hpp"
 
@@ -23,7 +24,60 @@ namespace sil::exterior {
 struct PeriodicHodgeSymbol
 {
     double nodal, edge;
+
+    // Normalized line factors. The strong star integrates a mode over
+    // the dual interval. The Gram pairs two reconstructed modes, and a
+    // real Nyquist sine or cosine has half the mean square.
+    KOKKOS_FUNCTION static PeriodicHodgeSymbol fourier(
+            double angle,
+            bool nyquist,
+            Formulation formulation)
+    {
+        double const mean = basis_function::fourier_cell_mean(angle);
+        if (formulation == Formulation::FEEC) {
+            double const norm = nyquist ? .5 : 1.;
+            return {norm, norm / (mean * mean)};
+        }
+        return {mean, 1. / mean};
+    }
+
+    // Only the longitudinal factor survives in M0^-1 D^T M1 D.
+    KOKKOS_FUNCTION double laplacian(double angle, double spacing) const
+    {
+        double const difference = 2. * Kokkos::sin(.5 * angle) / spacing;
+        return difference * difference * edge / nodal;
+    }
 };
+
+// Restore physical units for a single component on a flat tensor grid.
+template <class... Grid>
+KOKKOS_FUNCTION double fourier_hodge(
+        basis_function::FourierBasis<Grid...> const& basis,
+        typename basis_function::FourierBasis<Grid...>::Mode const& k,
+        Formulation formulation = Formulation::StrongFormulation)
+{
+    double scale = 1.;
+    for (int d = 0; d < basis.dimension; ++d) {
+        PeriodicHodgeSymbol const line
+                = PeriodicHodgeSymbol::fourier(basis.angle(k, d), basis.nyquist(k, d), formulation);
+        scale *= basis.integrated[d] ? line.edge / basis.spacing[d] : line.nodal * basis.spacing[d];
+    }
+    return scale;
+}
+
+template <class Evaluate>
+std::vector<PeriodicHodgeSymbol> periodic_line_spectrum(int cells, Evaluate const& evaluate)
+{
+    if (cells < 2)
+        throw std::invalid_argument("Invalid periodic line size");
+    std::vector<PeriodicHodgeSymbol> result(cells);
+    for (int k = 0; k <= cells / 2; ++k) {
+        result[k] = evaluate(std::numbers::pi * (2. * k / cells), 2 * k == cells);
+        if (k)
+            result[cells - k] = result[k];
+    }
+    return result;
+}
 
 // Each row groups opposite offsets. Both degrees use the same change
 // of coordinates from controls to cochains, by the commuting derivative.
@@ -48,13 +102,7 @@ struct PeriodicHodgeRows
 
     std::vector<PeriodicHodgeSymbol> spectrum(int cells) const
     {
-        std::vector<PeriodicHodgeSymbol> result(cells);
-        for (int k = 0; k <= cells / 2; ++k) {
-            result[k] = symbol(std::numbers::pi * (2. * k / cells));
-            if (k)
-                result[cells - k] = result[k];
-        }
-        return result;
+        return periodic_line_spectrum(cells, [this](double angle, bool) { return symbol(angle); });
     }
 };
 
@@ -119,8 +167,7 @@ public:
         for (int i = 0; i < n; ++i) {
             double const angle = std::numbers::pi * (2. * std::min(i, n - i) / n);
             mass(i) = spectrum[i];
-            double const difference = 2. * std::sin(angle / 2.) / h;
-            lap(i) = difference * difference * mass(i).edge / mass(i).nodal;
+            lap(i) = mass(i).laplacian(angle, h);
         }
         Kokkos::deep_copy(m_mass, mass);
         Kokkos::deep_copy(m_laplacian, lap);
@@ -320,19 +367,11 @@ inline std::vector<PeriodicHodgeSymbol> periodic_strong_spectrum(
         int cells,
         basis_function::Reconstruction method)
 {
-    if (cells < 2)
-        throw std::invalid_argument("Invalid periodic line size");
     if (method != basis_function::Reconstruction::Fourier)
         return periodic_strong_rows(method).spectrum(cells);
-    std::vector<PeriodicHodgeSymbol> spectrum(cells);
-    for (int k = 0; k <= cells / 2; ++k) {
-        double const angle = std::numbers::pi * (2. * k / cells);
-        double const mean = PeriodicFormSymbol::evaluate(method, angle).mean;
-        spectrum[k] = {mean, 1. / mean};
-        if (k)
-            spectrum[cells - k] = spectrum[k];
-    }
-    return spectrum;
+    return periodic_line_spectrum(cells, [](double angle, bool nyquist) {
+        return PeriodicHodgeSymbol::fourier(angle, nyquist, Formulation::StrongFormulation);
+    });
 }
 
 inline PeriodicHodge periodic_strong_hodge(

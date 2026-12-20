@@ -7,7 +7,7 @@
 #include <functional>
 #include <utility>
 
-#include <similie/exterior/discrete_hodge_star/fourier_hodge.hpp>
+#include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
 #include <similie/exterior/formulation.hpp>
 
 namespace sil::exterior {
@@ -19,19 +19,16 @@ template <class... Grid>
 KOKKOS_FUNCTION double fourier_laplacian_symbol(
         basis_function::FourierBasis<Grid...> const& nodes,
         typename basis_function::FourierBasis<Grid...>::Mode const& k,
-        Formulation)
+        Formulation formulation)
 {
     double result = 0.;
     for (int d = 0; d < nodes.dimension; ++d) {
-        auto edge = nodes;
-        edge.integrated[d] = true;
-        double const difference = 2. * Kokkos::sin(.5 * nodes.angle(k, d));
-        // On this flat torus the Gram and dual Hodge symbols differ
-        // by a mode-dependent factor common to every form component.
-        // It cancels in the ratio, including at the Nyquist frequency.
-        result += difference * difference * fourier_hodge(edge, k);
+        double const angle = nodes.angle(k, d);
+        PeriodicHodgeSymbol const line
+                = PeriodicHodgeSymbol::fourier(angle, nodes.nyquist(k, d), formulation);
+        result += line.laplacian(angle, nodes.spacing[d]);
     }
-    return result / fourier_hodge(nodes, k);
+    return result;
 }
 
 template <class Edge, class Exec, class Input, class Output, class Gradient, class... Grid>

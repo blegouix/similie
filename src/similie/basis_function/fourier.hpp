@@ -16,6 +16,13 @@
 
 namespace sil::basis_function {
 
+// Mean of a mode over a unit interval centred at the sample point.
+KOKKOS_FUNCTION inline double fourier_cell_mean(double angle)
+{
+    double const x = .5 * angle;
+    return x == 0. ? 1. : Kokkos::sin(x) / x;
+}
+
 template <class Grid>
 struct FourierGrid : ddc::PeriodicSampling<ddc::Fourier<typename Grid::continuous_dimension_type>>
 {

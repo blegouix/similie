@@ -76,7 +76,7 @@ PeriodicFormSymbol PeriodicFormSymbol::evaluate(basis_function::Reconstruction b
 {
     if (basis == basis_function::Reconstruction::Fourier) {
         double const x = .5 * angle;
-        double const mean = x == 0. ? 1. : std::sin(x) / x;
+        double const mean = basis_function::fourier_cell_mean(angle);
         // The real Nyquist mode vanishes after the half-cell shift.
         double const shift = std::abs(angle) >= std::numbers::pi ? 0. : 1. / std::cos(x);
         return {mean, shift * mean, shift};
