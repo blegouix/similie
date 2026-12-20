@@ -496,11 +496,7 @@ public:
         sil::exterior::Cochain const result(tensor<Vector>(m_two_output));
         sil::exterior::Cochain const u(tensor<Vector>(m_one));
         sil::exterior::Cochain const form(tensor<TwoForm>(m_two));
-        if (m_grid.mapped_hodge && m_grid.configuration.basis != "constant") {
-            m_grid.mapped_hodge->interior_product<
-                    Vector,
-                    TwoForm>(m_two_output.data(), m_one.data(), m_two.data());
-        } else if (m_projection) {
+        auto const project = [&](auto& reconstruct, auto const& reduce) {
             sil::exterior::OperatorActingOnCochainInPlaceOfForm<Product> {}.integrate(
                     Kokkos::DefaultExecutionSpace(),
                     result,
@@ -509,11 +505,16 @@ public:
                             tuple {sil::exterior::Form(tensor<Vector>(m_physical_one)),
                                    sil::exterior::Form(tensor<TwoForm>(m_physical_two))},
                     sil::exterior::Form(tensor<Vector>(m_axial)),
-                    *m_reconstruction,
-                    *m_projection,
+                    reconstruct,
+                    reduce,
                     inverse_metric());
-        } else
+        };
+        if (m_interior_product)
             (*m_interior_product)(result, u, form);
+        else if (m_projection)
+            project(*m_reconstruction, *m_projection);
+        else
+            project(*m_grid.mapped_hodge, *m_grid.mapped_hodge);
         unpack(m_two_output, output);
     }
     void codifferential(Field const& two_cochain, Field const& one_cochain)

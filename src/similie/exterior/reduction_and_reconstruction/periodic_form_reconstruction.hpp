@@ -206,6 +206,25 @@ public:
         }
     }
 
+    // Accumulate R(q)^T times a weighted sample. Convert controls back
+    // to cochain coordinates only after the last sample.
+    template <class Index>
+    void accumulate(
+            Kokkos::DefaultExecutionSpace const& exec,
+            double* result,
+            double const* value,
+            double* load,
+            Point const& point,
+            double factor)
+    {
+        evaluate<Index>(value, load, point, true);
+        std::size_t const size = std::size_t(m_n) * m_n * m_n * Index::mem_size();
+        Kokkos::parallel_for(
+                "integrate periodic form",
+                Kokkos::RangePolicy<>(exec, 0, size),
+                KOKKOS_LAMBDA(int i) { result[i] += factor * load[i]; });
+    }
+
     template <class Index>
     void finish_adjoint(double* data) const
     {
@@ -269,14 +288,13 @@ public:
         static_assert(std::is_same_v<typename Value::layout_type, Kokkos::layout_right>);
         if (value.domain() != output.domain())
             throw std::invalid_argument("Incompatible projection domain");
-        double* const result = output.data_handle();
-        double* const load = m_load.data();
-        double const factor = m_reconstruction.measure(output) * weight;
-        m_reconstruction.evaluate<Index>(value.data_handle(), load, point, true);
-        Kokkos::parallel_for(
-                "integrate periodic form",
-                Kokkos::RangePolicy<>(exec, 0, m_load.size()),
-                KOKKOS_LAMBDA(int i) { result[i] += factor * load[i]; });
+        m_reconstruction.accumulate<Index>(
+                exec,
+                output.data_handle(),
+                value.data_handle(),
+                m_load.data(),
+                point,
+                m_reconstruction.measure(output) * weight);
     }
 
     template <CochainType Output>

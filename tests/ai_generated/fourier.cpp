@@ -654,6 +654,60 @@ TEST(PeriodicHodge, MappedFluxConservation)
     }
 }
 
+struct FaceDirection : sil::tensor::TensorNaturalIndex<Axis<0>, Axis<1>, Axis<2>>
+{
+};
+struct OtherFaceDirection : sil::tensor::TensorNaturalIndex<Axis<0>, Axis<1>, Axis<2>>
+{
+};
+
+TEST(PeriodicHodge, MappedPhysicalProjection)
+{
+    using Map = sil::exterior::PeriodicMapping;
+    using Face = sil::tensor::TensorAntisymmetricIndex<
+            sil::tensor::Covariant<FaceDirection>,
+            sil::tensor::Covariant<OtherFaceDirection>>;
+    using Mesh = ddc::DiscreteDomain<Grid<0>, Grid<1>, Grid<2>>;
+    constexpr int n = 4;
+    constexpr double h = .35;
+    Mesh const mesh(Mesh::discrete_element_type(0, 0, 0), Mesh::discrete_vector_type(n, n, n));
+    ddc::DiscreteDomain<Grid<0>, Grid<1>, Grid<2>, Face> const
+            faces(mesh, sil::tensor::TensorAccessor<Face>::domain());
+    ddc::Chunk u(faces, ddc::DeviceAllocator<double>()),
+            result(faces, ddc::DeviceAllocator<double>()),
+            scratch(faces, ddc::DeviceAllocator<double>());
+    ddc::Chunk host(faces, ddc::HostAllocator<double>());
+    int index = 0;
+    ddc::host_for_each(faces, [&](auto i) { host(i) = std::sin(.19 * ++index); });
+    ddc::parallel_deepcopy(u.span_view(), host.span_cview());
+    Map::Vertices delta("displacement", mesh.size());
+    auto warp = Kokkos::create_mirror(delta);
+    for (int i = 0; i < mesh.size(); ++i)
+        for (int d = 0; d < 3; ++d)
+            warp(i, d) = .02 * h * std::sin(.35 * i + d);
+    Kokkos::deep_copy(delta, warp);
+    sil::exterior::Cochain const input {sil::tensor::Tensor(u)},
+            output {sil::tensor::Tensor(result)};
+    sil::exterior::Form const physical {sil::tensor::Tensor(scratch)};
+    Exec const exec;
+    // Projection of the physical reconstruction is the identity on the
+    // represented space, even with non-unit spacing and a varying metric.
+    for (auto method :
+         {Reconstruction::Lagrange1, Reconstruction::Spline3, Reconstruction::Fourier}) {
+        SCOPED_TRACE(int(method));
+        auto const reference = sil::feec::periodic_feec_hodge(h, n, method);
+        sil::feec::MappedPeriodicHodge const gram({delta, n, h}, reference, method);
+        auto const prepared = gram.prepare(exec, 0, input);
+        gram(exec, output, [&](auto const& point) {
+            gram(exec, physical, prepared, point);
+            return physical;
+        });
+        auto const actual
+                = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), result.span_cview());
+        ddc::host_for_each(faces, [&](auto i) { EXPECT_NEAR(actual(i), host(i), 1.e-10); });
+    }
+}
+
 TEST(PeriodicHodge, MappedGramAndInverse)
 {
     using Map = sil::exterior::PeriodicMapping;

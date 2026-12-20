@@ -250,6 +250,41 @@ struct Oblique
     }
 };
 
+template <int K>
+void check_form_transform(MapSample3D const& map)
+{
+    constexpr int count = K == 0 || K == 3 ? 1 : 3;
+    std::array<double, 3> const u {2., -3., 5.}, v {-.5, 1.5, 2.};
+    auto physical = u, load = v;
+    map.transform<K, false>(physical.data(), physical.data());
+    map.transform<K, true>(v.data(), load.data());
+    double left = 0., right = 0.;
+    for (int i = 0; i < count; ++i) {
+        left += physical[i] * v[i];
+        right += u[i] * load[i];
+    }
+    EXPECT_NEAR(std::abs(map.determinant) * left, right, 1.e-12);
+    auto mass = u;
+    map.star<K>(mass.data());
+    map.transform<K, true>(physical.data(), physical.data());
+    for (int i = 0; i < count; ++i)
+        EXPECT_NEAR(physical[i], mass[i], 1.e-12);
+}
+
+TEST(FormSpace, PhysicalTransformAndWeightedTranspose)
+{
+    MapSample3D map = Oblique {}({}, {});
+    for (double z : {4., -4.}) {
+        map.tangent[2][2] = z;
+        map.finish();
+        check_form_transform<0>(map);
+        check_form_transform<1>(map);
+        check_form_transform<2>(map);
+        check_form_transform<3>(map);
+    }
+}
+
+
 TEST(FormSpace, OrderedFacePairing)
 {
     Exec const exec;

@@ -5,8 +5,8 @@
 #pragma once
 
 #include <similie/exterior/discrete_hodge_star/periodic_mapping.hpp>
-#include <similie/exterior/interior_product/interior_product.hpp>
 #include <similie/exterior/reduction_and_reconstruction/periodic_form_reconstruction.hpp>
+#include <similie/misc/binomial_coefficient.hpp>
 
 #include "periodic_hodge.hpp"
 
@@ -24,17 +24,21 @@ class MappedPeriodicHodge
     using Map = exterior::PeriodicMapping;
     using Reconstruction = exterior::PeriodicFormReconstruction;
     using Buffer = Kokkos::View<double*>;
+
+public:
     struct Sample
     {
         Reconstruction::Point point;
         Map::Point offset;
         double weight;
     };
+
+private:
     Map m_map;
     PeriodicHodge const& m_reference;
     std::unique_ptr<Reconstruction> m_basis;
     std::vector<Sample> m_samples;
-    Buffer m_trial, m_value, m_load, m_rhs, m_step, m_residual, m_velocity, m_form;
+    Buffer m_trial, m_value, m_load, m_rhs, m_step, m_residual;
     double m_bound = 1.;
 
 public:
@@ -98,8 +102,6 @@ public:
         m_rhs = Buffer("mapped rhs", size);
         m_step = Buffer("mapped step", size);
         m_residual = Buffer("mapped residual", size);
-        m_velocity = Buffer("mapped velocity", size);
-        m_form = Buffer("mapped form", size);
         int const origins = basis_function::periodic_origins(method);
         with_periodic_gram_rule<3>(method, [&](auto const& rule) {
             tabulate(rule, origins * origins * origins);
@@ -107,8 +109,9 @@ public:
     }
 
     template <class Index>
-    void prepare(double const* data, Buffer const& controls) const
+    void prepare_trial(double const* data) const
     {
+        Buffer const controls = m_trial;
         int const count = m_map.n * m_map.n * m_map.n * Index::mem_size();
         Kokkos::parallel_for(
                 "mapped controls",
@@ -118,41 +121,49 @@ public:
         m_basis->finish_adjoint<Index>(controls.data());
     }
 
-    template <class Index>
-    void accumulate(
-            exterior::PeriodicFormReconstruction::Point const& basis_point,
-            exterior::PeriodicMapping::Point const& point,
-            double w,
-            double* data) const
+    // All sampled operators use the same test space as the Gram matrix.
+    // Logical trial values need the full metric pairing. Physical results
+    // only need the weighted transpose of the test form pushforward.
+    template <class Index, bool Physical>
+    void pair_sample(
+            Kokkos::DefaultExecutionSpace const& exec,
+            Map::Point const& point,
+            double const* source) const
     {
         Map const map = m_map;
         int const cells = map.n * map.n * map.n;
         constexpr int count = Index::mem_size();
+        static_assert(count == misc::binomial_coefficient(3, Index::rank()));
         double* const value = m_value.data();
-        double* const load = m_load.data();
         Kokkos::parallel_for(
-                "mapped Hodge star",
-                cells,
+                "mapped test pairing",
+                Kokkos::RangePolicy<>(exec, 0, cells),
                 KOKKOS_LAMBDA(int i) {
-                    map.jacobian(i, point).star<Index::rank()>(value + count * i);
+                    Map::Jacobian const j = map.jacobian(i, point);
+                    if (Physical)
+                        j.transform<Index::rank(), true>(source + count * i, value + count * i);
+                    else
+                        j.star<Index::rank()>(value + count * i);
                 });
-        m_basis->evaluate<Index>(value, load, basis_point, true);
-        Kokkos::parallel_for(
-                "mapped test functions",
-                cells * count,
-                KOKKOS_LAMBDA(int i) { data[i] += w * load[i]; });
     }
 
-    template <class Index, class SampleField>
-    void integrate(double* data, SampleField const& sample) const
+    template <class Index, bool Physical, class SampleField>
+    void integrate(
+            Kokkos::DefaultExecutionSpace const& exec,
+            double* data,
+            double measure,
+            SampleField const& sample) const
     {
         int const size = m_map.n * m_map.n * m_map.n * Index::mem_size();
         Kokkos::deep_copy(
+                exec,
                 Kokkos::View<double*, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(data, size),
                 0.);
+        double* const value = m_value.data();
         for (Sample const& q : m_samples) {
-            sample(q, m_value.data());
-            accumulate<Index>(q.point, q.offset, q.weight, data);
+            pair_sample<Index, Physical>(exec, q.offset, sample(q));
+            m_basis->accumulate<
+                    Index>(exec, data, value, m_load.data(), q.point, measure * q.weight);
         }
         m_basis->finish_adjoint<Index>(data);
     }
@@ -173,9 +184,12 @@ public:
             return;
         }
         if (!inverse) {
-            prepare<Index>(data, m_trial);
-            integrate<Index>(data, [&](Sample const& q, double* value) {
-                m_basis->evaluate<Index>(m_trial.data(), value, q.point, false);
+            prepare_trial<Index>(data);
+            integrate<
+                    Index,
+                    false>(Kokkos::DefaultExecutionSpace(), data, 1., [&](Sample const& q) {
+                m_basis->evaluate<Index>(m_trial.data(), m_value.data(), q.point, false);
+                return m_value.data();
             });
             return;
         }
@@ -223,35 +237,60 @@ public:
         }
     }
 
-    template <class One, class Two>
-    void interior_product(double* output, double const* velocity, double const* form) const
+    // Reconstruction and reduction for OperatorActingOnCochainInPlaceOfForm.
+    // The operator sees physical forms, independently of the logical basis.
+    template <exterior::CochainType Input>
+    auto prepare(Kokkos::DefaultExecutionSpace const& exec, std::size_t slot, Input const& input)
+            const
     {
-        prepare<One>(velocity, m_trial);
-        prepare<Two>(form, m_form);
+        if (!m_basis)
+            throw std::invalid_argument("Cell-local forms use vertex reconstruction");
+        return m_basis->prepare(exec, slot, input);
+    }
+
+    template <exterior::TensorFormType Field, class Prepared>
+    void operator()(
+            Kokkos::DefaultExecutionSpace const& exec,
+            Field const& field,
+            Prepared const& prepared,
+            Sample const& q) const
+    {
+        (*m_basis)(exec, field, prepared, q.point);
         Map const map = m_map;
-        double* const u = m_velocity.data();
-        integrate<One>(output, [&](Sample const& q, double* value) {
-            m_basis->evaluate<One>(m_trial.data(), u, q.point, false);
-            m_basis->evaluate<Two>(m_form.data(), value, q.point, false);
-            Map::Point const point = q.offset;
-            Kokkos::parallel_for(
-                    "mapped contraction",
-                    map.n * map.n * map.n,
-                    KOKKOS_LAMBDA(int i) {
-                        Map::Jacobian const j = map.jacobian(i, point);
-                        double* const v = u + 3 * i;
-                        double* const w = value + 3 * i;
-                        j.star<1>(v);
-                        // Raise the velocity index and restore cochain units.
-                        double const scale = 1. / (j.determinant * map.h * map.h);
-                        auto const result = exterior::interior_product<2>(
-                                Map::Point {scale * v[0], scale * v[1], scale * v[2]},
-                                exterior::Form<Map::Point> {w[2], -w[1], w[0]});
-                        for (int a = 0; a < 3; ++a)
-                            w[a] = result[a];
-                    });
+        Map::Point const point = q.offset;
+        using Index
+                = ddc::type_seq_element_t<0, ddc::to_type_seq_t<typename Field::indices_domain_t>>;
+        constexpr int count = Index::mem_size();
+        static_assert(count == misc::binomial_coefficient(3, Index::rank()));
+        double* const data = field.data_handle();
+        Kokkos::parallel_for(
+                "physical form samples",
+                Kokkos::RangePolicy<>(exec, 0, map.n * map.n * map.n),
+                KOKKOS_LAMBDA(int i) {
+                    map.jacobian(i, point)
+                            .transform<Index::rank(), false>(data + i * count, data + i * count);
+                });
+    }
+
+    template <exterior::CochainType Output, class Evaluate>
+    void operator()(
+            Kokkos::DefaultExecutionSpace const& exec,
+            Output const& output,
+            Evaluate const& evaluate) const
+    {
+        using Index
+                = ddc::type_seq_element_t<0, ddc::to_type_seq_t<typename Output::indices_domain_t>>;
+        if (!m_basis)
+            throw std::invalid_argument("Cell-local forms use vertex reduction");
+        integrate<
+                Index,
+                true>(exec, output.data_handle(), m_basis->measure(output), [&](Sample const& q) {
+            auto const value = evaluate(q);
+            if (value.domain() != output.domain())
+                throw std::invalid_argument("Incompatible mapped projection domain");
+            return value.data_handle();
         });
-        mass<One>(output, true);
+        mass<Index>(output.data_handle(), true);
     }
 };
 } // namespace sil::feec

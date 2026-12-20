@@ -94,6 +94,15 @@ struct MapSample3D
     // Convert ordered two-forms (xy,xz,yz) to the cyclic convention
     // for the pullback. The change of basis is its own transpose.
     template <int K, class Value>
+    KOKKOS_FUNCTION static Value change_order(Value const& value)
+    {
+        if constexpr (K == 2)
+            return Value {value[2], -value[1], value[0]};
+        else
+            return value;
+    }
+
+    template <int K, class Value>
     KOKKOS_FUNCTION Value pairing(Value value, bool inverse = false) const
     {
         static_assert(K >= 0 && K <= 3);
@@ -101,18 +110,42 @@ struct MapSample3D
             value[0] *= (K == 0) != inverse ? Kokkos::abs(determinant)
                                             : 1. / Kokkos::abs(determinant);
         else {
-            if constexpr (K == 2)
-                value = Value {value[2], -value[1], value[0]};
+            value = change_order<K>(value);
             // In cyclic coordinates G_2 = G_1^{-1}.
             value = inverse ? pullback<K>(pushforward<3 - K>(value))
                             : pullback<3 - K>(pushforward<K>(value));
             if (determinant < 0.)
                 for (double& component : value)
                     component = -component;
-            if constexpr (K == 2)
-                value = Value {value[2], -value[1], value[0]};
+            value = change_order<K>(value);
         }
         return value;
+    }
+
+    // Transform ordered tensor components to a physical form, or apply
+    // the volume-weighted transpose to a physical test load. In cyclic
+    // coordinates |det J| (pushforward_k)^T is the complementary pullback
+    // for a positively oriented cell.
+    template <int K, bool Adjoint>
+    KOKKOS_FUNCTION void transform(double const* input, double* output) const
+    {
+        static_assert(K >= 0 && K <= 3);
+        if constexpr (K == 0 || K == 3) {
+            output[0] = pushforward<K>(input[0]) * (Adjoint ? Kokkos::abs(determinant) : 1.);
+        } else {
+            Field value {input[0], input[1], input[2]};
+            value = change_order<K>(value);
+            if constexpr (Adjoint) {
+                value = pullback<3 - K>(value);
+                if (determinant < 0.)
+                    for (double& v : value)
+                        v = -v;
+            } else
+                value = pushforward<K>(value);
+            value = change_order<K>(value);
+            for (int i = 0; i < 3; ++i)
+                output[i] = value[i];
+        }
     }
 
     // Adapter for interleaved components in tensor storage.
