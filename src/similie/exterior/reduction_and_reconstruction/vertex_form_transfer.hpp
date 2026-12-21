@@ -47,6 +47,32 @@ struct FormTransferCell<Position, ddc::DiscreteElement<Grid...>>
         return result;
     }
 
+    KOKKOS_FUNCTION static Element incident_base(Element node, std::size_t vertex)
+    {
+        for (std::size_t axis = 0; axis < dimension; ++axis)
+            ddc::detail::array(node)[axis] -= (vertex >> axis) & 1;
+        return node;
+    }
+
+    // A face corner uses just the bits of the cell vertex along its axes.
+    template <class Axes>
+    KOKKOS_FUNCTION static std::size_t face_vertex(Axes const& axes, std::size_t sample)
+    {
+        std::size_t vertex = 0;
+        for (std::size_t i = 0; i < axes.size(); ++i)
+            vertex |= ((sample >> i) & 1) << axes[i];
+        return vertex;
+    }
+
+    template <class Axes>
+    KOKKOS_FUNCTION static std::size_t face_corner(Axes const& axes, std::size_t vertex)
+    {
+        std::size_t sample = 0;
+        for (std::size_t i = 0; i < axes.size(); ++i)
+            sample |= ((vertex >> axes[i]) & 1) << i;
+        return sample;
+    }
+
     KOKKOS_FUNCTION FormTransferCell(Position const& position, Element const& base)
         : geometry(
                   ddc::ChunkSpan<
@@ -133,13 +159,10 @@ struct VertexFormProjection
                 double value = 0;
                 VertexQuadrature<Index::rank()> const rule;
                 for (std::size_t sample = 0; sample < rule.size; ++sample) {
-                    std::size_t vertex = 0;
+                    std::size_t const vertex = Cell::face_vertex(axes, sample);
                     Element node = element;
-                    for (std::size_t axis = 0; axis < axes.size(); ++axis) {
-                        std::size_t const offset = (sample >> axis) & 1;
-                        vertex |= offset << axes[axis];
-                        ddc::detail::array(node)[axes[axis]] += offset;
-                    }
+                    for (std::size_t axis : axes)
+                        ddc::detail::array(node)[axis] += (vertex >> axis) & 1;
                     // Keep the sampled storage alive while Reduction uses its view.
                     auto const sampled = extrapolation(input, node);
                     tensor::Tensor<
@@ -219,10 +242,7 @@ struct VertexFormReconstruction
                 output.mem(component) = 0;
             });
             for (std::size_t vertex = 0; vertex < Cell::vertices; ++vertex) {
-                Element base = element;
-                for (std::size_t axis = 0; axis < Cell::dimension; ++axis)
-                    ddc::detail::array(base)[axis] -= (vertex >> axis) & 1;
-                Cell cell(position, base);
+                Cell cell(position, Cell::incident_base(element, vertex));
                 ddc::device_for_each(cochain.domain(), [&](auto component) {
                     auto const natural = cochain.accessor().canonical_natural_element(component);
                     std::array const axes = detail::flat_natural_elem_ids(natural);
@@ -342,7 +362,6 @@ struct VertexTransferFactors
     static constexpr std::size_t corners = std::size_t(1) << Index::rank();
     using Element = typename Domain::discrete_element_type;
     Domain domain;
-    using Local = tensor::Tensor<double, ddc::DiscreteDomain<Index>, Kokkos::layout_right, Memory>;
     Kokkos::View<
             double * [Index::mem_size() * Index::mem_size() * corners],
             Kokkos::LayoutLeft,
@@ -355,28 +374,11 @@ struct VertexTransferFactors
             std::size_t corner,
             int sign)
     {
-        tensor::TensorAccessor<Index> accessor;
-        auto const natural
-                = accessor.canonical_natural_element(ddc::DiscreteElement<Index>(component));
-        auto const axes = flat_natural_elem_ids(natural);
+        auto const axes = Index::mem_id_to_canonical_natural_ids(component);
         for (std::size_t axis = 0; axis < axes.size(); ++axis)
             ddc::detail::array(node)[axes[axis]] += sign * int((corner >> axis) & 1);
         return node;
     }
-
-    struct UnitSample
-    {
-        Element node;
-        std::size_t component;
-        template <class Field, class Point>
-        KOKKOS_FUNCTION auto operator()(Field const&, Point point) const
-        {
-            return tensor::detail::pointwise_tensor<ddc::DiscreteDomain<Index>, Memory>(
-                    [&](auto c) {
-                        return point == node && c.template uid<Index>() == component ? 1.0 : 0.0;
-                    });
-        }
-    };
 
     template <bool Projection, class Exec, class Field, class Position>
     static VertexTransferFactors build(
@@ -391,60 +393,55 @@ struct VertexTransferFactors
                 Kokkos::view_alloc(Kokkos::WithoutInitializing, "staged_vertex_transfer_factors"),
                 domain.size());
         auto const weights = result.weights;
-        using Indices = std::conditional_t<
-                Index::rank() == 0,
-                ddc::TypeSeq<>,
-                ddc::to_type_seq_t<tensor::natural_domain_t<Index>>>;
+        using Cell = FormTransferCell<Position, Element>;
         Kokkos::parallel_for(
                 "similie_cache_vertex_transfer_factors",
                 Kokkos::RangePolicy<Exec>(exec, 0, domain.size()),
                 KOKKOS_LAMBDA(std::size_t node) {
                     (void)weights;
-                    (void)field;
                     (void)position;
                     Element const element = stencil_element(domain, node);
-                    std::array<double, Index::mem_size()> buffer {};
-                    Local local(
-                            ddc::ChunkSpan<
-                                    double,
-                                    ddc::DiscreteDomain<Index>,
-                                    Kokkos::layout_right,
-                                    Memory>(
-                                    buffer.data(),
-                                    tensor::TensorAccessor<Index>::domain()));
-                    for (std::size_t source = 0; source < Index::mem_size(); ++source)
-                        for (std::size_t corner = 0; corner < corners; ++corner) {
-                            // Projection support follows the output face; reconstruction
-                            // support follows the source face. Probe the canonical operators.
-                            if constexpr (!Projection) {
-                                VertexFormReconstruction<Indices>::operator()(
-                                        Form(local),
-                                        field,
-                                        position,
-                                        element,
-                                        UnitSample {sample(element, source, corner, -1), source});
-                                for (std::size_t target = 0; target < Index::mem_size(); ++target)
-                                    weights(node,
-                                            (target * Index::mem_size() + source) * corners
-                                                    + corner)
-                                            = local.mem(ddc::DiscreteElement<Index>(target));
-                            } else {
-                                for (std::size_t target = 0; target < Index::mem_size(); ++target) {
-                                    VertexFormProjection<Indices>::operator()(
-                                            Cochain(local),
-                                            field,
-                                            position,
-                                            element,
-                                            UnitSample {
-                                                    sample(element, target, corner, 1),
-                                                    source});
-                                    weights(node,
-                                            (target * Index::mem_size() + source) * corners
-                                                    + corner)
-                                            = local.mem(ddc::DiscreteElement<Index>(target));
+                    if constexpr (Index::rank() == 0) {
+                        weights(node, 0) = 1.;
+                    } else {
+                        using Indices = ddc::to_type_seq_t<tensor::natural_domain_t<Index>>;
+                        using Local = std::conditional_t<
+                                Projection,
+                                Reduction<Indices, typename Cell::Geometry, Element>,
+                                Reconstruction<Indices, typename Cell::Geometry, Element>>;
+                        constexpr std::size_t n = Index::mem_size();
+                        std::array<double, n * n * corners> coefficients {};
+                        // Pull back at the vertices of the forward cell, or
+                        // average the traces from all incident cells. A local
+                        // matrix supplies every component at a vertex at once.
+                        for (std::size_t vertex = 0; vertex < Cell::vertices; ++vertex) {
+                            Cell const
+                                    cell(position,
+                                         Projection ? element
+                                                    : Cell::incident_base(element, vertex));
+                            auto const matrix = Local::value(cell.geometry, Cell::corner(vertex));
+                            for (std::size_t face = 0; face < n; ++face) {
+                                auto const axes = Index::mem_id_to_canonical_natural_ids(face);
+                                std::size_t const corner = Cell::face_corner(axes, vertex);
+                                if constexpr (Projection)
+                                    if (Cell::face_vertex(axes, corner) != vertex)
+                                        continue;
+                                double const weight
+                                        = Projection
+                                                  ? VertexQuadrature<Index::rank()>::weight(corner)
+                                                  : 1. / Cell::vertices;
+                                for (std::size_t component = 0; component < n; ++component) {
+                                    std::size_t const source = Projection ? component : face;
+                                    std::size_t const target = Projection ? face : component;
+                                    std::size_t const entry = target * n + source;
+                                    coefficients[entry * corners + corner]
+                                            += weight * matrix.weights[entry];
                                 }
                             }
                         }
+                        for (std::size_t i = 0; i < coefficients.size(); ++i)
+                            weights(node, i) = coefficients[i];
+                    }
                 });
         return result;
     }
@@ -465,23 +462,25 @@ struct VertexTransferFactors
                 Kokkos::RangePolicy<Exec>(exec, 0, mesh.size()),
                 KOKKOS_LAMBDA(std::size_t node) {
                     Element const element = stencil_element(mesh, node);
-                    for (std::size_t target = 0; target < Index::mem_size(); ++target) {
-                        double value = 0.;
-                        for (std::size_t source = 0; source < Index::mem_size(); ++source)
-                            for (std::size_t corner = 0; corner < corners; ++corner) {
-                                Element const point = sample(
-                                        element,
-                                        Projection ? target : source,
-                                        corner,
-                                        Projection ? 1 : -1);
-                                auto const sampled = extrapolation(input, point);
-                                value += factors(node,
-                                                 (target * Index::mem_size() + source) * corners
-                                                         + corner)
-                                         * sampled.mem(ddc::DiscreteElement<Index>(source));
+                    std::array<double, Index::mem_size()> sums {};
+                    for (std::size_t face = 0; face < Index::mem_size(); ++face)
+                        for (std::size_t corner = 0; corner < corners; ++corner) {
+                            Element const point
+                                    = sample(element, face, corner, Projection ? 1 : -1);
+                            auto const sampled = extrapolation(input, point);
+                            for (std::size_t component = 0; component < Index::mem_size();
+                                 ++component) {
+                                std::size_t const source = Projection ? component : face;
+                                std::size_t const target = Projection ? face : component;
+                                sums[target]
+                                        += factors(node,
+                                                   (target * Index::mem_size() + source) * corners
+                                                           + corner)
+                                           * sampled.mem(ddc::DiscreteElement<Index>(source));
                             }
-                        output.mem(element, ddc::DiscreteElement<Index>(target)) = value;
-                    }
+                        }
+                    for (std::size_t target = 0; target < Index::mem_size(); ++target)
+                        output.mem(element, ddc::DiscreteElement<Index>(target)) = sums[target];
                 });
     }
 

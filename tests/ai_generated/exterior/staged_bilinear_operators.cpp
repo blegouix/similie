@@ -244,6 +244,12 @@ void check_transfer_adjoint()
     auto const v = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), load.span_cview());
     auto const observed
             = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), values.span_cview());
+    transfer(Exec(), Output(Field<Index>(transpose)), x);
+    auto const staged
+            = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), transpose.span_cview());
+    ddc::host_for_each(input.domain(), [&](typename FullDomain<Index>::discrete_element_type i) {
+        EXPECT_NEAR(staged(i), observed(i), 1.e-12);
+    });
     for (bool weighted : {false, true}) {
         if (weighted)
             transfer.adjoint(Exec(), dual_load, v_load, volume, 1.3);
@@ -262,6 +268,14 @@ void check_transfer_adjoint()
                 });
         EXPECT_NEAR(left, right, 1.e-11);
     }
+}
+
+TEST(StagedBilinearOperators, ScalarAndVolumeTransfers)
+{
+    check_transfer_adjoint<Scalar, sil::tensor::ClampExtrapolationRule>();
+    check_transfer_adjoint<Scalar, sil::tensor::ClampExtrapolationRule, true>();
+    check_transfer_adjoint<Three, sil::tensor::PeriodicExtrapolationRule>();
+    check_transfer_adjoint<Three, sil::tensor::PeriodicExtrapolationRule, true>();
 }
 
 TEST(StagedBilinearOperators, PeriodicWeightedObservationAdjoint)
