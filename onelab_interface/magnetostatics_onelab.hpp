@@ -1264,17 +1264,21 @@ KOKKOS_FUNCTION inline bool free_potential(sil::exterior::StructuredComplex3D co
 template <class MemorySpace, class PotentialCoboundary = PotentialCoboundary3D>
 auto potential_coboundary(sil::exterior::StructuredComplex3D const& grid, bool gauge = true)
 {
-    return sil::exterior::StructuredCoboundary<MemorySpace>(
-            grid,
-            [](int axis) {
-                ddc::DiscreteElement<DDimX, DDimY, DDimZ> const origin(0, 0, 0);
-                if (axis == 0)
-                    return magnetic_induction_stencil<X, PotentialCoboundary>(origin);
-                if (axis == 1)
-                    return magnetic_induction_stencil<Y, PotentialCoboundary>(origin);
-                return magnetic_induction_stencil<Z, PotentialCoboundary>(origin);
-            },
-            [&](int row) { return !gauge || free_potential(grid, row); });
+    auto const active = [&](int row) { return !gauge || free_potential(grid, row); };
+    if constexpr (std::is_same_v<PotentialCoboundary, PotentialCoboundary3D>)
+        return sil::exterior::StructuredCoboundary<MemorySpace>(grid, active);
+    else
+        return sil::exterior::StructuredCoboundary<MemorySpace>(
+                grid,
+                [](int axis) {
+                    ddc::DiscreteElement<DDimX, DDimY, DDimZ> const origin(0, 0, 0);
+                    if (axis == 0)
+                        return magnetic_induction_stencil<X, PotentialCoboundary>(origin);
+                    if (axis == 1)
+                        return magnetic_induction_stencil<Y, PotentialCoboundary>(origin);
+                    return magnetic_induction_stencil<Z, PotentialCoboundary>(origin);
+                },
+                active);
 }
 
 template <class MemorySpace, class Equations, class PotentialCoboundary>

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // AI-GENERATED
 
+#include <algorithm>
+#include <array>
+
 #include <gtest/gtest.h>
 
 #include "magnetostatics_onelab.hpp"
@@ -820,6 +823,18 @@ struct FaceResponse
     }
 };
 
+struct ReversedCoboundary : magnetostatics::detail::magnetostatics_local::PotentialCoboundary3D
+{
+    template <class... Args>
+    KOKKOS_FUNCTION static auto value(Args const&... args)
+    {
+        auto stencil = magnetostatics::detail::magnetostatics_local::PotentialCoboundary3D::value(
+                args...);
+        stencil *= -1.;
+        return stencil;
+    }
+};
+
 TEST(OnelabIntegration, ImplicitAndStagedFaceIncidence)
 {
     using namespace sil::exterior;
@@ -830,9 +845,26 @@ TEST(OnelabIntegration, ImplicitAndStagedFaceIncidence)
          {StructuredComplex3D {4, 3, 6, GridTopology3D::Open},
           StructuredComplex3D {4, 3, 6, GridTopology3D::Open, {true, false, true}},
           StructuredComplex3D {4, 3, 6, GridTopology3D::Cylindrical}}) {
+        using magnetostatics::detail::magnetostatics_local::potential_coboundary;
+        for (bool gauge : {false, true}) {
+            auto const standard = potential_coboundary<Kokkos::HostSpace>(grid, gauge);
+            auto const reversed
+                    = potential_coboundary<Kokkos::HostSpace, ReversedCoboundary>(grid, gauge);
+            for (int face = 0; face < grid.size(); ++face) {
+                auto const columns = [face](auto const& rows, int orientation) {
+                    std::array<int, 4> entries {};
+                    int i = 0;
+                    rows.for_each(face, [&](int edge, double sign) {
+                        entries[i++] = orientation * int(sign) * (edge + 1);
+                    });
+                    std::sort(entries.begin(), entries.end());
+                    return entries;
+                };
+                EXPECT_EQ(columns(standard, 1), columns(reversed, -1)) << face;
+            }
+        }
         Incidence<1, StructuredComplex3D> const incidence {grid};
-        auto const cached = magnetostatics::detail::magnetostatics_local::potential_coboundary<
-                Exec::memory_space>(grid, false);
+        auto const cached = potential_coboundary<Exec::memory_space>(grid, false);
         Block input("edges", grid.size(), 1), load("face load", grid.size(), 1),
                 faces("faces", grid.size(), 1), dual("dual", grid.size(), 1),
                 accumulated("accumulated", grid.size(), 1);

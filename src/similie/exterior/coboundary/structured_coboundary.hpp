@@ -83,8 +83,8 @@ struct Incidence
     }
 };
 
-// Store the four signed entries of each row of the edge-to-face
-// coboundary. The supplied Coboundary::value stencils own the signs.
+// Cache the oriented boundary of each face, optionally restricting the
+// edge space (for example, to impose a gauge).
 // Encoding a column as ±(index+1) reserves zero for a missing edge.
 template <class MemorySpace>
 class StructuredCoboundary
@@ -100,6 +100,22 @@ class StructuredCoboundary
     }
 
 public:
+    template <class Active>
+    StructuredCoboundary(StructuredComplex3D const& grid, Active const& active)
+        : m_columns("edge-to-face incidence", grid.size())
+    {
+        auto host = Kokkos::create_mirror_view(m_columns);
+        for (int face = 0; face < grid.size(); ++face) {
+            int entry = 0;
+            grid.boundary<1>(face, [&](int edge, double sign) {
+                if (active(edge))
+                    host(face, entry++) = int(sign) * (edge + 1);
+            });
+        }
+        Kokkos::deep_copy(m_columns, host);
+    }
+
+    // Explicit stencils supply their own offsets and orientation.
     template <class Stencil, class Active>
     StructuredCoboundary(
             StructuredComplex3D const& grid,
