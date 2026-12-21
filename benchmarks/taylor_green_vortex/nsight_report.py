@@ -19,7 +19,9 @@ import time
 from ci_campaign import execute, suite_cases
 from nsys_report import (
     CUFFT_RANGE,
+    LAUNCH_COLUMNS,
     iteration_profiles,
+    launch_metrics,
     markdown,
     profiling_environment,
     solver_case,
@@ -231,19 +233,29 @@ def compute_command(
     sample_ranges,
     group,
     detail="core",
+    fft_calibration=False,
 ):
     symbols = "|".join(re.escape(symbol) for symbol in group["symbols"])
     invocations = "|".join(map(str, group["invocations"]))
     count = group.get("launches", len(group["symbols"]) * len(group["invocations"]))
+    nvtx = nvtx_filter(case)
+    if fft_calibration:
+        nvtx += "*/^" + re.escape(CUFFT_RANGE) + r".*\]$"
     return [
         "ncu",
         "--nvtx",
-        "--nvtx-include=" + nvtx_filter(case),
+        "--nvtx-include=" + nvtx,
         "--filter-mode=global",
         "--kernel-name-base=mangled",
         "--rename-kernels=off",
-        "--range-filter=::^(" + "|".join(map(str, sample_ranges)) + ")$",
-        f"--kernel-id=::regex:^({symbols})$:^({invocations})$",
+        *(
+            []
+            if fft_calibration
+            else [
+                "--range-filter=::^(" + "|".join(map(str, sample_ranges)) + ")$",
+                f"--kernel-id=::regex:^({symbols})$:^({invocations})$",
+            ]
+        ),
         f"--launch-count={count}",
         "--kill=yes",
         # Replay each sampled kernel inside one application execution. Replaying
@@ -379,6 +391,8 @@ def read_compute_report(
                 )
                 if preserve_launches:
                     sample["action_index"] = launches
+                    if detail == "launch" and label.startswith(CUFFT_RANGE):
+                        sample["name"] = action.name(api.IAction.NameBase_FUNCTION)
                     kernels.append(sample)
                 else:
                     # Shared ancestors retain their first sample; sibling
@@ -458,6 +472,80 @@ def reconcile_compute_invocations(plan, group, samples):
             sample["label"] = expected_label
 
 
+def capture_batch(command, directory, environment, timeout, expected, detail):
+    execute(command, directory, environment, timeout=timeout, stream_output=False)
+    reports = [
+        path
+        for path in directory.glob("kernels.ncu-rep*")
+        if path.suffix in (".ncu-rep", ".ncu-repz")
+    ]
+    if len(reports) != 1:
+        raise FileNotFoundError(f"Expected one Compute report in {directory}")
+    return read_compute_report_isolated(reports[0], directory.parent, expected, detail)
+
+
+def match_fft_launches(case, stages, captured):
+    launches = [row for row in captured if row["region"] == case + "/iteration/solver"]
+    if len(launches) != len(stages):
+        raise ValueError(
+            f"Compute captured the wrong number of cuFFT launches for {case}"
+        )
+    names = {}
+    for stage, sample in zip(stages, launches):
+        _, _, label, _, shape = stage
+        metrics = launch_metrics(dict(zip(LAUNCH_COLUMNS, shape)))
+        if sample["label"] != label or any(
+            sample["metrics"].get(key) != value for key, value in metrics.items()
+        ):
+            raise ValueError(
+                f"Compute cuFFT launch does not match Systems for {case}: {stage}"
+            )
+        name = (sample["symbol"], sample["name"])
+        if names.setdefault(stage, name) != name:
+            raise ValueError(
+                f"Compute found different cuFFT symbols for {case}: {stage}"
+            )
+    return names
+
+
+def capture_fft_names(
+    stages,
+    binary,
+    directory,
+    case,
+    n,
+    flags,
+    fluid,
+    transport,
+    coupling,
+    environment,
+    timeout,
+):
+    print(f"  Resolving cuFFT names from {len(stages)} Compute launches", flush=True)
+    captured = capture_batch(
+        compute_command(
+            binary,
+            directory,
+            case,
+            n,
+            flags,
+            fluid,
+            transport,
+            coupling,
+            [],
+            dict(symbols=[], invocations=[], launches=len(stages)),
+            "launch",
+            fft_calibration=True,
+        ),
+        directory,
+        environment,
+        timeout,
+        len(stages),
+        "launch",
+    )
+    return match_fft_launches(case, stages, captured)
+
+
 def capture_groups(
     binary,
     directory,
@@ -485,7 +573,7 @@ def capture_groups(
             flush=True,
         )
         started = time.monotonic()
-        execute(
+        captured = capture_batch(
             compute_command(
                 binary,
                 batch_directory,
@@ -501,21 +589,14 @@ def capture_groups(
             ),
             batch_directory,
             environment,
-            timeout=timeout,
-            stream_output=False,
+            timeout,
+            expected,
+            detail,
         )
         print(
-            f"  Profiler process finished in {time.monotonic() - started:.1f} s",
+            f"  Capture and report read finished in {time.monotonic() - started:.1f} s",
             flush=True,
         )
-        reports = [
-            path
-            for path in batch_directory.glob("kernels.ncu-rep*")
-            if path.suffix in (".ncu-rep", ".ncu-repz")
-        ]
-        if len(reports) != 1:
-            raise FileNotFoundError(f"Expected one Compute report in {batch_directory}")
-        captured = read_compute_report_isolated(reports[0], directory, expected, detail)
         reconcile_compute_invocations(plan, group, captured)
         deduplicated = {}
         for sample in captured:
@@ -570,10 +651,10 @@ def profile_cases(
     )
     try:
         environment = profiling_environment()
-        systems = json.loads((output / "performance/nsys/timings.json").read_text())[
-            "cases"
-        ]
-        database = output / "performance/nsys/tgv.sqlite"
+        timings_path = output / "performance/nsys/timings.json"
+        timings = json.loads(timings_path.read_text())
+        systems = timings["cases"]
+        database = timings_path.with_name("tgv.sqlite")
         needs_hot = detail == "hybrid" and hot_kernels > 0
         needs_metadata = any(
             "kernel_invocations" not in plan
@@ -608,6 +689,40 @@ def profile_cases(
                         plan, output, relative, case
                     )
                 else:
+                    if plan.get("unresolved_fft_stages"):
+                        case_database = timings_path.parent / relative / "tgv.sqlite"
+                        if not case_database.is_file():
+                            case_database = database
+
+                        def resolve_fft_names(stages):
+                            if stages[0][0] != case:
+                                return {}
+                            return capture_fft_names(
+                                stages,
+                                binary,
+                                case_directory / "fft-calibration",
+                                case,
+                                n,
+                                flags,
+                                fluid,
+                                transport,
+                                coupling,
+                                environment,
+                                batch_timeout,
+                            )
+
+                        if not case_database.is_file():
+                            raise FileNotFoundError(
+                                f"Missing Systems trace for cuFFT recovery: {case}"
+                            )
+                        plan = iteration_profiles(
+                            case_database, fft_name_resolver=resolve_fft_names
+                        )[case]
+                        systems[case] = plan
+                        timings["cases"][case] = plan
+                        temporary = timings_path.with_suffix(".tmp")
+                        temporary.write_text(json.dumps(timings, indent=2) + "\n")
+                        temporary.replace(timings_path)
                     capture_detail = (
                         "full"
                         if detail == "full"
@@ -1071,16 +1186,24 @@ def write_combined_report(output):
     records = []
     ansi_rows = {}
     for case, _, _, _ in case_specs():
+        profile = systems.get("cases", {}).get(case, {})
+        samples = compute.get("cases", {}).get(case, [])
         lines += [
             "",
             "",
             "## " + markdown(case.removeprefix("TaylorGreen/")),
             "",
+        ]
+        if profile.get("unresolved_fft_stages"):
+            lines += [
+                "Nsight Systems could not identify some cuFFT kernels. "
+                "Their timings and launch attributes are listed by transform stage.",
+                "",
+            ]
+        lines += [
             "| " + " | ".join(columns) + " |",
             "| " + " | ".join("---" for _ in columns) + " |",
         ]
-        profile = systems.get("cases", {}).get(case, {})
-        samples = compute.get("cases", {}).get(case, [])
         rows = list(combined_rows(case, profile, samples))
         if not rows:
             lines.append(

@@ -17,7 +17,7 @@ import textwrap
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "benchmarks/taylor_green_vortex")
@@ -442,8 +442,53 @@ class SystemsSummary(unittest.TestCase):
         del stages[donor]
         stages[CASE, 1, forward, 1, shape] = {complex_fft: 100}
         stages[CASE, 0, forward, 1, conversion_shape] = {complex_fft: 100}
-        with self.assertRaisesRegex(ValueError, "No unique compatible cuFFT symbol"):
-            resolve_fft_stages(stages)
+        self.assertNotIn(stale, resolve_fft_stages(stages))
+
+    def test_unresolved_fft_launch_preserves_timing_and_can_be_recovered(self):
+        inverse = "KokkosFFT::exec_plan[TPL_cufftExecZ2D]"
+        real = "_Z14vector_fft_r2c"
+        back = "_Z14vector_fft_c2r"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "capture.sqlite"
+            capture_fixture(path)
+            with sqlite3.connect(path) as db:
+                for column in LAUNCH_COLUMNS:
+                    db.execute(
+                        f"ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD {column} INTEGER DEFAULT 1"
+                    )
+                db.execute("INSERT INTO StringIds VALUES(3, ?)", (real,))
+                db.execute(
+                    "UPDATE NVTX_EVENTS SET text=? WHERE text='library_probe'",
+                    (inverse,),
+                )
+                db.execute(
+                    "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET mangledName=3 WHERE correlationId=4"
+                )
+
+            plan = iteration_profiles(path)[CASE]
+            self.assertEqual(plan["unresolved_fft_stages"], 1)
+            region = CASE + "/iteration/solver"
+            sample = next(
+                row for row in plan["launch_samples"] if row["label"] == inverse
+            )
+            self.assertNotEqual(sample["symbol"], real)
+            self.assertEqual(sample["metrics"]["Registers/thread"], 1)
+            self.assertIn((region, inverse, sample["symbol"]), plan["targets"])
+            stage = (CASE, 0, inverse, 0, (1,) * len(LAUNCH_COLUMNS))
+            resolver = Mock(return_value={stage: (back, "vector_fft_c2r")})
+            repaired = iteration_profiles(path, fft_name_resolver=resolver)[CASE]
+            resolver.assert_called_once_with([stage])
+            self.assertNotIn("unresolved_fft_stages", repaired)
+            self.assertIn([region, inverse, back, 1], repaired["sample_invocations"])
+            original = next(row for row in plan["regions"] if row["name"] == region)
+            recovered = next(
+                row for row in repaired["regions"] if row["name"] == region
+            )
+            self.assertEqual(original["gpu_ns"], recovered["gpu_ns"])
+            self.assertEqual(
+                sum(k["total_ns"] for k in original["kernels"]),
+                sum(k["total_ns"] for k in recovered["kernels"]),
+            )
 
     def test_fft_stage_names_follow_direction_position_and_launch_shape(self):
         forward = "KokkosFFT::exec_plan[TPL_cufftExecD2Z]"

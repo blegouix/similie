@@ -158,15 +158,12 @@ def resolve_fft_stages(fft_stages):
             last_stage[case, device, label],
             names_by_shape.get((case, device, shape), ()),
         )
-        if len(candidates) != 1:
-            raise ValueError(
-                f"No unique compatible cuFFT symbol for {label} stage {index}"
-            )
-        resolved[stage] = candidates[0]
+        if len(candidates) == 1:
+            resolved[stage] = candidates[0]
     return resolved
 
 
-def iteration_profiles(database, diagnostics=None):
+def iteration_profiles(database, diagnostics=None, fft_name_resolver=None):
     """Correlate GPU executions with the host NVTX stack at their launch.
 
     Region totals include nested scopes. Others uses the union of all kernel
@@ -423,6 +420,25 @@ def iteration_profiles(database, diagnostics=None):
                 scope["end"] - scope["start"] - covered_duration(host_intervals)
             )
         resolved = resolve_fft_stages(fft_stages)
+        if fft_name_resolver is not None:
+            for sequence in launches.values():
+                fft_launches = [
+                    symbol for symbol, _ in sequence if isinstance(symbol, tuple)
+                ]
+                if set(fft_launches).difference(resolved):
+                    first = {}
+                    for index, stage in enumerate(fft_launches, 1):
+                        first.setdefault(stage, index)
+                    # Check all stages of the solver's transforms in the same
+                    # capture, including names Systems had inferred.
+                    names = fft_name_resolver(fft_launches[: max(first.values())])
+                    for stage, name in names.items():
+                        # Reuse the spelling in Systems when both profilers
+                        # agree on the mangled symbol.
+                        resolved[stage] = next(
+                            (pair for pair in fft_stages[stage] if pair[0] == name[0]),
+                            name,
+                        )
         for stage, names in resolved.items():
             counts = fft_stages[stage]
             corrections = sum(counts.values()) - counts.get(names, 0)
@@ -431,6 +447,18 @@ def iteration_profiles(database, diagnostics=None):
                 profile["fft_symbol_corrections"] = (
                     profile.get("fft_symbol_corrections", 0) + corrections
                 )
+        for stage in fft_stages.keys() - resolved.keys():
+            case, device, label, index, shape = stage
+            name = f"Unresolved cuFFT kernel, stage {index + 1}"
+            # Keep the stage's timings and launch attributes, even in a case
+            # that uses Systems alone. Give each stage a distinct report key.
+            resolved[stage] = (
+                f"{name} ({label}, device {device}, launch {shape})",
+                name,
+            )
+            cases[case]["unresolved_fft_stages"] = (
+                cases[case].get("unresolved_fft_stages", 0) + 1
+            )
 
         for case, profile in cases.items():
             invocations = {}
@@ -594,6 +622,8 @@ def summarize_profile(directory, expected_cases=None):
     for case, profile in data["cases"].items():
         if corrections := profile.get("fft_symbol_corrections"):
             print(f"{case} reconciled {corrections} inconsistent cuFFT launch names")
+        if unresolved := profile.get("unresolved_fft_stages"):
+            print(f"{case} has {unresolved} cuFFT stages with unresolved kernel names")
     validate_iteration_setup(data["cases"])
     if not data["cases"] or any(
         not region["kernels"] or region["gpu_ns"] <= 0
