@@ -51,6 +51,7 @@ struct MapSample3D
 {
     using Vector = std::array<double, 3>;
     using Field = Form<Vector>;
+    using Scalar = Form<std::array<double, 1>>;
     Vector position {};
     std::array<Vector, 3> tangent {}, cofactor {};
     double determinant = 0.;
@@ -208,6 +209,16 @@ struct MapSample3D
     {
         static_assert(Degree == 0 || Degree == 3);
         return Degree == 0 ? logical : logical / determinant;
+    }
+    template <int Degree>
+    KOKKOS_FUNCTION Scalar pullback(Scalar const& physical) const
+    {
+        return {pullback<Degree>(physical[0])};
+    }
+    template <int Degree>
+    KOKKOS_FUNCTION Scalar pushforward(Scalar const& logical) const
+    {
+        return {pushforward<Degree>(logical[0])};
     }
 };
 

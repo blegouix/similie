@@ -963,6 +963,19 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
                 Kokkos::HostSpace>(basis.grid(), false);
         Kokkos::DefaultHostExecutionSpace const exec;
         auto const exact = d(exec, gradient), axial = d(exec, azimuth);
+        // F = (0,y,0) has unit divergence. Its axial flux through a
+        // triangular sector on the first ring is y times the sector area.
+        auto const grid = basis.grid();
+        Kokkos::View<double**, Kokkos::HostSpace> scalar("constant", grid.space<0>().size(), 1),
+                density("divergence", grid.space<3>().size(), 1);
+        Kokkos::View<double*, Kokkos::HostSpace> field("axial flux", grid.space<2>().size());
+        Kokkos::deep_copy(scalar, 1.);
+        for (int k = 0; k < nt; ++k)
+            for (int j = 0; j < ny; ++j)
+                field(grid.row<2>(1, 0, j, k)) = j * .5 * std::sin(2 * std::numbers::pi / nt);
+        Incidence<2, StructuredComplex3D> {
+                grid}(exec, Kokkos::subview(density, Kokkos::ALL, 0), field);
+        exec.fence();
         // Compare both reductions with direct pointwise integration, including
         // angular variation on the collapsed axis and a nonzero tangent state.
         Kokkos::View<double**, Kokkos::HostSpace> const trial("trial", basis.grid().size(), 1);
@@ -1001,8 +1014,11 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
                 pairing += point.weight() * f[a] * reconstructed[a];
             // The fan has a constant physical curl. On non-affine
             // hexahedra the lowest-order flux is exact in integral form.
-            if (point.i == 0)
+            EXPECT_NEAR(StructuredFormReconstruction<0> {}(point, scalar)[0], 1., 1.e-12);
+            if (point.i == 0) {
                 EXPECT_NEAR(Faces {}(point, axial)[1], 1., 1.e-12);
+                EXPECT_NEAR(StructuredFormReconstruction<3> {}(point, density)[0], 1., 1.e-12);
+            }
             if (basis.global(2)) {
                 auto const& line = *point.line[2];
                 double value = 0., gradient_value = 0., edge_value = 0.;

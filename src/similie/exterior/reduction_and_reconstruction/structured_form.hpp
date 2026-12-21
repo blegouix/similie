@@ -26,7 +26,6 @@ KOKKOS_FUNCTION void visit_logical_weight(
 }
 
 template <int Degree, class Point, class Action>
-    requires(Degree == 1 || Degree == 2)
 KOKKOS_FUNCTION void visit_logical_weight(
         StructuredComplex3D::Space<Degree> const& space,
         Point const& point,
@@ -42,7 +41,7 @@ KOKKOS_FUNCTION void visit_logical_weight(
     else
         radial_cell = point.i;
     bool const prism = radial_cell == 0 && space.grid.cylindrical();
-    MapSample3D::Field const logical(
+    Form<std::array<double, StructuredComplex3D::Space<Degree>::components>> const logical(
             basis_function::form_weight<Degree>(axis, point.line, local, weight, prism));
     visit(row, 0, logical);
 }
@@ -104,7 +103,7 @@ public:
 template <int Degree>
 struct StructuredFormWeights
 {
-    using Field = MapSample3D::Field;
+    using Field = Form<std::array<double, StructuredComplex3D::Space<Degree>::components>>;
     static constexpr int dimension = 3;
 
     // Index the edges in the boundary of the supported faces. A global
@@ -150,7 +149,7 @@ struct StructuredFormWeights
 template <int Degree>
 class StructuredFormReconstruction
 {
-    using Field = MapSample3D::Field;
+    using Field = typename StructuredFormWeights<Degree>::Field;
 
 public:
     static constexpr int dimension = StructuredFormWeights<Degree>::dimension;

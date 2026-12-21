@@ -46,7 +46,7 @@ template <int Degree>
 void compare_form_layouts()
 {
     using Host = Kokkos::HostSpace;
-    using Field = MapSample3D::Field;
+    using Field = typename StructuredFormWeights<Degree>::Field;
     Kokkos::View<double*, Host> x("coordinates", 5);
     for (int i = 0; i <= 4; ++i)
         x(i) = .5 * i;
@@ -59,16 +59,22 @@ void compare_form_layouts()
     auto const space = complex.space<Degree>();
     TensorProductReconstruction const compact(space);
     StructuredFormReconstruction<Degree> const padded;
+    auto const interleaved = grid.space<Degree>();
+    static_assert(sil::basis_function::BasisFunctionEvaluatorNDConcept<
+                  StructuredFormReconstruction<Degree>,
+                  FormQuadrature3D<Host>::Point,
+                  Kokkos::View<double**, Host>,
+                  Field>);
     Kokkos::View<double*, Host> u("compact", space.size()), dual("compact load", space.size());
-    Kokkos::View<double**, Host> v("interleaved", grid.size(), 1),
-            load("interleaved load", grid.size(), 1);
+    Kokkos::View<double**, Host> v("interleaved", interleaved.size(), 1),
+            load("interleaved load", interleaved.size(), 1);
     // Cyclic yz, zx, xy corresponds to ordered yz, -xz, xy.
     auto const rows = [&](auto const& visit) {
-        for (int row = 0; row < grid.size(); ++row) {
+        for (int row = 0; row < interleaved.size(); ++row) {
             if (!grid.active<Degree>(row))
                 continue;
-            int const node = row / 3, axis = row % 3;
-            int const component = Degree == 1 ? axis : 2 - axis;
+            int const node = row / space.components, axis = row % space.components;
+            int const component = Degree == 2 ? 2 - axis : axis;
             int const col = space.row(component, {node % 5, node / 5 % 5, node / 25});
             visit(row, col, Degree == 2 && axis == 1 ? -1. : 1.);
         }
@@ -81,9 +87,11 @@ void compare_form_layouts()
         auto const point = rule.point(q);
         Field const expected = MapSample3D::change_order<Degree>(compact(point, u));
         Field const actual = padded(point, v);
-        for (int d = 0; d < 3; ++d)
+        for (int d = 0; d < space.components; ++d)
             EXPECT_NEAR(actual[d], expected[d], 1.e-12);
-        Field const test {1., -.25, std::cos(.17 * q)};
+        Field test {};
+        for (int d = 0; d < space.components; ++d)
+            test[d] = std::cos(.17 * q + d);
         compact.adjoint(dual, point, MapSample3D::change_order<Degree>(test));
         padded.adjoint(load, point, test);
     }
@@ -94,8 +102,10 @@ void compare_form_layouts()
 
 TEST(FormSpace, StructuredAndCompactReconstruction)
 {
+    compare_form_layouts<0>();
     compare_form_layouts<1>();
     compare_form_layouts<2>();
+    compare_form_layouts<3>();
 }
 
 TEST(FormSpace, MixedMappedLaplacian)

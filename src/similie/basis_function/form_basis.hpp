@@ -225,15 +225,15 @@ KOKKOS_FUNCTION void for_each_form_weight(Lines const& lines, int mask, Visit co
 
 // Components on the collapsed structured grid use cyclic order.
 template <int Degree>
-KOKKOS_FUNCTION std::array<double, 3> form_weight(
+KOKKOS_FUNCTION std::array<double, Degree == 0 || Degree == 3 ? 1 : 3> form_weight(
         int axis,
         FormBasisLine const* const* line,
         std::array<int, 3> const& local,
         double value,
         bool prism)
 {
-    static_assert(Degree == 1 || Degree == 2);
-    std::array<double, 3> w {};
+    static_assert(Degree >= 0 && Degree <= 3);
+    std::array<double, Degree == 0 || Degree == 3 ? 1 : 3> w {};
     w[axis] = value;
     if (prism) {
         // Whitney traces on a collapsed radial cell. The angular edge
@@ -245,13 +245,17 @@ KOKKOS_FUNCTION std::array<double, 3> form_weight(
                 w[2] *= r;
             if (axis == 0)
                 w[2] = r * (1. - r) * line[1]->value(local[1], false) * line[2]->gradient(local[2]);
-        } else {
+        } else if constexpr (Degree == 2) {
             if (axis == 0)
                 w[0] *= r;
             if (axis == 1)
                 w[1] *= 2 * r;
             if (axis == 2)
                 w[0] = -r * (1. - r) * line[1]->value(local[1], true) * line[2]->gradient(local[2]);
+        } else if constexpr (Degree == 3) {
+            // The volume inherits the radial-angular face factor.
+            // Its integral over the unit radius is one.
+            w[0] *= 2 * r;
         }
     }
     return w;
