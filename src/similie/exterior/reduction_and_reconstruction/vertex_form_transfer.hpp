@@ -14,7 +14,6 @@
 #include <similie/exterior/reduction_and_reconstruction/reduction_and_reconstruction.hpp>
 #include <similie/exterior/stencil.hpp>
 #include <similie/tensor/extrapolation_rules.hpp>
-#include <similie/tensor/periodic_extrapolation_rule.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 
 namespace sil::exterior {
@@ -486,10 +485,6 @@ struct VertexTransferFactors
                 });
     }
 
-    template <class Extrapolation>
-    static constexpr bool periodic
-            = std::is_same_v<Extrapolation, tensor::PeriodicExtrapolationRule>;
-
     // Projection samples physical components at the vertices of an output
     // face. Reconstruction samples input faces meeting an output vertex.
     // In either case the transpose follows the same face in reverse.
@@ -509,6 +504,7 @@ struct VertexTransferFactors
             double scale,
             Extrapolation const& rule) const
     {
+        using Shift = tensor::detail::ShiftTranspose<Extrapolation, Projection>;
         Domain const mesh = domain;
         auto const factors = weights;
         Kokkos::parallel_for(
@@ -529,9 +525,10 @@ struct VertexTransferFactors
                             constexpr int direction = Projection ? 1 : -1;
                             Element point
                                     = sample(base, face, corner, Boundary ? direction : -direction);
-                            if constexpr (periodic<Extrapolation>)
-                                point = tensor::periodic_element(mesh, point);
-                            else if (misc::domain_contains(mesh, point) == Boundary)
+                            if constexpr (Boundary) {
+                                if (misc::domain_contains(mesh, point))
+                                    continue;
+                            } else if (!Shift::gather(mesh, point))
                                 continue;
                             Element const row = Boundary ? base : point;
                             std::size_t const j = Boundary ? node : stencil_node(mesh, row);
@@ -553,21 +550,17 @@ struct VertexTransferFactors
                                            * field.mem(row, ddc::DiscreteElement<Index>(target));
                             }
                             if constexpr (Boundary) {
-                                tensor::detail::transpose_extrapolation(
-                                        rule,
-                                        mesh,
-                                        point,
-                                        [&](Element donor, double fraction) {
-                                            for (std::size_t source = Projection ? 0 : face;
-                                                 source
-                                                 < (Projection ? Index::mem_size() : face + 1);
-                                                 ++source) {
-                                                ddc::DiscreteElement<Index> const index(source);
-                                                Kokkos::atomic_add(
-                                                        &output.mem(donor, index),
-                                                        scale * fraction * sums[source]);
-                                            }
-                                        });
+                                std::size_t const first = Projection ? 0 : face;
+                                std::size_t const end = Projection ? Index::mem_size() : face + 1;
+                                auto const add = [&](Element donor, double fraction) {
+                                    for (std::size_t source = first; source < end; ++source) {
+                                        ddc::DiscreteElement<Index> const index(source);
+                                        Kokkos::atomic_add(
+                                                &output.mem(donor, index),
+                                                scale * fraction * sums[source]);
+                                    }
+                                };
+                                Shift::scatter(rule, mesh, point, add);
                             }
                         }
                     if constexpr (!Boundary)
@@ -598,9 +591,9 @@ struct VertexTransferFactors
             if (volume.size() != domain.size())
                 throw std::invalid_argument("Incompatible vertex transfer weights");
         transpose_pass<Projection, false>(exec, output, field, volume, scale, rule);
-        // Periodic shifts are permutations. Other rules require a second
-        // pass to distribute exterior samples to potentially shared donors.
-        if constexpr (!periodic<Extrapolation>)
+        if constexpr (
+                corners > 1
+                && tensor::detail::ShiftTranspose<Extrapolation, Projection>::needs_scatter)
             transpose_pass<Projection, true>(exec, output, field, volume, scale, rule);
     }
 };

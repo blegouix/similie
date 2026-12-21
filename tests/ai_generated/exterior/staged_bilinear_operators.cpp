@@ -295,6 +295,19 @@ TEST(StagedBilinearOperators, ProjectionAdjoint)
     check_transfer_adjoint<Two, sil::tensor::NaturalScalarExtrapolationRule, true>();
 }
 
+TEST(StagedBilinearOperators, OneSidedTransferAdjoints)
+{
+    using namespace sil::tensor;
+    // Reconstruction samples the lower faces. Projection samples the upper
+    // faces. Each inverse shift must use the forward operator's closure.
+    using Pair = std::pair<PeriodicExtrapolationRule, ZeroExtrapolationRule>;
+    using Rules = ExtrapolationRules<Pair, Pair, Pair>;
+    static_assert(!sil::tensor::detail::ShiftTranspose<Rules, false>::needs_scatter);
+    static_assert(!sil::tensor::detail::ShiftTranspose<Rules, true>::needs_scatter);
+    check_transfer_adjoint<Two, Rules>();
+    check_transfer_adjoint<Two, Rules, true>();
+}
+
 TEST(StagedBilinearOperators, MixedWeightedObservationAdjoint)
 {
     using namespace sil::tensor;
@@ -302,6 +315,8 @@ TEST(StagedBilinearOperators, MixedWeightedObservationAdjoint)
             std::pair<PeriodicExtrapolationRule, PeriodicExtrapolationRule>,
             std::pair<NaturalScalarExtrapolationRule, ClampExtrapolationRule>,
             std::pair<ZeroExtrapolationRule, ZeroExtrapolationRule>>;
+    static_assert(sil::tensor::detail::ShiftTranspose<Rules, false>::needs_scatter);
+    static_assert(sil::tensor::detail::ShiftTranspose<Rules, true>::needs_scatter);
     static_assert(!sil::tensor::detail::has_local_transpose<ExtrapolationRules<
                           std::pair<ClampExtrapolationRule, ConstantScalarExtrapolationRule>>>);
     check_transfer_adjoint<One, Rules>();
