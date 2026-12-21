@@ -12,7 +12,6 @@
 
 #include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
 #include <similie/exterior/exterior.hpp>
-#include <similie/exterior/interior_product/staged_vertex_form_composition.hpp>
 #include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 #include <similie/feec/mapped_periodic_hodge.hpp>
@@ -80,9 +79,13 @@ class StructuredGrid
             typename TwoFormTensor::non_indices_domain_t::discrete_element_type,
             sil::exterior::CellComplex::Primal,
             Coefficients>>;
-    using Observation = sil::exterior::detail::
-            VertexTransferFactors<Vector, SpatialDomain, Field::memory_space>;
-    Observation m_observation;
+    using Observation = sil::exterior::StagedVertexTransfer<
+            false,
+            SpatialDomain,
+            Field::memory_space,
+            sil::tensor::PeriodicExtrapolationRule,
+            Vector>;
+    std::unique_ptr<Observation> m_observation;
     SpatialDomain m_domain;
     SpatialDomain m_geometry_domain;
     Field m_position, m_logical, m_metric, m_oneform, m_pointwise, m_twoform, m_face_pointwise,
@@ -264,10 +267,11 @@ public:
         if (!(minimum > 0.) || !std::isfinite(total_volume))
             throw std::invalid_argument("Mesh requires positive scalar integration weights");
         if (configuration.feec)
-            m_observation = Observation::build<false>(
+            m_observation = std::make_unique<Observation>(
                     Kokkos::DefaultExecutionSpace(),
-                    sil::exterior::Cochain(vector(m_oneform)),
-                    position());
+                    position(),
+                    sil::tensor::PeriodicExtrapolationRule {},
+                    sil::exterior::Cochain(vector(m_oneform)));
     }
 
     void transpose_scalar_pairing(double* data) const
@@ -286,7 +290,7 @@ public:
     {
         // Observation converts line integrals to physical velocity (1/h).
         // The inverse of the normalized one-form Gram needs h^2 here.
-        m_observation.adjoint(Kokkos::DefaultExecutionSpace(), output, input, volume, h * h);
+        m_observation->adjoint(Kokkos::DefaultExecutionSpace(), output, input, volume, h * h);
         transfer.transfer<Vector>(output, false, true);
         if (solve_mass)
             mass<Vector>(output.data_handle(), true);

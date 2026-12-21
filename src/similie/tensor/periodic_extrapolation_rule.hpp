@@ -11,6 +11,24 @@
 
 namespace sil::tensor {
 
+template <class Domain, class Element>
+KOKKOS_FUNCTION typename Domain::discrete_element_type periodic_element(
+        Domain const& domain,
+        Element element)
+{
+    misc::convert_type_seq_to_t<misc::SignedDiscreteElement, ddc::to_type_seq_t<Domain>> const
+            sampled(element);
+    typename Domain::discrete_element_type wrapped;
+    for (std::size_t axis = 0; axis < Domain::rank(); ++axis) {
+        std::ptrdiff_t const front = ddc::detail::array(domain.front())[axis];
+        std::ptrdiff_t const count = ddc::detail::array(domain.extents())[axis];
+        assert(count > 0);
+        std::ptrdiff_t const index = ddc::detail::array(sampled)[axis] - front;
+        ddc::detail::array(wrapped)[axis] = front + (index % count + count) % count;
+    }
+    return wrapped;
+}
+
 /** Continue a whole tensor periodically across a half-open logical domain.
  * Each axis wraps independently; the domain stores one period without a
  * duplicated endpoint. Geometry fields need their own, unwrapped continuation.
@@ -18,24 +36,6 @@ namespace sil::tensor {
  */
 class PeriodicExtrapolationRule
 {
-    template <class Domain, class Element>
-    KOKKOS_FUNCTION static typename Domain::discrete_element_type wrap(
-            Domain const& domain,
-            Element element)
-    {
-        misc::convert_type_seq_to_t<misc::SignedDiscreteElement, ddc::to_type_seq_t<Domain>> const
-                sampled(element);
-        typename Domain::discrete_element_type wrapped;
-        for (std::size_t axis = 0; axis < Domain::rank(); ++axis) {
-            std::ptrdiff_t const front = ddc::detail::array(domain.front())[axis];
-            std::ptrdiff_t const count = ddc::detail::array(domain.extents())[axis];
-            assert(count > 0);
-            std::ptrdiff_t const index = ddc::detail::array(sampled)[axis] - front;
-            ddc::detail::array(wrapped)[axis] = front + (index % count + count) % count;
-        }
-        return wrapped;
-    }
-
 public:
     template <class Domain, class Element>
     KOKKOS_FUNCTION auto value(Domain const& domain, Element element) const
@@ -44,8 +44,7 @@ public:
         result
                 .mem(detail::extrapolation_sample(domain, element),
                      ddc::DiscreteElement<detail::ExtrapolationSource>(
-                             misc::domain_contains(domain, element) ? 0 : 1))
-                = 1.0;
+                             misc::domain_contains(domain, element) ? 0 : 1)) = 1.0;
         return result;
     }
 
@@ -53,7 +52,7 @@ public:
     KOKKOS_FUNCTION auto operator()(Field const& field, Element element) const
     {
         typename Field::non_indices_domain_t::discrete_element_type const wrapped
-                = wrap(field.non_indices_domain(), element);
+                = periodic_element(field.non_indices_domain(), element);
         return detail::pointwise_tensor<Field>(
                 [&](auto component) { return field.mem(wrapped, component); });
     }

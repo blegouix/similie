@@ -127,12 +127,13 @@ TEST(StagedBilinearOperators, IndependentSpatialSampling)
 }
 } // namespace
 
-#include <similie/exterior/interior_product/staged_vertex_form_composition.hpp>
+#include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 
 namespace {
 struct ComposedInteriorChecks
 {
-    static void check()
+    template <class Rule>
+    static void check(Rule const& rule)
     {
         auto positions = allocate<PositionIndex>(halo());
         auto metrics = allocate<MetricIndex>(domain());
@@ -153,40 +154,38 @@ struct ComposedInteriorChecks
                 sil::tensor::upper_t<ddc::to_type_seq_t<
                         typename Field<MetricIndex>::accessor_t::natural_domain_t>>>(metric);
         using Operation = sil::exterior::InteriorProduct<sil::tensor::Contravariant<Other>, Two>;
-        using Composed = sil::exterior::VertexFormBilinearComposition<
-                Operation,
-                One,
-                Two,
-                One,
-                Domain,
-                Memory,
-                decltype(inverse)>;
-        sil::exterior::StagedOperator<Composed> const
-                staged(Exec(),
-                       A(result),
-                       A(velocity),
-                       sil::exterior::Cochain<Field<Two>>(input),
-                       position,
-                       inverse);
+        sil::exterior::StagedVertexTransfer<false, Domain, Memory, Rule, One, Two> const
+                reconstruct(
+                        Exec(),
+                        position,
+                        rule,
+                        A(velocity),
+                        sil::exterior::Cochain<Field<Two>>(input));
+        sil::exterior::StagedVertexTransfer<true, Domain, Memory, Rule, One> const
+                project(Exec(), position, rule, sil::exterior::Form(transformed));
+        sil::exterior::OperatorActingOnCochainInPlaceOfForm<Operation> const product;
         for (int pass = 0; pass < 2; ++pass) {
             fill_form(velocity, 0.2 + pass);
             fill_form(input, 0.8 - 0.1 * pass);
-            sil::exterior::OperatorActingOnCochainInPlaceOfForm<Operation> {}(
-                    Exec(),
+            std::tuple const cochains {A(velocity), sil::exterior::Cochain<Field<Two>>(input)};
+            std::tuple const
+                    forms {sil::exterior::Form(velocity_form), sil::exterior::Form(input_form)};
+            product(Exec(),
                     A(reference),
-                    std::tuple {A(velocity), sil::exterior::Cochain<Field<Two>>(input)},
-                    std::
-                            tuple {sil::exterior::Form(velocity_form),
-                                   sil::exterior::Form(input_form)},
+                    cochains,
+                    forms,
                     sil::exterior::Form(transformed),
-                    sil::exterior::VertexFormReconstructionField(
-                            position,
-                            sil::tensor::PeriodicExtrapolationRule {}),
-                    sil::exterior::VertexFormProjectionField(
-                            position,
-                            sil::tensor::PeriodicExtrapolationRule {}),
+                    sil::exterior::VertexFormReconstructionField(position, rule),
+                    sil::exterior::VertexFormProjectionField(position, rule),
                     inverse);
-            staged(A(result), A(velocity), sil::exterior::Cochain<Field<Two>>(input));
+            product(Exec(),
+                    A(result),
+                    cochains,
+                    forms,
+                    sil::exterior::Form(transformed),
+                    reconstruct,
+                    project,
+                    inverse);
             auto host = Kokkos::create_mirror_view_and_copy(
                     Kokkos::HostSpace(),
                     result_alloc.allocation_kokkos_view());
@@ -203,6 +202,53 @@ struct ComposedInteriorChecks
 };
 TEST(StagedBilinearOperators, ComposedInteriorProduct)
 {
-    ComposedInteriorChecks::check();
+    ComposedInteriorChecks::check(sil::tensor::PeriodicExtrapolationRule {});
+}
+TEST(StagedBilinearOperators, ClampedVertexComposition)
+{
+    ComposedInteriorChecks::check(sil::tensor::ClampExtrapolationRule {});
+}
+TEST(StagedBilinearOperators, ZeroVertexComposition)
+{
+    ComposedInteriorChecks::check(sil::tensor::ZeroExtrapolationRule {});
+}
+
+TEST(StagedBilinearOperators, WeightedObservationAdjoint)
+{
+    auto positions = allocate<PositionIndex>(halo());
+    Field<PositionIndex> position(positions);
+    fill_geometry(position, true);
+    auto input = allocate<One>(domain()), load = allocate<One>(domain()),
+         values = allocate<One>(domain()), transpose = allocate<One>(domain());
+    fill_form(Field<One>(input), .27);
+    fill_form(Field<One>(load), -.6);
+    Kokkos::View<double*, Memory> volume("volume", domain().size());
+    auto weights = Kokkos::create_mirror(volume);
+    for (int i = 0; i < domain().size(); ++i)
+        weights(i) = .5 + .2 * i;
+    Kokkos::deep_copy(volume, weights);
+    using Rule = sil::tensor::PeriodicExtrapolationRule;
+    sil::exterior::StagedVertexTransfer<false, Domain, Memory, Rule, One> const
+            observe(Exec(), position, Rule {}, A(Field<One>(input)));
+    observe(Exec(), sil::exterior::Form(Field<One>(values)), A(Field<One>(input)));
+    observe.adjoint(
+            Exec(),
+            A(Field<One>(transpose)),
+            sil::exterior::Form(Field<One>(load)),
+            volume,
+            1.3);
+    auto const u = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), input.span_cview());
+    auto const v = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), load.span_cview());
+    auto const observed
+            = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), values.span_cview());
+    auto const dual = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), transpose.span_cview());
+    double left = 0., right = 0.;
+    ddc::host_for_each(input.domain(), [&](FullDomain<One>::discrete_element_type i) {
+        auto const node
+                = sil::exterior::detail::stencil_node(domain(), Domain::discrete_element_type(i));
+        left += 1.3 * weights(node) * observed(i) * v(i);
+        right += u(i) * dual(i);
+    });
+    EXPECT_NEAR(left, right, 1.e-11);
 }
 } // namespace

@@ -8,9 +8,12 @@
 #include <cassert>
 #include <cstddef>
 #include <string>
+#include <tuple>
 
 #include <similie/exterior/quadrature/quadrature.hpp>
 #include <similie/exterior/reduction_and_reconstruction/reduction_and_reconstruction.hpp>
+#include <similie/exterior/stencil.hpp>
+#include <similie/tensor/periodic_extrapolation_rule.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 
 namespace sil::exterior {
@@ -143,8 +146,7 @@ struct VertexFormProjection
                             double,
                             typename Input::indices_domain_t,
                             Kokkos::layout_right,
-                            typename Input::memory_space> const& coefficients
-                            = sampled;
+                            typename Input::memory_space> const& coefficients = sampled;
                     Reduction<Indices, typename Cell::Geometry, Element>::operator()(
                             Cochain(reduced),
                             Form(coefficients),
@@ -328,6 +330,257 @@ public:
                     VertexFormProjection<Indices>::
                     operator()(output[element], input, position, element, extrapolation);
                 });
+    }
+};
+
+namespace detail {
+// Each source k-face contributes through its 2^k vertices. Retain those
+// coefficients rather than expanding the product of the two spatial supports.
+template <class Index, class Domain, class Memory>
+struct VertexTransferFactors
+{
+    static constexpr std::size_t corners = std::size_t(1) << Index::rank();
+    using Element = typename Domain::discrete_element_type;
+    Domain domain;
+    using Local = tensor::Tensor<double, ddc::DiscreteDomain<Index>, Kokkos::layout_right, Memory>;
+    Kokkos::View<
+            double * [Index::mem_size() * Index::mem_size() * corners],
+            Kokkos::LayoutLeft,
+            Memory>
+            weights;
+
+    KOKKOS_FUNCTION static Element sample(
+            Element node,
+            std::size_t component,
+            std::size_t corner,
+            int sign)
+    {
+        tensor::TensorAccessor<Index> accessor;
+        auto const natural
+                = accessor.canonical_natural_element(ddc::DiscreteElement<Index>(component));
+        auto const axes = flat_natural_elem_ids(natural);
+        for (std::size_t axis = 0; axis < axes.size(); ++axis)
+            ddc::detail::array(node)[axes[axis]] += sign * int((corner >> axis) & 1);
+        return node;
+    }
+
+    struct UnitSample
+    {
+        Element node;
+        std::size_t component;
+        template <class Field, class Point>
+        KOKKOS_FUNCTION auto operator()(Field const&, Point point) const
+        {
+            return tensor::detail::pointwise_tensor<ddc::DiscreteDomain<Index>, Memory>(
+                    [&](auto c) {
+                        return point == node && c.template uid<Index>() == component ? 1.0 : 0.0;
+                    });
+        }
+    };
+
+    template <bool Projection, class Exec, class Field, class Position>
+    static VertexTransferFactors build(
+            Exec const& exec,
+            Field const& field,
+            Position const& position)
+    {
+        VertexTransferFactors result;
+        Domain const domain = field.non_indices_domain();
+        result.domain = domain;
+        result.weights = decltype(weights)(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "staged_vertex_transfer_factors"),
+                domain.size());
+        auto const weights = result.weights;
+        using Indices = std::conditional_t<
+                Index::rank() == 0,
+                ddc::TypeSeq<>,
+                ddc::to_type_seq_t<tensor::natural_domain_t<Index>>>;
+        Kokkos::parallel_for(
+                "similie_cache_vertex_transfer_factors",
+                Kokkos::RangePolicy<Exec>(exec, 0, domain.size()),
+                KOKKOS_LAMBDA(std::size_t node) {
+                    (void)weights;
+                    (void)field;
+                    (void)position;
+                    Element const element = stencil_element(domain, node);
+                    std::array<double, Index::mem_size()> buffer {};
+                    Local local(
+                            ddc::ChunkSpan<
+                                    double,
+                                    ddc::DiscreteDomain<Index>,
+                                    Kokkos::layout_right,
+                                    Memory>(
+                                    buffer.data(),
+                                    tensor::TensorAccessor<Index>::domain()));
+                    for (std::size_t source = 0; source < Index::mem_size(); ++source)
+                        for (std::size_t corner = 0; corner < corners; ++corner) {
+                            // Projection support follows the output face; reconstruction
+                            // support follows the source face. Probe the canonical operators.
+                            if constexpr (!Projection) {
+                                VertexFormReconstruction<Indices>::operator()(
+                                        Form(local),
+                                        field,
+                                        position,
+                                        element,
+                                        UnitSample {sample(element, source, corner, -1), source});
+                                for (std::size_t target = 0; target < Index::mem_size(); ++target)
+                                    weights(node,
+                                            (target * Index::mem_size() + source) * corners
+                                                    + corner)
+                                            = local.mem(ddc::DiscreteElement<Index>(target));
+                            } else {
+                                for (std::size_t target = 0; target < Index::mem_size(); ++target) {
+                                    VertexFormProjection<Indices>::operator()(
+                                            Cochain(local),
+                                            field,
+                                            position,
+                                            element,
+                                            UnitSample {
+                                                    sample(element, target, corner, 1),
+                                                    source});
+                                    weights(node,
+                                            (target * Index::mem_size() + source) * corners
+                                                    + corner)
+                                            = local.mem(ddc::DiscreteElement<Index>(target));
+                                }
+                            }
+                        }
+                });
+        return result;
+    }
+
+    template <bool Projection, class Exec, class Output, class Input, class Extrapolation>
+    void apply(
+            Exec const& exec,
+            Output const& output,
+            Input const& input,
+            Extrapolation const& extrapolation) const
+    {
+        if (input.non_indices_domain() != domain || output.non_indices_domain() != domain)
+            throw std::invalid_argument("Staged vertex transfer domain changed");
+        Domain const mesh = domain;
+        auto const factors = weights;
+        Kokkos::parallel_for(
+                Projection ? "staged vertex projection" : "staged vertex reconstruction",
+                Kokkos::RangePolicy<Exec>(exec, 0, mesh.size()),
+                KOKKOS_LAMBDA(std::size_t node) {
+                    Element const element = stencil_element(mesh, node);
+                    for (std::size_t target = 0; target < Index::mem_size(); ++target) {
+                        double value = 0.;
+                        for (std::size_t source = 0; source < Index::mem_size(); ++source)
+                            for (std::size_t corner = 0; corner < corners; ++corner) {
+                                Element const point = sample(
+                                        element,
+                                        Projection ? target : source,
+                                        corner,
+                                        Projection ? 1 : -1);
+                                auto const sampled = extrapolation(input, point);
+                                value += factors(node,
+                                                 (target * Index::mem_size() + source) * corners
+                                                         + corner)
+                                         * sampled.mem(ddc::DiscreteElement<Index>(source));
+                            }
+                        output.mem(element, ddc::DiscreteElement<Index>(target)) = value;
+                    }
+                });
+    }
+
+    // Gather the transpose of the periodic observation. Each source face
+    // touches exactly the vertices enumerated by sample(..., +1).
+    template <class Exec, class Output, class Field, class Volume>
+    void periodic_adjoint(
+            Exec const& exec,
+            Output const& output,
+            Field const& field,
+            Volume const& volume,
+            double scale) const
+    {
+        if (field.non_indices_domain() != domain || output.non_indices_domain() != domain
+            || volume.size() != domain.size())
+            throw std::invalid_argument("Incompatible vertex observation domain");
+        Domain const mesh = domain;
+        auto const factors = weights;
+        Kokkos::parallel_for(
+                "weighted vertex observation adjoint",
+                Kokkos::RangePolicy<Exec>(exec, 0, mesh.size()),
+                KOKKOS_LAMBDA(std::size_t node) {
+                    Element const base = stencil_element(mesh, node);
+                    for (std::size_t source = 0; source < Index::mem_size(); ++source) {
+                        double sum = 0.;
+                        for (std::size_t corner = 0; corner < corners; ++corner) {
+                            Element const vertex = tensor::
+                                    periodic_element(mesh, sample(base, source, corner, 1));
+                            std::size_t const j = stencil_node(mesh, vertex);
+                            for (std::size_t target = 0; target < Index::mem_size(); ++target)
+                                sum += volume(j)
+                                       * factors(
+                                               j,
+                                               (target * Index::mem_size() + source) * corners
+                                                       + corner)
+                                       * field.mem(vertex, ddc::DiscreteElement<Index>(target));
+                        }
+                        output.mem(base, ddc::DiscreteElement<Index>(source)) = scale * sum;
+                    }
+                });
+    }
+};
+} // namespace detail
+
+/** Cache the geometric reconstruction or projection for each requested
+ * form index. The boundary rule acts on complete field samples at application
+ * time. Position must include the same halo as the uncached transfers.
+ * Inputs and outputs must use distinct storage. Rebuild if geometry changes.
+ * \important This operator and documentation is fully AI-generated.
+ */
+template <bool Projection, class Domain, class Memory, class Extrapolation, class... Indices>
+class StagedVertexTransfer
+{
+    template <class Index>
+    using Factors = detail::VertexTransferFactors<Index, Domain, Memory>;
+    std::tuple<Factors<Indices>...> m_factors;
+    Extrapolation m_extrapolation;
+
+    template <class Field>
+    using IndexOf
+            = ddc::type_seq_element_t<0, ddc::to_type_seq_t<typename Field::indices_domain_t>>;
+
+public:
+    template <class Exec, class Position, class... Fields>
+    StagedVertexTransfer(
+            Exec const& exec,
+            Position const& position,
+            Extrapolation const& rule,
+            Fields const&... fields)
+        : m_factors {Factors<Indices>::template build<Projection>(exec, fields, position)...}
+        , m_extrapolation(rule)
+    {
+        static_assert((std::is_same_v<Indices, IndexOf<Fields>> && ...));
+        static_assert(Projection ? (TensorFormType<Fields> && ...) : (CochainType<Fields> && ...));
+    }
+
+    template <class Exec, class Output, class Input>
+        requires(
+                (Projection && CochainType<Output> && TensorFormType<Input>)
+                || (!Projection && TensorFormType<Output> && CochainType<Input>))
+    void operator()(Exec const& exec, Output const& output, Input const& input) const
+    {
+        static_assert(std::is_same_v<IndexOf<Output>, IndexOf<Input>>);
+        std::get<Factors<IndexOf<Input>>>(m_factors)
+                .template apply<Projection>(exec, output, input, m_extrapolation);
+    }
+
+    template <class Exec, CochainType Output, TensorFormType Input, class Volume>
+        requires(!Projection && std::is_same_v<Extrapolation, tensor::PeriodicExtrapolationRule>)
+    void adjoint(
+            Exec const& exec,
+            Output const& output,
+            Input const& input,
+            Volume const& volume,
+            double scale) const
+    {
+        static_assert(std::is_same_v<IndexOf<Output>, IndexOf<Input>>);
+        std::get<Factors<IndexOf<Input>>>(m_factors)
+                .periodic_adjoint(exec, output, input, volume, scale);
     }
 };
 
