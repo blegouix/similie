@@ -42,6 +42,23 @@ struct Shear
     }
 };
 
+// Cyclic yz, zx, xy corresponds to ordered yz, -xz, xy.
+template <int K, class Space, class Visit>
+void for_each_layout_row(StructuredComplex3D const& grid, Space const& space, Visit const& visit)
+{
+    for (int row = 0; row < grid.space<K>().size(); ++row) {
+        if (!grid.active<K>(row))
+            continue;
+        int const node = row / space.components, axis = row % space.components;
+        int const col = space
+                                .row(K == 2 ? 2 - axis : axis,
+                                     {node % grid.nx,
+                                      node / grid.nx % grid.ny,
+                                      node / (grid.nx * grid.ny)});
+        visit(row, col, K == 2 && axis == 1 ? -1. : 1.);
+    }
+}
+
 template <int Degree>
 void compare_form_layouts()
 {
@@ -68,18 +85,7 @@ void compare_form_layouts()
     Kokkos::View<double*, Host> u("compact", space.size()), dual("compact load", space.size());
     Kokkos::View<double**, Host> v("interleaved", interleaved.size(), 1),
             load("interleaved load", interleaved.size(), 1);
-    // Cyclic yz, zx, xy corresponds to ordered yz, -xz, xy.
-    auto const rows = [&](auto const& visit) {
-        for (int row = 0; row < interleaved.size(); ++row) {
-            if (!grid.active<Degree>(row))
-                continue;
-            int const node = row / space.components, axis = row % space.components;
-            int const component = Degree == 2 ? 2 - axis : axis;
-            int const col = space.row(component, {node % 5, node / 5 % 5, node / 25});
-            visit(row, col, Degree == 2 && axis == 1 ? -1. : 1.);
-        }
-    };
-    rows([&](int row, int col, double sign) {
+    for_each_layout_row<Degree>(grid, space, [&](int row, int col, double sign) {
         u(col) = std::sin(.37 * col);
         v(row, 0) = sign * u(col);
     });
@@ -95,7 +101,7 @@ void compare_form_layouts()
         compact.adjoint(dual, point, MapSample3D::change_order<Degree>(test));
         padded.adjoint(load, point, test);
     }
-    rows([&](int row, int col, double sign) {
+    for_each_layout_row<Degree>(grid, space, [&](int row, int col, double sign) {
         EXPECT_NEAR(load(row, 0), sign * dual(col), 1.e-11);
     });
 }
@@ -351,6 +357,61 @@ TEST(FormSpace, PhysicalTransformAndWeightedTranspose)
     }
 }
 
+
+template <int K>
+void compare_gram_layouts(FormQuadrature3D<Exec::memory_space> const& mapped)
+{
+    Exec const exec;
+    GaussLegendreQuadrature<1, 2> const line;
+    FormQuadrature<3, Exec::memory_space> const
+            rule(1, std::array {axis(2, 2.), axis(2, 2.), axis(2, 2.)}, {}, line, line, line);
+    sil::feec::GalerkinComplex compact(exec, rule, Oblique {});
+    sil::feec::GalerkinComplex padded(exec, mapped);
+    auto const space = compact.space<K>();
+    auto const grid = mapped.grid();
+    Block u("compact", space.size()), v("padded", padded.space<K>().size());
+    auto x = Kokkos::create_mirror(u), y = Kokkos::create_mirror(v);
+    for_each_layout_row<K>(grid, space, [&](int row, int col, double sign) {
+        x(col) = std::cos(.29 * col);
+        y(row) = sign * x(col);
+    });
+    Kokkos::deep_copy(u, x);
+    Kokkos::deep_copy(v, y);
+    compact.mass<K>(u);
+    padded.mass<K>(v);
+    Kokkos::deep_copy(x, u);
+    Kokkos::deep_copy(y, v);
+    for_each_layout_row<K>(grid, space, [&](int row, int col, double sign) {
+        EXPECT_NEAR(y(row), sign * x(col), 1.e-11);
+    });
+    for (int row = 0; row < v.size(); ++row)
+        if (!grid.active<K>(row))
+            EXPECT_EQ(y(row), 0.);
+}
+
+TEST(FormSpace, TabulatedAndAnalyticGram)
+{
+    std::vector<MappedCell3D> cells(8);
+    for (int i = 0; i < 8; ++i)
+        for (int n = 0; n < 8; ++n) {
+            double const x = (i & 1) + (n & 1);
+            double const y = ((i >> 1) & 1) + ((n >> 1) & 1);
+            double const z = (i >> 2) + (n >> 2);
+            cells[i].vertices[n] = {2 * x + .5 * y, 3 * y, 4 * z};
+        }
+    auto const coords = axis(2, 2.);
+    FormQuadrature3D<Exec::memory_space> const
+            mapped(sil::basis_function::TensorProductBasis<3>(1),
+                   coords,
+                   coords,
+                   coords,
+                   {},
+                   cells);
+    compare_gram_layouts<0>(mapped);
+    compare_gram_layouts<1>(mapped);
+    compare_gram_layouts<2>(mapped);
+    compare_gram_layouts<3>(mapped);
+}
 
 TEST(FormSpace, OrderedFacePairing)
 {

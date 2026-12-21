@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include <similie/exterior/reduction_and_reconstruction/structured_form.hpp>
 
 #include <Kokkos_Core.hpp>
@@ -134,7 +136,10 @@ struct MetricPairing
     template <class Point, class Value>
     KOKKOS_FUNCTION Value operator()(int, Point const& point, Value const& value) const
     {
-        return mapping(point.cell, point.coordinates).template pairing<K>(value);
+        if constexpr (std::is_null_pointer_v<Mapping>)
+            return value; // Both forms are already in the physical frame.
+        else
+            return mapping(point.cell, point.coordinates).template pairing<K>(value);
     }
 };
 
@@ -163,7 +168,14 @@ void apply_mapped_hodge(
     if (input.size() != space.size() || output.size() != input.size()
         || input.data() == output.data())
         throw std::invalid_argument("Expected distinct Hodge input and output of the space size");
-    TensorProductReconstruction const evaluator(space);
+    // With precomputed geometry, reconstruction and its transpose apply
+    // the map, and the quadrature weight already includes the volume.
+    auto const evaluator = [&]() {
+        if constexpr (std::is_null_pointer_v<Mapping>)
+            return StructuredFormReconstruction<K> {};
+        else
+            return TensorProductReconstruction(space);
+    }();
     if (!accumulate)
         Kokkos::deep_copy(exec, output, 0.);
     quadrature_hodge(

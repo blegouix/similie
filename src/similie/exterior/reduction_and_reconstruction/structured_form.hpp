@@ -151,6 +151,16 @@ class StructuredFormReconstruction
 {
     using Field = typename StructuredFormWeights<Degree>::Field;
 
+    // Incidence uses flat cochains. Block solvers pass a single column.
+    template <class View>
+    KOKKOS_FUNCTION static decltype(auto) coefficient(View const& view, int row)
+    {
+        if constexpr (requires { view(row); })
+            return view(row);
+        else
+            return view(row, 0);
+    }
+
 public:
     static constexpr int dimension = StructuredFormWeights<Degree>::dimension;
 
@@ -158,7 +168,7 @@ public:
     KOKKOS_FUNCTION Field operator()(Point const& point, View const& input) const
     {
         TensorProductReconstruction const evaluator(point.grid.template space<Degree>());
-        Field const logical = evaluator(point, [&](int row) { return input(row, 0); });
+        Field const logical = evaluator(point, [&](int row) { return coefficient(input, row); });
         return point.map ? point.map->template pushforward<Degree>(logical) : logical;
     }
 
@@ -174,8 +184,10 @@ public:
                 component /= point.map->determinant;
         }
         TensorProductReconstruction const evaluator(point.grid.template space<Degree>());
-        evaluator
-                .adjoint([&](int row) -> decltype(auto) { return output(row, 0); }, point, logical);
+        evaluator.adjoint(
+                [&](int row) -> decltype(auto) { return coefficient(output, row); },
+                point,
+                logical);
     }
 };
 static_assert(basis_function::BasisFunctionEvaluatorNDConcept<

@@ -52,7 +52,11 @@ struct TestFormReduction
  * that return primal coefficients from a load.
  * \important This operator and documentation is fully AI-generated.
  */
-template <class Exec, class Quadrature, class Mapping, class Inverse = std::nullptr_t>
+template <
+        class Exec,
+        class Quadrature,
+        class Mapping = std::nullptr_t,
+        class Inverse = std::nullptr_t>
 class GalerkinComplex
 {
     Exec m_exec;
@@ -66,14 +70,17 @@ public:
     GalerkinComplex(
             Exec const& exec,
             Quadrature const& quadrature,
-            Mapping const& mapping,
+            Mapping const& mapping = {},
             Inverse inverse = {})
+        requires(!std::is_null_pointer_v<Mapping> || requires { quadrature.point(0).map; })
         : m_exec(exec)
         , m_quadrature(quadrature)
         , m_mapping(mapping)
         , m_inverse(std::move(inverse))
     {
-        exterior::validate_mapping(exec, quadrature, mapping);
+        // Tabulated maps are validated when the quadrature is built.
+        if constexpr (!std::is_null_pointer_v<Mapping>)
+            exterior::validate_mapping(exec, quadrature, mapping);
     }
 
     template <int K>

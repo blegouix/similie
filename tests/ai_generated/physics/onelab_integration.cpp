@@ -813,10 +813,13 @@ TEST(OnelabIntegration, TensorProductDualFourierProjection)
 
 struct FaceResponse
 {
+    bool identity = false;
     using Field = sil::exterior::MapSample3D::Field;
 
     KOKKOS_FUNCTION Field operator()(int q, Field const& b0, Field b) const
     {
+        if (identity)
+            return b;
         for (int a = 0; a < 3; ++a)
             b[a] *= 1. + b0[(a + 1) % 3] * b0[(a + 1) % 3] + .1 * Kokkos::cos(double(q));
         return b;
@@ -981,6 +984,23 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
         Kokkos::View<double**, Kokkos::HostSpace> const trial("trial", basis.grid().size(), 1);
         for (int row = 0; row < basis.grid().size(); ++row)
             trial(row, 0) = std::sin(.37 * row);
+        // The factorized inductor kernel must give the same Gram load as
+        // physical reconstruction followed by the weighted adjoint.
+        sil::feec::GalerkinComplex const complex(exec, basis);
+        Kokkos::View<double*, Kokkos::HostSpace> coefficients("faces", grid.size()),
+                gram("face Gram", grid.size());
+        Kokkos::deep_copy(coefficients, Kokkos::subview(trial, Kokkos::ALL, 0));
+        complex.mass<2>(coefficients, gram);
+        auto const factored = factored_face_hodge(
+                exec,
+                basis,
+                trial,
+                {},
+                FaceResponse {.identity = true},
+                true);
+        exec.fence();
+        for (int row = 0; row < grid.size(); ++row)
+            EXPECT_NEAR(gram(row), factored(row, 0), 1.e-11) << row;
         for (bool galerkin : {false, true}) {
             FaceResponse const response {};
             auto const actual = factored_face_hodge(exec, basis, trial, axial, response, galerkin);
