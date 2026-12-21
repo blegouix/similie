@@ -5,10 +5,10 @@
 #pragma once
 
 #include <array>
-#include <cassert>
 #include <cstddef>
 #include <string>
 #include <tuple>
+#include <utility>
 
 #include <similie/exterior/quadrature/quadrature.hpp>
 #include <similie/exterior/reduction_and_reconstruction/reduction_and_reconstruction.hpp>
@@ -32,19 +32,23 @@ struct FormTransferCell<Position, ddc::DiscreteElement<Grid...>>
             = ddc::type_seq_element_t<0, ddc::to_type_seq_t<typename Position::indices_domain_t>>;
     static constexpr std::size_t dimension = Domain::rank();
     static constexpr std::size_t vertices = std::size_t(1) << dimension;
-    using GeometryDomain = ddc::DiscreteDomain<Grid..., PositionIndex>;
-    using Geometry = tensor::
-            Tensor<double, GeometryDomain, Kokkos::layout_right, typename Position::memory_space>;
-
-    std::array<double, vertices * PositionIndex::size()> storage {};
-    Geometry geometry;
-
-    KOKKOS_FUNCTION static Element corner(std::size_t vertex)
+    // Restrict edge_vector to the endpoints of this cell, even at an
+    // interior vertex where the mesh continues into a neighbouring cell.
+    KOKKOS_FUNCTION static auto view(Position const& position, Element const& base)
     {
-        Element result;
+        static_assert(PositionIndex::size() == dimension);
+        Domain const
+                cell(base, ddc::DiscreteVector<Grid...>((static_cast<void>(sizeof(Grid)), 2)...));
+        return tensor::Tensor(position.span_cview()[cell]);
+    }
+
+    using Geometry = decltype(view(std::declval<Position const&>(), std::declval<Element>()));
+
+    KOKKOS_FUNCTION static Element corner(Element base, std::size_t vertex)
+    {
         for (std::size_t axis = 0; axis < dimension; ++axis)
-            ddc::detail::array(result)[axis] = (vertex >> axis) & 1;
-        return result;
+            ddc::detail::array(base)[axis] += (vertex >> axis) & 1;
+        return base;
     }
 
     KOKKOS_FUNCTION static Element incident_base(Element node, std::size_t vertex)
@@ -71,34 +75,6 @@ struct FormTransferCell<Position, ddc::DiscreteElement<Grid...>>
         for (std::size_t i = 0; i < axes.size(); ++i)
             sample |= ((vertex >> axes[i]) & 1) << i;
         return sample;
-    }
-
-    KOKKOS_FUNCTION FormTransferCell(Position const& position, Element const& base)
-        : geometry(
-                  ddc::ChunkSpan<
-                          double,
-                          GeometryDomain,
-                          Kokkos::layout_right,
-                          typename Position::memory_space>(
-                          storage.data(),
-                          GeometryDomain(
-                                  Domain(Element(),
-                                         ddc::DiscreteVector<Grid...>(
-                                                 (static_cast<void>(sizeof(Grid)), 2)...)),
-                                  tensor::TensorAccessor<PositionIndex>::domain())))
-    {
-        static_assert(PositionIndex::size() == dimension);
-        for (std::size_t vertex = 0; vertex < vertices; ++vertex) {
-            Element node = base;
-            for (std::size_t axis = 0; axis < dimension; ++axis)
-                ddc::detail::array(node)[axis] += (vertex >> axis) & 1;
-            assert(misc::domain_contains(position.non_indices_domain(), node));
-            for (std::size_t component = 0; component < dimension; ++component)
-                geometry.mem(corner(vertex), ddc::DiscreteElement<PositionIndex>(component))
-                        = position.get(position.access_element(
-                                node,
-                                ddc::DiscreteElement<PositionIndex>(component)));
-        }
     }
 };
 
@@ -143,7 +119,7 @@ struct VertexFormProjection
                     ddc::DiscreteDomain<Index>,
                     Kokkos::layout_right,
                     typename Position::memory_space>;
-            Cell cell(position, element);
+            typename Cell::Geometry const geometry = Cell::view(position, element);
             std::array<double, Index::mem_size()> storage {};
             LocalTensor const reduced(
                     ddc::ChunkSpan<
@@ -160,9 +136,7 @@ struct VertexFormProjection
                 VertexQuadrature<Index::rank()> const rule;
                 for (std::size_t sample = 0; sample < rule.size; ++sample) {
                     std::size_t const vertex = Cell::face_vertex(axes, sample);
-                    Element node = element;
-                    for (std::size_t axis : axes)
-                        ddc::detail::array(node)[axis] += (vertex >> axis) & 1;
+                    Element const node = Cell::corner(element, vertex);
                     // Keep the sampled storage alive while Reduction uses its view.
                     auto const sampled = extrapolation(input, node);
                     tensor::Tensor<
@@ -170,11 +144,8 @@ struct VertexFormProjection
                             typename Input::indices_domain_t,
                             Kokkos::layout_right,
                             typename Input::memory_space> const& coefficients = sampled;
-                    Reduction<Indices, typename Cell::Geometry, Element>::operator()(
-                            Cochain(reduced),
-                            Form(coefficients),
-                            cell.geometry,
-                            Cell::corner(vertex));
+                    Reduction<Indices, typename Cell::Geometry, Element>::
+                    operator()(Cochain(reduced), Form(coefficients), geometry, node);
                     value += rule.weight(sample) * reduced.get(reduced.access_element(natural));
                 }
                 output.mem(component) = value;
@@ -242,7 +213,6 @@ struct VertexFormReconstruction
                 output.mem(component) = 0;
             });
             for (std::size_t vertex = 0; vertex < Cell::vertices; ++vertex) {
-                Cell cell(position, Cell::incident_base(element, vertex));
                 ddc::device_for_each(cochain.domain(), [&](auto component) {
                     auto const natural = cochain.accessor().canonical_natural_element(component);
                     std::array const axes = detail::flat_natural_elem_ids(natural);
@@ -255,8 +225,8 @@ struct VertexFormReconstruction
                 Reconstruction<Indices, typename Cell::Geometry, Element>::operator()(
                         Form(coefficients),
                         Cochain(cochain),
-                        cell.geometry,
-                        Cell::corner(vertex));
+                        Cell::view(position, Cell::incident_base(element, vertex)),
+                        element);
                 ddc::device_for_each(output.domain(), [&](auto component) {
                     auto const natural = output.accessor().canonical_natural_element(component);
                     output.mem(component) += coefficients.get(coefficients.access_element(natural))
@@ -415,11 +385,11 @@ struct VertexTransferFactors
                         // average the traces from all incident cells. A local
                         // matrix supplies every component at a vertex at once.
                         for (std::size_t vertex = 0; vertex < Cell::vertices; ++vertex) {
-                            Cell const
-                                    cell(position,
-                                         Projection ? element
-                                                    : Cell::incident_base(element, vertex));
-                            auto const matrix = Local::value(cell.geometry, Cell::corner(vertex));
+                            Element const base
+                                    = Projection ? element : Cell::incident_base(element, vertex);
+                            Element const point
+                                    = Projection ? Cell::corner(element, vertex) : element;
+                            auto const matrix = Local::value(Cell::view(position, base), point);
                             for (std::size_t face = 0; face < n; ++face) {
                                 auto const axes = Index::mem_id_to_canonical_natural_ids(face);
                                 std::size_t const corner = Cell::face_corner(axes, vertex);
