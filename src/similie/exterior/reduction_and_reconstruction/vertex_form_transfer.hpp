@@ -13,6 +13,7 @@
 #include <similie/exterior/quadrature/quadrature.hpp>
 #include <similie/exterior/reduction_and_reconstruction/reduction_and_reconstruction.hpp>
 #include <similie/exterior/stencil.hpp>
+#include <similie/tensor/extrapolation_rules.hpp>
 #include <similie/tensor/periodic_extrapolation_rule.hpp>
 #include <similie/tensor/scalar_extrapolation_rules.hpp>
 
@@ -485,15 +486,35 @@ struct VertexTransferFactors
                 });
     }
 
-    // Gather the transpose of the periodic observation. Each source face
-    // touches exactly the vertices enumerated by sample(..., +1).
-    template <class Exec, class Output, class Field, class Volume>
-    void periodic_adjoint(
+    template <class Field, class Volume>
+    KOKKOS_FUNCTION static void accumulate(
+            double& sum,
+            decltype(weights) const& factors,
+            Field const& field,
+            Volume const& volume,
+            Element const& vertex,
+            std::size_t node,
+            std::size_t source,
+            std::size_t corner)
+    {
+        for (std::size_t target = 0; target < Index::mem_size(); ++target)
+            sum += volume(node)
+                   * factors(node, (target * Index::mem_size() + source) * corners + corner)
+                   * field.mem(vertex, ddc::DiscreteElement<Index>(target));
+    }
+
+    template <class Extrapolation>
+    static constexpr bool periodic
+            = std::is_same_v<Extrapolation, tensor::PeriodicExtrapolationRule>;
+
+    template <class Exec, class Output, class Field, class Volume, class Extrapolation>
+    void adjoint(
             Exec const& exec,
             Output const& output,
             Field const& field,
             Volume const& volume,
-            double scale) const
+            double scale,
+            Extrapolation const& rule) const
     {
         if (field.non_indices_domain() != domain || output.non_indices_domain() != domain
             || volume.size() != domain.size())
@@ -508,20 +529,62 @@ struct VertexTransferFactors
                     for (std::size_t source = 0; source < Index::mem_size(); ++source) {
                         double sum = 0.;
                         for (std::size_t corner = 0; corner < corners; ++corner) {
-                            Element const vertex = tensor::
-                                    periodic_element(mesh, sample(base, source, corner, 1));
-                            std::size_t const j = stencil_node(mesh, vertex);
-                            for (std::size_t target = 0; target < Index::mem_size(); ++target)
-                                sum += volume(j)
-                                       * factors(
-                                               j,
-                                               (target * Index::mem_size() + source) * corners
-                                                       + corner)
-                                       * field.mem(vertex, ddc::DiscreteElement<Index>(target));
+                            Element vertex = sample(base, source, corner, 1);
+                            if constexpr (periodic<Extrapolation>)
+                                vertex = tensor::periodic_element(mesh, vertex);
+                            else if (!misc::domain_contains(mesh, vertex))
+                                continue;
+                            accumulate(
+                                    sum,
+                                    factors,
+                                    field,
+                                    volume,
+                                    vertex,
+                                    stencil_node(mesh, vertex),
+                                    source,
+                                    corner);
                         }
                         output.mem(base, ddc::DiscreteElement<Index>(source)) = scale * sum;
                     }
                 });
+
+        // A periodic shift is a permutation, so the gather above is complete.
+        // On open grids, transpose only the exterior samples through the
+        // rule's donor weights. Several ghost samples may share a donor.
+        if constexpr (!periodic<Extrapolation>) {
+            Kokkos::parallel_for(
+                    "vertex extrapolation adjoint",
+                    Kokkos::RangePolicy<Exec>(exec, 0, mesh.size()),
+                    KOKKOS_LAMBDA(std::size_t node) {
+                        Element const vertex = stencil_element(mesh, node);
+                        for (std::size_t source = 0; source < Index::mem_size(); ++source)
+                            for (std::size_t corner = 1; corner < corners; ++corner) {
+                                Element const point = sample(vertex, source, corner, -1);
+                                if (misc::domain_contains(mesh, point))
+                                    continue;
+                                double sum = 0.;
+                                accumulate(
+                                        sum,
+                                        factors,
+                                        field,
+                                        volume,
+                                        vertex,
+                                        node,
+                                        source,
+                                        corner);
+                                ddc::DiscreteElement<Index> const component(source);
+                                tensor::detail::transpose_extrapolation(
+                                        rule,
+                                        mesh,
+                                        point,
+                                        [&](Element donor, double weight) {
+                                            Kokkos::atomic_add(
+                                                    &output.mem(donor, component),
+                                                    scale * weight * sum);
+                                        });
+                            }
+                    });
+        }
     }
 };
 } // namespace detail
@@ -570,7 +633,7 @@ public:
     }
 
     template <class Exec, CochainType Output, TensorFormType Input, class Volume>
-        requires(!Projection && std::is_same_v<Extrapolation, tensor::PeriodicExtrapolationRule>)
+        requires(!Projection && tensor::detail::has_local_transpose<Extrapolation>)
     void adjoint(
             Exec const& exec,
             Output const& output,
@@ -580,7 +643,7 @@ public:
     {
         static_assert(std::is_same_v<IndexOf<Output>, IndexOf<Input>>);
         std::get<Factors<IndexOf<Input>>>(m_factors)
-                .periodic_adjoint(exec, output, input, volume, scale);
+                .adjoint(exec, output, input, volume, scale, m_extrapolation);
     }
 };
 

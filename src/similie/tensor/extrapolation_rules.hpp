@@ -15,6 +15,7 @@
 #include <similie/misc/type_seq_conversion.hpp>
 
 #include "extrapolation_basis.hpp"
+#include "periodic_extrapolation_rule.hpp"
 #include "scalar_extrapolation_rules.hpp"
 
 namespace sil::tensor {
@@ -262,6 +263,40 @@ ExtrapolationRules(std::pair<LeftRule, RightRule>, OtherRulePairs...)
         -> ExtrapolationRules<std::pair<LeftRule, RightRule>, OtherRulePairs...>;
 
 namespace detail {
+
+// A transpose into the same field requires a linear combination of its
+// samples. Prescribed values and samples from another domain are excluded.
+template <class Rule>
+inline constexpr bool has_local_transpose = std::is_same_v<Rule, PeriodicExtrapolationRule>
+                                            || requires { requires Rule::STORED_SAMPLES_ONLY; };
+
+template <class... Pairs>
+inline constexpr bool has_local_transpose<ExtrapolationRules<Pairs...>>
+        = ((has_local_transpose<typename Pairs::first_type>
+            && has_local_transpose<typename Pairs::second_type>)
+           && ...);
+
+template <class Rule, class Domain, class Element, class Add>
+    requires has_local_transpose<Rule>
+KOKKOS_FUNCTION void transpose_extrapolation(
+        Rule const& rule,
+        Domain const& domain,
+        Element point,
+        Add const& add)
+{
+    auto const basis = rule.value(domain, point);
+    ddc::device_for_each(basis.domain(), [&](auto entry) {
+        double const weight = basis.mem(entry);
+        if (weight == 0.)
+            return;
+        // Only periodic faces can reference an evaluated source here.
+        // They wrap the original point, including at a blended corner.
+        if (entry.template uid<ExtrapolationSource>() == 0)
+            add(typename Domain::discrete_element_type(entry), weight);
+        else
+            add(periodic_element(domain, point), weight);
+    });
+}
 
 template <class ExtrapolationRule, std::size_t... Dimension>
 KOKKOS_FUNCTION auto repeat_extrapolation_rule(

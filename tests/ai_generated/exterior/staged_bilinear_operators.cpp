@@ -213,28 +213,32 @@ TEST(StagedBilinearOperators, ZeroVertexComposition)
     ComposedInteriorChecks::check(sil::tensor::ZeroExtrapolationRule {});
 }
 
-TEST(StagedBilinearOperators, WeightedObservationAdjoint)
+template <class Index, class Rule>
+void check_weighted_adjoint()
 {
     auto positions = allocate<PositionIndex>(halo());
     Field<PositionIndex> position(positions);
     fill_geometry(position, true);
-    auto input = allocate<One>(domain()), load = allocate<One>(domain()),
-         values = allocate<One>(domain()), transpose = allocate<One>(domain());
-    fill_form(Field<One>(input), .27);
-    fill_form(Field<One>(load), -.6);
+    auto input = allocate<Index>(domain()), load = allocate<Index>(domain()),
+         values = allocate<Index>(domain()), transpose = allocate<Index>(domain());
+    fill_form(Field<Index>(input), .27);
+    fill_form(Field<Index>(load), -.6);
     Kokkos::View<double*, Memory> volume("volume", domain().size());
     auto weights = Kokkos::create_mirror(volume);
     for (int i = 0; i < domain().size(); ++i)
         weights(i) = .5 + .2 * i;
     Kokkos::deep_copy(volume, weights);
-    using Rule = sil::tensor::PeriodicExtrapolationRule;
-    sil::exterior::StagedVertexTransfer<false, Domain, Memory, Rule, One> const
-            observe(Exec(), position, Rule {}, A(Field<One>(input)));
-    observe(Exec(), sil::exterior::Form(Field<One>(values)), A(Field<One>(input)));
+    using Cochain = sil::exterior::Cochain<Field<Index>>;
+    sil::exterior::StagedVertexTransfer<false, Domain, Memory, Rule, Index> const
+            observe(Exec(), position, Rule {}, Cochain(Field<Index>(input)));
+    sil::exterior::VertexFormReconstructionField(position, Rule {})(
+            Exec(),
+            sil::exterior::Form(Field<Index>(values)),
+            Cochain(Field<Index>(input)));
     observe.adjoint(
             Exec(),
-            A(Field<One>(transpose)),
-            sil::exterior::Form(Field<One>(load)),
+            Cochain(Field<Index>(transpose)),
+            sil::exterior::Form(Field<Index>(load)),
             volume,
             1.3);
     auto const u = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), input.span_cview());
@@ -243,12 +247,49 @@ TEST(StagedBilinearOperators, WeightedObservationAdjoint)
             = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), values.span_cview());
     auto const dual = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), transpose.span_cview());
     double left = 0., right = 0.;
-    ddc::host_for_each(input.domain(), [&](FullDomain<One>::discrete_element_type i) {
+    ddc::host_for_each(input.domain(), [&](typename FullDomain<Index>::discrete_element_type i) {
         auto const node
                 = sil::exterior::detail::stencil_node(domain(), Domain::discrete_element_type(i));
         left += 1.3 * weights(node) * observed(i) * v(i);
         right += u(i) * dual(i);
     });
     EXPECT_NEAR(left, right, 1.e-11);
+}
+
+TEST(StagedBilinearOperators, PeriodicWeightedObservationAdjoint)
+{
+    check_weighted_adjoint<One, sil::tensor::PeriodicExtrapolationRule>();
+    check_weighted_adjoint<Two, sil::tensor::PeriodicExtrapolationRule>();
+}
+
+TEST(StagedBilinearOperators, ClampedWeightedObservationAdjoint)
+{
+    check_weighted_adjoint<One, sil::tensor::ClampExtrapolationRule>();
+    check_weighted_adjoint<Two, sil::tensor::ClampExtrapolationRule>();
+}
+
+TEST(StagedBilinearOperators, ZeroWeightedObservationAdjoint)
+{
+    check_weighted_adjoint<One, sil::tensor::ZeroExtrapolationRule>();
+    check_weighted_adjoint<Two, sil::tensor::ZeroExtrapolationRule>();
+}
+
+TEST(StagedBilinearOperators, NaturalWeightedObservationAdjoint)
+{
+    check_weighted_adjoint<One, sil::tensor::NaturalScalarExtrapolationRule>();
+    check_weighted_adjoint<Two, sil::tensor::NaturalScalarExtrapolationRule>();
+}
+
+TEST(StagedBilinearOperators, MixedWeightedObservationAdjoint)
+{
+    using namespace sil::tensor;
+    using Rules = ExtrapolationRules<
+            std::pair<PeriodicExtrapolationRule, PeriodicExtrapolationRule>,
+            std::pair<NaturalScalarExtrapolationRule, ClampExtrapolationRule>,
+            std::pair<ZeroExtrapolationRule, ZeroExtrapolationRule>>;
+    static_assert(!sil::tensor::detail::has_local_transpose<ExtrapolationRules<
+                          std::pair<ClampExtrapolationRule, ConstantScalarExtrapolationRule>>>);
+    check_weighted_adjoint<One, Rules>();
+    check_weighted_adjoint<Two, Rules>();
 }
 } // namespace
