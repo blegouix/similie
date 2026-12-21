@@ -143,7 +143,8 @@ struct VertexFormProjection
                             double,
                             typename Input::indices_domain_t,
                             Kokkos::layout_right,
-                            typename Input::memory_space> const& coefficients = sampled;
+                            typename Input::memory_space> const& coefficients
+                            = sampled;
                     Reduction<Indices, typename Cell::Geometry, Element>::
                     operator()(Cochain(reduced), Form(coefficients), geometry, node);
                     value += rule.weight(sample) * reduced.get(reduced.access_element(natural));

@@ -44,7 +44,8 @@ public:
         result
                 .mem(detail::extrapolation_sample(domain, element),
                      ddc::DiscreteElement<detail::ExtrapolationSource>(
-                             misc::domain_contains(domain, element) ? 0 : 1)) = 1.0;
+                             misc::domain_contains(domain, element) ? 0 : 1))
+                = 1.0;
         return result;
     }
 
