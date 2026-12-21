@@ -43,18 +43,20 @@ jobs:
           const workflow = 'base_ci_run.yml';
           const pr = context.payload.pull_request;
           let value = process.env.BASE_RUN_ID;
-          if (context.eventName === 'pull_request') {
-            // The PR event makes this a native check. Wait on a hosted runner
-            // so the optional jobs do not compete with the CUDA build.
+          if (['push', 'pull_request'].includes(context.eventName)) {
+            // Start the optional workflow as a native check. Wait on a hosted
+            // runner so the optional jobs do not compete with the CUDA build.
+            const branch = pr?.head.ref ?? context.ref.replace(/^refs\/heads\//, '');
+            const headSha = pr?.head.sha ?? context.sha;
+            const repository = pr?.head.repo.full_name ?? `${context.repo.owner}/${context.repo.repo}`;
             while (!value) {
               const {data: {workflow_runs: runs}} = await github.rest.actions.listWorkflowRuns({
-                ...context.repo, workflow_id: workflow, event: 'pull_request',
-                head_sha: pr.head.sha, branch: pr.head.ref
+                ...context.repo, workflow_id: workflow, event: context.eventName,
+                head_sha: headSha, branch
               });
               const baseRun = runs.find(run =>
-                run.head_repository?.full_name === pr.head.repo.full_name &&
-                run.head_sha === pr.head.sha &&
-                (!run.pull_requests.length || run.pull_requests.some(pull => pull.number === pr.number))
+                run.head_repository?.full_name === repository && run.head_sha === headSha &&
+                (!pr || !run.pull_requests.length || run.pull_requests.some(pull => pull.number === pr.number))
               );
               if (baseRun?.status === 'completed') {
                 if (baseRun.conclusion !== 'success') {
@@ -111,6 +113,10 @@ jobs:
             or str(pr_number) != os.environ["PR_NUMBER"]
         ):
             raise ValueError("Base CI build does not match this PR revision")
+        if os.environ["GITHUB_EVENT_NAME"] == "push" and (
+            sha != os.environ["GITHUB_SHA"] or status_sha != sha or pr_number != 0
+        ):
+            raise ValueError("Base CI build does not match this push")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write(f"target_sha={sha}\nstatus_sha={status_sha}\npr_number={pr_number}\nis_pr={str(pr_number > 0).lower()}\n")
         PYTHON

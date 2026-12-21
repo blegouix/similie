@@ -5,6 +5,8 @@
 name: optional-ci-run
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened]
@@ -54,7 +56,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: optional-ci-${{ github.event_name }}-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ (github.event.workflow_run.event == 'workflow_dispatch' && format('{0}', github.event.workflow_run.id)) || github.event.workflow_run.head_branch || github.event.pull_request.number || inputs.base_run_id }}
+  group: optional-ci-${{ github.event_name }}-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ (github.event.workflow_run.event == 'workflow_dispatch' && format('{0}', github.event.workflow_run.id)) || github.event.workflow_run.head_branch || github.event.pull_request.number || inputs.base_run_id || github.ref_name }}
   cancel-in-progress: true
 
 # Approve the optional environments independently after base CI succeeds.
@@ -63,10 +65,11 @@ concurrency:
 jobs:
   build-context:
     if: >-
+      github.event_name == 'push' ||
       github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event != 'pull_request')
+       github.event.workflow_run.event == 'workflow_dispatch')
     uses: ./.github/workflows/base_ci_context.yml
     with:
       base_run_id: ${{ inputs.base_run_id || (github.event_name == 'workflow_run' && format('{0}', github.event.workflow_run.id)) || '' }}
