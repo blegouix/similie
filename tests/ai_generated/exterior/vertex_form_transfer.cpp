@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // AI-GENERATED
 
+#include <type_traits>
+
 #include <gtest/gtest.h>
 #include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 
@@ -10,6 +12,15 @@
 namespace {
 using namespace local_staging_test;
 using FormTwo = sil::tensor::TensorAntisymmetricIndex<sil::tensor::Covariant<Other>, One>;
+
+using Projection = sil::exterior::VertexFormProjectionField<Field<PositionIndex>>;
+using Reconstruction = sil::exterior::VertexFormReconstructionField<Field<PositionIndex>>;
+using Edge = sil::exterior::Cochain<Field<One>>;
+using Velocity = sil::exterior::Form<Field<One>>;
+static_assert(std::is_invocable_v<Projection, Exec, Edge, Velocity>);
+static_assert(!std::is_invocable_v<Projection, Exec, Velocity, Edge>);
+static_assert(std::is_invocable_v<Reconstruction, Exec, Velocity, Edge>);
+static_assert(!std::is_invocable_v<Reconstruction, Exec, Edge, Velocity>);
 
 struct TransferChecks
 {

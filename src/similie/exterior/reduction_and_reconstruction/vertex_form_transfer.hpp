@@ -237,35 +237,46 @@ struct VertexFormReconstruction
     }
 };
 
+namespace detail {
+template <class Field>
+using vertex_index_t
+        = ddc::type_seq_element_t<0, ddc::to_type_seq_t<typename Field::indices_domain_t>>;
+
 // Apply the geometric vertex transfer to a complete field. The same policy
 // can reconstruct/project several form degrees in a representation adapter.
-template <class Position, class Extrapolation = tensor::ClampExtrapolationRule>
-class VertexFormReconstructionField
+template <bool Projection, class Position, class Extrapolation>
+class VertexTransferField
 {
     Position m_position;
     Extrapolation m_extrapolation;
     std::string m_label;
 
 public:
-    VertexFormReconstructionField(
+    VertexTransferField(
             Position const& position,
-            Extrapolation const& extrapolation = {},
-            std::string const& label = "similie_vertex_form_transfer")
+            Extrapolation const& extrapolation,
+            std::string const& label)
         : m_position(position)
         , m_extrapolation(extrapolation)
         , m_label(label)
     {
     }
 
-    template <class Exec, FormType Output, CochainType Input>
+    template <class Exec, class Output, class Input>
+        requires(
+                (Projection && CochainType<Output> && FormType<Input>)
+                || (!Projection && FormType<Output> && CochainType<Input>))
     void operator()(Exec const& exec, Output const& output, Input const& input) const
     {
-        using Index
-                = ddc::type_seq_element_t<0, ddc::to_type_seq_t<typename Input::indices_domain_t>>;
+        using Index = vertex_index_t<std::conditional_t<Projection, Output, Input>>;
         using Indices = std::conditional_t<
                 Index::rank() == 0,
                 ddc::TypeSeq<>,
                 ddc::to_type_seq_t<tensor::natural_domain_t<Index>>>;
+        using Operation = std::conditional_t<
+                Projection,
+                VertexFormProjection<Indices>,
+                VertexFormReconstruction<Indices>>;
         Position const position = m_position;
         Extrapolation const extrapolation = m_extrapolation;
         ddc::parallel_for_each(
@@ -274,59 +285,44 @@ public:
                 output.non_indices_domain(),
                 KOKKOS_LAMBDA(
                         typename Output::non_indices_domain_t::discrete_element_type element) {
-                    VertexFormReconstruction<Indices>::
-                    operator()(output[element], input, position, element, extrapolation);
+                    Operation::operator()(output[element], input, position, element, extrapolation);
                 });
     }
 };
 
-// Apply the geometric vertex transfer to a complete field. The same policy
-// can reconstruct/project several form degrees in a representation adapter.
-template <class Position, class Extrapolation = tensor::ClampExtrapolationRule>
-class VertexFormProjectionField
-{
-    Position m_position;
-    Extrapolation m_extrapolation;
-    std::string m_label;
+} // namespace detail
 
-public:
+template <class Position, class Extrapolation = tensor::ClampExtrapolationRule>
+struct VertexFormReconstructionField : detail::VertexTransferField<false, Position, Extrapolation>
+{
+    VertexFormReconstructionField(
+            Position const& position,
+            Extrapolation const& extrapolation = {},
+            std::string const& label = "similie_vertex_form_transfer")
+        : detail::VertexTransferField<
+                  false,
+                  Position,
+                  Extrapolation>(position, extrapolation, label)
+    {
+    }
+};
+
+template <class Position, class Extrapolation = tensor::ClampExtrapolationRule>
+struct VertexFormProjectionField : detail::VertexTransferField<true, Position, Extrapolation>
+{
     VertexFormProjectionField(
             Position const& position,
             Extrapolation const& extrapolation = {},
             std::string const& label = "similie_vertex_form_transfer")
-        : m_position(position)
-        , m_extrapolation(extrapolation)
-        , m_label(label)
+        : detail::VertexTransferField<true, Position, Extrapolation>(position, extrapolation, label)
     {
-    }
-
-    template <class Exec, CochainType Output, FormType Input>
-    void operator()(Exec const& exec, Output const& output, Input const& input) const
-    {
-        using Index
-                = ddc::type_seq_element_t<0, ddc::to_type_seq_t<typename Output::indices_domain_t>>;
-        using Indices = std::conditional_t<
-                Index::rank() == 0,
-                ddc::TypeSeq<>,
-                ddc::to_type_seq_t<tensor::natural_domain_t<Index>>>;
-        Position const position = m_position;
-        Extrapolation const extrapolation = m_extrapolation;
-        ddc::parallel_for_each(
-                m_label,
-                exec,
-                output.non_indices_domain(),
-                KOKKOS_LAMBDA(
-                        typename Output::non_indices_domain_t::discrete_element_type element) {
-                    VertexFormProjection<Indices>::
-                    operator()(output[element], input, position, element, extrapolation);
-                });
     }
 };
 
 namespace detail {
 // Each source k-face contributes through its 2^k vertices. Retain those
 // coefficients rather than expanding the product of the two spatial supports.
-template <class Index, class Domain, class Memory>
+template <bool Projection, class Index, class Domain, class Memory>
 struct VertexTransferFactors
 {
     static constexpr std::size_t corners = std::size_t(1) << Index::rank();
@@ -337,6 +333,29 @@ struct VertexTransferFactors
             Kokkos::LayoutLeft,
             Memory>
             weights;
+
+    // A logical face is a row of projection and a column of reconstruction.
+    // The adjoint reads the same entry with source and target roles reversed.
+    struct Entry
+    {
+        std::size_t source;
+        std::size_t target;
+
+        KOKKOS_FUNCTION Entry(std::size_t face, std::size_t component)
+            : source(Projection ? component : face)
+            , target(Projection ? face : component)
+        {
+        }
+
+        KOKKOS_FUNCTION std::size_t matrix() const
+        {
+            return target * Index::mem_size() + source;
+        }
+        KOKKOS_FUNCTION std::size_t offset(std::size_t corner) const
+        {
+            return matrix() * corners + corner;
+        }
+    };
 
     KOKKOS_FUNCTION static Element sample(
             Element node,
@@ -350,7 +369,7 @@ struct VertexTransferFactors
         return node;
     }
 
-    template <bool Projection, class Exec, class Field, class Position>
+    template <class Exec, class Field, class Position>
     static VertexTransferFactors build(
             Exec const& exec,
             Field const& field,
@@ -401,11 +420,9 @@ struct VertexTransferFactors
                                                   ? VertexQuadrature<Index::rank()>::weight(corner)
                                                   : 1. / Cell::vertices;
                                 for (std::size_t component = 0; component < n; ++component) {
-                                    std::size_t const source = Projection ? component : face;
-                                    std::size_t const target = Projection ? face : component;
-                                    std::size_t const entry = target * n + source;
-                                    coefficients[entry * corners + corner]
-                                            += weight * matrix.weights[entry];
+                                    Entry const entry(face, component);
+                                    coefficients[entry.offset(corner)]
+                                            += weight * matrix.weights[entry.matrix()];
                                 }
                             }
                         }
@@ -416,7 +433,7 @@ struct VertexTransferFactors
         return result;
     }
 
-    template <bool Projection, class Exec, class Output, class Input, class Extrapolation>
+    template <class Exec, class Output, class Input, class Extrapolation>
     void apply(
             Exec const& exec,
             Output const& output,
@@ -440,13 +457,10 @@ struct VertexTransferFactors
                             auto const sampled = extrapolation(input, point);
                             for (std::size_t component = 0; component < Index::mem_size();
                                  ++component) {
-                                std::size_t const source = Projection ? component : face;
-                                std::size_t const target = Projection ? face : component;
-                                sums[target]
-                                        += factors(node,
-                                                   (target * Index::mem_size() + source) * corners
-                                                           + corner)
-                                           * sampled.mem(ddc::DiscreteElement<Index>(source));
+                                Entry const entry(face, component);
+                                sums[entry.target]
+                                        += factors(node, entry.offset(corner))
+                                           * sampled.mem(ddc::DiscreteElement<Index>(entry.source));
                             }
                         }
                     for (std::size_t target = 0; target < Index::mem_size(); ++target)
@@ -458,7 +472,6 @@ struct VertexTransferFactors
     // face. Reconstruction samples input faces meeting an output vertex.
     // In either case the transpose follows the same face in reverse.
     template <
-            bool Projection,
             bool Boundary,
             class Exec,
             class Output,
@@ -508,15 +521,12 @@ struct VertexTransferFactors
                                 sums = {};
                             for (std::size_t component = 0; component < Index::mem_size();
                                  ++component) {
-                                std::size_t const source = Projection ? component : face;
-                                std::size_t const target = Projection ? face : component;
-                                sums[source]
-                                        += weight
-                                           * factors(
-                                                   j,
-                                                   (target * Index::mem_size() + source) * corners
-                                                           + corner)
-                                           * field.mem(row, ddc::DiscreteElement<Index>(target));
+                                Entry const entry(face, component);
+                                sums[entry.source] += weight * factors(j, entry.offset(corner))
+                                                      * field
+                                                                .mem(row,
+                                                                     ddc::DiscreteElement<Index>(
+                                                                             entry.target));
                             }
                             if constexpr (Boundary) {
                                 std::size_t const first = Projection ? 0 : face;
@@ -539,13 +549,7 @@ struct VertexTransferFactors
                 });
     }
 
-    template <
-            bool Projection,
-            class Exec,
-            class Output,
-            class Field,
-            class Volume,
-            class Extrapolation>
+    template <class Exec, class Output, class Field, class Volume, class Extrapolation>
     void adjoint(
             Exec const& exec,
             Output const& output,
@@ -559,11 +563,11 @@ struct VertexTransferFactors
         if constexpr (!std::is_null_pointer_v<Volume>)
             if (volume.size() != domain.size())
                 throw std::invalid_argument("Incompatible vertex transfer weights");
-        transpose_pass<Projection, false>(exec, output, field, volume, scale, rule);
+        transpose_pass<false>(exec, output, field, volume, scale, rule);
         if constexpr (
                 corners > 1
                 && tensor::detail::ShiftTranspose<Extrapolation, Projection>::needs_scatter)
-            transpose_pass<Projection, true>(exec, output, field, volume, scale, rule);
+            transpose_pass<true>(exec, output, field, volume, scale, rule);
     }
 };
 } // namespace detail
@@ -578,13 +582,9 @@ template <bool Projection, class Domain, class Memory, class Extrapolation, clas
 class StagedVertexTransfer
 {
     template <class Index>
-    using Factors = detail::VertexTransferFactors<Index, Domain, Memory>;
+    using Factors = detail::VertexTransferFactors<Projection, Index, Domain, Memory>;
     std::tuple<Factors<Indices>...> m_factors;
     Extrapolation m_extrapolation;
-
-    template <class Field>
-    using IndexOf
-            = ddc::type_seq_element_t<0, ddc::to_type_seq_t<typename Field::indices_domain_t>>;
 
 public:
     template <class Exec, class Position, class... Fields>
@@ -593,10 +593,10 @@ public:
             Position const& position,
             Extrapolation const& rule,
             Fields const&... fields)
-        : m_factors {Factors<Indices>::template build<Projection>(exec, fields, position)...}
+        : m_factors {Factors<Indices>::build(exec, fields, position)...}
         , m_extrapolation(rule)
     {
-        static_assert((std::is_same_v<Indices, IndexOf<Fields>> && ...));
+        static_assert((std::is_same_v<Indices, detail::vertex_index_t<Fields>> && ...));
         static_assert(Projection ? (TensorFormType<Fields> && ...) : (CochainType<Fields> && ...));
     }
 
@@ -606,9 +606,10 @@ public:
                 || (!Projection && TensorFormType<Output> && CochainType<Input>))
     void operator()(Exec const& exec, Output const& output, Input const& input) const
     {
-        static_assert(std::is_same_v<IndexOf<Output>, IndexOf<Input>>);
-        std::get<Factors<IndexOf<Input>>>(m_factors)
-                .template apply<Projection>(exec, output, input, m_extrapolation);
+        static_assert(
+                std::is_same_v<detail::vertex_index_t<Output>, detail::vertex_index_t<Input>>);
+        std::get<Factors<detail::vertex_index_t<Input>>>(m_factors)
+                .apply(exec, output, input, m_extrapolation);
     }
 
     // With no weights this is the Euclidean transpose A^T. Supplying
@@ -625,9 +626,10 @@ public:
             Volume const& volume = nullptr,
             double scale = 1.) const
     {
-        static_assert(std::is_same_v<IndexOf<Output>, IndexOf<Input>>);
-        std::get<Factors<IndexOf<Input>>>(m_factors)
-                .template adjoint<Projection>(exec, output, input, volume, scale, m_extrapolation);
+        static_assert(
+                std::is_same_v<detail::vertex_index_t<Output>, detail::vertex_index_t<Input>>);
+        std::get<Factors<detail::vertex_index_t<Input>>>(m_factors)
+                .adjoint(exec, output, input, volume, scale, m_extrapolation);
     }
 };
 
