@@ -43,9 +43,10 @@ from nsight_report import (
 )
 from nsys_report import (
     LAUNCH_COLUMNS,
-    fft_stage_names,
+    compatible_fft_names,
     iteration_profiles,
     profile_command,
+    resolve_fft_stages,
     summarize_profile,
     validate_iteration_setup,
 )
@@ -415,13 +416,34 @@ class SystemsSummary(unittest.TestCase):
         real = ("_Z14vector_fft_r2c", "vector_fft_r2c")
         complex_fft = ("_Z11regular_fft", "regular_fft")
         back = ("_Z14vector_fft_c2r", "vector_fft_c2r")
-        counts = {real: 100, back: 5, complex_fft: 20}
-        self.assertEqual(fft_stage_names(inverse, 0, 2, counts), complex_fft)
-        self.assertEqual(fft_stage_names(inverse, 2, 2, counts), back)
-        self.assertEqual(fft_stage_names(forward, 0, 2, counts), real)
-        self.assertEqual(fft_stage_names(forward, 1, 2, counts), complex_fft)
-        with self.assertRaisesRegex(ValueError, "No compatible"):
-            fft_stage_names(inverse, 0, 2, {real: 100})
+        names = [real, back, complex_fft]
+        self.assertEqual(compatible_fft_names(inverse, 0, 2, names), [complex_fft])
+        self.assertEqual(compatible_fft_names(inverse, 2, 2, names), [back])
+        self.assertEqual(compatible_fft_names(forward, 0, 2, names), [real])
+        self.assertEqual(compatible_fft_names(forward, 1, 2, names), [complex_fft])
+
+    def test_fft_stage_recovers_a_persistently_stale_symbol(self):
+        forward = "KokkosFFT::exec_plan[TPL_cufftExecD2Z]"
+        inverse = "KokkosFFT::exec_plan[TPL_cufftExecZ2D]"
+        real = ("_Z14vector_fft_r2c", "vector_fft_r2c")
+        complex_fft = ("_Z11regular_fft", "regular_fft")
+        back = ("_Z14vector_fft_c2r", "vector_fft_c2r")
+        shape = (62, 0, 16384, 66, 1, 1, 32, 8, 1)
+        conversion_shape = (56, 0, 8192, 512, 1, 1, 8, 8, 1)
+        stale = (CASE, 0, inverse, 0, shape)
+        donor = (CASE, 0, forward, 1, shape)
+        stages = {
+            stale: {real: 100},
+            (CASE, 0, inverse, 1, conversion_shape): {back: 100},
+            donor: {complex_fft: 100},
+        }
+        self.assertEqual(resolve_fft_stages(stages)[stale], complex_fft)
+
+        del stages[donor]
+        stages[CASE, 1, forward, 1, shape] = {complex_fft: 100}
+        stages[CASE, 0, forward, 1, conversion_shape] = {complex_fft: 100}
+        with self.assertRaisesRegex(ValueError, "No unique compatible cuFFT symbol"):
+            resolve_fft_stages(stages)
 
     def test_fft_stage_names_follow_direction_position_and_launch_shape(self):
         forward = "KokkosFFT::exec_plan[TPL_cufftExecD2Z]"

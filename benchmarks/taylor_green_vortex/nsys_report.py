@@ -109,8 +109,8 @@ def covered_duration(intervals):
     return duration
 
 
-def fft_stage_names(label, stage, last, counts):
-    """Resolve stale cuFFT names using only launches observed for this stage."""
+def compatible_fft_names(label, stage, last, names):
+    """Prefer the expected conversion kernel when the trace records it."""
     # A real transform converts the representation once. Other stages
     # transform complex coefficients. The first recorded symbol can itself
     # be stale, including an R2C name in the middle of an inverse transform.
@@ -120,17 +120,50 @@ def fft_stage_names(label, stage, last, counts):
     elif label.endswith(("ExecZ2D]", "ExecC2R]")) and stage == last:
         conversion = "fft_c2r"
     if conversion:
-        matches = [names for names in counts if conversion in names[0]]
+        matches = [name for name in names if conversion in name[0]]
         if matches:
-            return max(matches, key=counts.get)
-    candidates = [
-        names
-        for names in counts
-        if "fft_r2c" not in names[0] and "fft_c2r" not in names[0]
+            return matches
+    return [
+        name for name in names if "fft_r2c" not in name[0] and "fft_c2r" not in name[0]
     ]
-    if not candidates:
-        raise ValueError(f"No compatible cuFFT symbol for {label} stage {stage}")
-    return max(candidates, key=counts.get)
+
+
+def resolve_fft_stages(fft_stages):
+    last_stage = {}
+    for case, device, label, index, _ in fft_stages:
+        key = case, device, label
+        last_stage[key] = max(last_stage.get(key, 0), index)
+
+    resolved = {}
+    names_by_shape = {}
+    for stage, counts in fft_stages.items():
+        case, device, label, index, shape = stage
+        candidates = compatible_fft_names(
+            label, index, last_stage[case, device, label], counts
+        )
+        if candidates:
+            names = max(candidates, key=counts.get)
+            resolved[stage] = names
+            names_by_shape.setdefault((case, device, shape), set()).add(names)
+
+    for stage in fft_stages:
+        if stage in resolved:
+            continue
+        case, device, label, index, shape = stage
+        # A stale name can persist for every repetition of one stage. The
+        # forward and inverse plans can launch the same complex FFT kernel.
+        candidates = compatible_fft_names(
+            label,
+            index,
+            last_stage[case, device, label],
+            names_by_shape.get((case, device, shape), ()),
+        )
+        if len(candidates) != 1:
+            raise ValueError(
+                f"No unique compatible cuFFT symbol for {label} stage {index}"
+            )
+        resolved[stage] = candidates[0]
+    return resolved
 
 
 def iteration_profiles(database, diagnostics=None):
@@ -389,20 +422,12 @@ def iteration_profiles(database, diagnostics=None):
             region["others_host_ns"] += (
                 scope["end"] - scope["start"] - covered_duration(host_intervals)
             )
-        resolved = {}
-        last_stage = {}
-        for case, device, label, index, _ in fft_stages:
-            key = case, device, label
-            last_stage[key] = max(last_stage.get(key, 0), index)
-        for stage, counts in fft_stages.items():
-            case, device, label, index, _ = stage
-            names = fft_stage_names(
-                label, index, last_stage[case, device, label], counts
-            )
-            resolved[stage] = names
-            corrections = sum(counts.values()) - counts[names]
+        resolved = resolve_fft_stages(fft_stages)
+        for stage, names in resolved.items():
+            counts = fft_stages[stage]
+            corrections = sum(counts.values()) - counts.get(names, 0)
             if corrections:
-                profile = cases[case]
+                profile = cases[stage[0]]
                 profile["fft_symbol_corrections"] = (
                     profile.get("fft_symbol_corrections", 0) + corrections
                 )
