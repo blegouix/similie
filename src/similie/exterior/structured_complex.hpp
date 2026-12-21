@@ -34,7 +34,36 @@ auto form_index(std::index_sequence<D...>, std::index_sequence<I...>)
         -> tensor::TensorAntisymmetricIndex<tensor::prime<
                 tensor::TensorNaturalIndex<std::integral_constant<std::size_t, D>...>,
                 I>...>;
+
+// Delete each oriented axis in turn. Its two endpoints have opposite
+// signs. The lower space identifies seams and omits collapsed cells.
+template <DiscreteFormSpaceConcept Lower, class Action>
+KOKKOS_FUNCTION void oriented_boundary(
+        Lower const& lower,
+        int mask,
+        std::array<int, Lower::dimension> index,
+        double sign,
+        Action const& visit)
+{
+    for (int d = 0; d < Lower::dimension; ++d) {
+        if (!(mask & (1 << d)))
+            continue;
+        int component = 0;
+        while (lower.mask(component) != (mask ^ (1 << d)))
+            ++component;
+        int const low = lower.row(component, index);
+        if (low >= 0)
+            visit(low, -sign);
+        ++index[d];
+        int const high = lower.row(component, index);
+        if (high >= 0)
+            visit(high, sign);
+        --index[d];
+        sign = -sign;
+    }
 }
+
+} // namespace detail
 
 /** Compact cochain layout on a tensor product of intervals and circles.
  * Each component occupies one block. Its bit mask lists the directions of
@@ -127,20 +156,7 @@ struct TensorProductComplex
             index[d] = row % upper.extent(c, d);
             row /= upper.extent(c, d);
         }
-        int const mask = upper.mask(c);
-        double sign = 1.;
-        for (int d = 0; d < Dimension; ++d) {
-            if (!(mask & (1 << d)))
-                continue;
-            int component = 0;
-            while (lower.mask(component) != (mask ^ (1 << d)))
-                ++component;
-            visit(lower.row(component, index), -sign);
-            ++index[d];
-            visit(lower.row(component, index), sign);
-            --index[d];
-            sign = -sign;
-        }
+        detail::oriented_boundary(lower, upper.mask(c), index, 1., visit);
     }
 };
 
@@ -175,6 +191,22 @@ struct StructuredComplex3D
     KOKKOS_FUNCTION Space<Degree> space() const
     {
         return {*this};
+    }
+
+    template <int K, class Action>
+    KOKKOS_FUNCTION void boundary(int face, Action const& visit) const
+    {
+        static_assert(K == 1);
+        if (!active<2>(face))
+            return;
+        int const n = face / 3, axis = face % 3;
+        // The middle cyclic face is zx, opposite to the ordered xz.
+        detail::oriented_boundary(
+                space<K>(),
+                Space<K + 1>::mask(axis),
+                {n % nx, n / nx % ny, n / (nx * ny)},
+                axis == 1 ? -1. : 1.,
+                visit);
     }
 
     template <int Degree>

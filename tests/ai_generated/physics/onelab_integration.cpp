@@ -820,6 +820,50 @@ struct FaceResponse
     }
 };
 
+TEST(OnelabIntegration, ImplicitAndStagedFaceIncidence)
+{
+    using namespace sil::exterior;
+    using Exec = Kokkos::DefaultExecutionSpace;
+    using Block = Kokkos::View<double**, Exec::memory_space>;
+    Exec const exec;
+    for (StructuredComplex3D const grid :
+         {StructuredComplex3D {4, 3, 6, GridTopology3D::Open},
+          StructuredComplex3D {4, 3, 6, GridTopology3D::Open, {true, false, true}},
+          StructuredComplex3D {4, 3, 6, GridTopology3D::Cylindrical}}) {
+        Incidence<1, StructuredComplex3D> const incidence {grid};
+        auto const cached = magnetostatics::detail::magnetostatics_local::potential_coboundary<
+                Exec::memory_space>(grid, false);
+        Block input("edges", grid.size(), 1), load("face load", grid.size(), 1),
+                faces("faces", grid.size(), 1), dual("dual", grid.size(), 1),
+                accumulated("accumulated", grid.size(), 1);
+        auto u = Kokkos::create_mirror_view(input), v = Kokkos::create_mirror_view(load);
+        for (int i = 0; i < grid.size(); ++i) {
+            u(i, 0) = std::sin(.37 * i);
+            v(i, 0) = std::cos(.17 * i);
+        }
+        Kokkos::deep_copy(exec, input, u);
+        Kokkos::deep_copy(exec, load, v);
+        Kokkos::deep_copy(exec, dual, 2.);
+        Kokkos::deep_copy(exec, accumulated, 2.);
+        auto const column = [](Block const& data) { return Kokkos::subview(data, Kokkos::ALL, 0); };
+        incidence(exec, column(faces), column(input));
+        incidence.adjoint(exec, column(dual), column(load));
+        auto const staged = cached(exec, input);
+        cached.adjoint(exec, accumulated, load);
+        auto const host = [](Block const& data) {
+            return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), data);
+        };
+        auto const a = host(faces), b = host(staged), c = host(dual), d = host(accumulated);
+        double pairing = 0.;
+        for (int i = 0; i < grid.size(); ++i) {
+            EXPECT_NEAR(a(i, 0), b(i, 0), 1.e-13);
+            EXPECT_NEAR(c(i, 0) + 2., d(i, 0), 1.e-13);
+            pairing += a(i, 0) * v(i, 0) - u(i, 0) * c(i, 0);
+        }
+        EXPECT_NEAR(pairing, 0., 1.e-12);
+    }
+}
+
 TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
 {
     using namespace sil::exterior;

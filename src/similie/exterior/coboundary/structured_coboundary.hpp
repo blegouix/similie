@@ -13,6 +13,45 @@
 
 namespace sil::exterior {
 
+namespace detail {
+template <int K, class Complex>
+struct BoundaryRows
+{
+    Complex complex;
+
+    template <class Action>
+    KOKKOS_FUNCTION void for_each(int row, Action const& visit) const
+    {
+        complex.template boundary<K>(row, visit);
+    }
+};
+
+// Both implicit boundaries and cached stencil rows use the same action.
+// The transpose adds to its destination so an existing load can be retained.
+template <bool Transpose, class Exec, class Rows, class Output, class Input>
+void apply_incidence(Exec const& exec, Rows const& rows, Output const& output, Input const& input)
+{
+    Kokkos::parallel_for(
+            Transpose ? "transposed coboundary" : "coboundary",
+            Kokkos::RangePolicy<Exec>(exec, 0, Transpose ? input.size() : output.size()),
+            KOKKOS_LAMBDA(int row) {
+                (void)input;
+                (void)output;
+                (void)rows;
+                if constexpr (Transpose) {
+                    double const value = input(row);
+                    rows.for_each(row, [&](int col, double sign) {
+                        Kokkos::atomic_add(&output(col), sign * value);
+                    });
+                } else {
+                    double sum = 0.;
+                    rows.for_each(row, [&](int col, double sign) { sum += sign * input(col); });
+                    output(row) = sum;
+                }
+            });
+}
+} // namespace detail
+
 // The same oriented boundary supplies the forward action and its Euclidean transpose.
 template <int K, class Complex>
 struct Incidence
@@ -27,16 +66,8 @@ struct Incidence
         if (input.data() == output.data() || input.size() != topology.template space<K>().size()
             || output.size() != rows)
             throw std::invalid_argument("Invalid incidence dimensions");
-        Kokkos::parallel_for(
-                "coboundary",
-                Kokkos::RangePolicy<Exec>(exec, 0, rows),
-                KOKKOS_LAMBDA(int row) {
-                    double sum = 0.;
-                    topology.template boundary<K>(row, [&](int col, double sign) {
-                        sum += sign * input(col);
-                    });
-                    output(row) = sum;
-                });
+        detail::apply_incidence<
+                false>(exec, detail::BoundaryRows<K, Complex> {topology}, output, input);
     }
     template <class Exec, class Output, class Input>
     void adjoint(Exec const& exec, Output const& output, Input const& input) const
@@ -47,14 +78,8 @@ struct Incidence
             || output.size() != topology.template space<K>().size())
             throw std::invalid_argument("Invalid transposed incidence dimensions");
         Kokkos::deep_copy(exec, output, 0.);
-        Kokkos::parallel_for(
-                "transposed coboundary",
-                Kokkos::RangePolicy<Exec>(exec, 0, rows),
-                KOKKOS_LAMBDA(int row) {
-                    topology.template boundary<K>(row, [&](int col, double sign) {
-                        Kokkos::atomic_add(&output(col), sign * input(row));
-                    });
-                });
+        detail::apply_incidence<
+                true>(exec, detail::BoundaryRows<K, Complex> {topology}, output, input);
     }
 };
 
@@ -65,6 +90,14 @@ template <class MemorySpace>
 class StructuredCoboundary
 {
     Kokkos::View<int* [4], MemorySpace> m_columns;
+
+    template <class View>
+    auto column(View const& cochain) const
+    {
+        if (cochain.extent(0) != m_columns.extent(0) || cochain.extent(1) == 0)
+            throw std::invalid_argument("Invalid structured incidence dimensions");
+        return Kokkos::subview(cochain, Kokkos::ALL, 0);
+    }
 
 public:
     template <class Stencil, class Active>
@@ -121,15 +154,7 @@ public:
                 faces(Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "face cochain"),
                       m_columns.extent(0),
                       1);
-        auto const self = *this;
-        Kokkos::parallel_for(
-                "coboundary",
-                Kokkos::RangePolicy<Exec>(exec, 0, faces.extent(0)),
-                KOKKOS_LAMBDA(int f) {
-                    double value = 0.;
-                    self.for_each(f, [&](int e, double sign) { value += sign * edges(e, 0); });
-                    faces(f, 0) = value;
-                });
+        detail::apply_incidence<false>(exec, *this, column(faces), column(edges));
         return faces;
     }
 
@@ -137,16 +162,7 @@ public:
     template <class Exec, class Output, class Input>
     void adjoint(Exec const& exec, Output const& edges, Input const& faces) const
     {
-        auto const self = *this;
-        Kokkos::parallel_for(
-                "transpose coboundary",
-                Kokkos::RangePolicy<Exec>(exec, 0, m_columns.extent(0)),
-                KOKKOS_LAMBDA(int f) {
-                    double const value = faces(f, 0);
-                    self.for_each(f, [&](int e, double sign) {
-                        Kokkos::atomic_add(&edges(e, 0), sign * value);
-                    });
-                });
+        detail::apply_incidence<true>(exec, *this, column(edges), column(faces));
     }
 };
 } // namespace sil::exterior
