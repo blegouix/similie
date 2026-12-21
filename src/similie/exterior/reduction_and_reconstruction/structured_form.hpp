@@ -9,6 +9,60 @@
 
 namespace sil::exterior {
 
+namespace detail {
+// A tensor product contributes to one logical component. The collapsed
+// radial cell also couples angular and radial components through its traces.
+template <class Space, class Point, class Local, class Action>
+KOKKOS_FUNCTION void visit_logical_weight(
+        Space const&,
+        Point const&,
+        int row,
+        int component,
+        Local const&,
+        double weight,
+        Action const& visit)
+{
+    visit(row, component, std::array<double, 1> {weight});
+}
+
+template <int Degree, class Point, class Action>
+KOKKOS_FUNCTION void visit_logical_weight(
+        StructuredComplex3D::Space<Degree> const& space,
+        Point const& point,
+        int row,
+        int axis,
+        std::array<int, 3> const& local,
+        double weight,
+        Action const& visit)
+{
+    int radial_cell;
+    if constexpr (requires { point.cell; })
+        radial_cell = point.cell[0];
+    else
+        radial_cell = point.i;
+    bool const prism = radial_cell == 0 && space.grid.cylindrical();
+    MapSample3D::Field const logical(
+            basis_function::form_weight<Degree>(axis, point.line, local, weight, prism));
+    visit(row, 0, logical);
+}
+
+// The space determines both the oriented axes of each component and the
+// canonical row, including seam identifications and collapsed cells.
+template <DiscreteFormSpaceConcept Space, class Point, class Action>
+KOKKOS_FUNCTION void for_each_form_row(Space const& space, Point const& point, Action const& visit)
+{
+    for (int c = 0; c < Space::components; ++c)
+        basis_function::for_each_form_weight<Space::dimension>(
+                point.line,
+                Space::mask(c),
+                [&](auto const& index, auto const& local, double weight) {
+                    int const row = space.row(c, index);
+                    if (row >= 0)
+                        visit_logical_weight(space, point, row, c, local, weight, visit);
+                });
+}
+} // namespace detail
+
 /** Logical reconstruction on control cochains. Every component uses edge
  * functions along its oriented axes and nodal functions transversely.
  * The unweighted transpose scatters through the very same coefficients.
@@ -17,40 +71,31 @@ namespace sil::exterior {
 template <DiscreteFormSpaceConcept Space>
 class TensorProductReconstruction
 {
-    static constexpr int Dimension = Space::dimension;
     Space m_space;
-    template <class Point, class Action>
-    KOKKOS_FUNCTION void weights(Point const& point, Action const& visit) const
-    {
-        for (int c = 0; c < Space::components; ++c) {
-            basis_function::for_each_form_weight<Dimension>(
-                    point.line,
-                    Space::mask(c),
-                    [&](auto const& index, auto const&, double weight) {
-                        visit(m_space.row(c, index), c, weight);
-                    });
-        }
-    }
-
     using Value = Form<std::array<double, Space::components>>;
 
 public:
-    static constexpr int dimension = Dimension;
+    static constexpr int dimension = Space::dimension;
     KOKKOS_FUNCTION explicit TensorProductReconstruction(Space const& space) : m_space(space) {}
     template <class Point, class View>
     KOKKOS_FUNCTION Value operator()(Point const& point, View const& input) const
     {
         Value result {};
-        weights(point, [&](int row, int component, double weight) {
-            result[component] += weight * input(row);
+        detail::for_each_form_row(m_space, point, [&](int row, int first, auto const& weights) {
+            double const coefficient = input(row);
+            for (std::size_t d = 0; d < weights.size(); ++d)
+                result[first + d] += weights[d] * coefficient;
         });
         return result;
     }
     template <class View, class Point>
     KOKKOS_FUNCTION void adjoint(View const& output, Point const& point, Value const& value) const
     {
-        weights(point, [&](int row, int component, double weight) {
-            Kokkos::atomic_add(&output(row), weight * value[component]);
+        detail::for_each_form_row(m_space, point, [&](int row, int first, auto const& weights) {
+            double work = 0.;
+            for (std::size_t d = 0; d < weights.size(); ++d)
+                work += weights[d] * value[first + d];
+            Kokkos::atomic_add(&output(row), work);
         });
     }
 };
@@ -89,23 +134,13 @@ struct StructuredFormWeights
     template <class Point, class Action>
     KOKKOS_FUNCTION static void for_each_weight(Point const& point, Action const& action)
     {
-        for (int axis = 0; axis < 3; ++axis) {
-            int const mask = Degree == 1 ? 1 << axis : 7 ^ (1 << axis);
-            basis_function::for_each_form_weight<
-                    3>(point.line, mask, [&](auto const& index, auto const& local, double weight) {
-                int const row = point.grid.template row<Degree>(axis, index[0], index[1], index[2]);
-                if (row < 0)
-                    return;
-                Field const logical(
-                        basis_function::form_weight<Degree>(
-                                axis,
-                                point.line,
-                                local,
-                                weight,
-                                point.i == 0 && point.grid.cylindrical()));
-                action(row, point.map ? point.map->template pushforward<Degree>(logical) : logical);
-            });
-        }
+        detail::for_each_form_row(
+                point.grid.template space<Degree>(),
+                point,
+                [&](int row, int, Field const& logical) {
+                    action(row,
+                           point.map ? point.map->template pushforward<Degree>(logical) : logical);
+                });
     }
 };
 
@@ -122,23 +157,25 @@ public:
     template <class Point, class View>
     KOKKOS_FUNCTION Field operator()(Point const& point, View const& input) const
     {
-        Field result {};
-        StructuredFormWeights<Degree>::for_each_weight(point, [&](int row, Field const& weight) {
-            for (int d = 0; d < 3; ++d)
-                result[d] += weight[d] * input(row, 0);
-        });
-        return result;
+        TensorProductReconstruction const evaluator(point.grid.template space<Degree>());
+        Field const logical = evaluator(point, [&](int row) { return input(row, 0); });
+        return point.map ? point.map->template pushforward<Degree>(logical) : logical;
     }
 
     template <class View, class Point>
     KOKKOS_FUNCTION void adjoint(View const& output, Point const& point, Field const& value) const
     {
-        StructuredFormWeights<Degree>::for_each_weight(point, [&](int row, Field const& weight) {
-            double work = 0.;
-            for (int d = 0; d < 3; ++d)
-                work += weight[d] * value[d];
-            Kokkos::atomic_add(&output(row, 0), work);
-        });
+        // In cyclic coordinates the transpose of the pushforward is
+        // the complementary pullback divided by the signed determinant.
+        Field logical = value;
+        if (point.map) {
+            logical = point.map->template pullback<3 - Degree>(value);
+            for (double& component : logical)
+                component /= point.map->determinant;
+        }
+        TensorProductReconstruction const evaluator(point.grid.template space<Degree>());
+        evaluator
+                .adjoint([&](int row) -> decltype(auto) { return output(row, 0); }, point, logical);
     }
 };
 static_assert(basis_function::BasisFunctionEvaluatorNDConcept<

@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <span>
+#include <stdexcept>
+#include <vector>
 
 #include <similie/basis_function/form_basis.hpp>
 #include <similie/exterior/reduction_and_reconstruction/mapped_cell.hpp>
@@ -14,6 +17,60 @@
 #include "quadrature.hpp"
 
 namespace sil::exterior {
+namespace detail {
+// Axis zero varies fastest. FormQuadrature groups samples by axis, while
+// mapped cells keep all samples of a cell together for material lookups.
+template <int Dimension, class MemorySpace>
+struct FormQuadratureTable
+{
+    TensorProductComplex<Dimension> grid {};
+    std::array<basis_function::FormBasisTable<MemorySpace>, Dimension> lines;
+    std::array<int, Dimension> counts {};
+    int size = 1;
+    int points_per_cell = 1;
+
+    template <class Coordinates>
+    void tabulate(
+            int axis,
+            basis_function::Reconstruction method,
+            Coordinates const& coordinates,
+            std::span<double const> offsets,
+            std::vector<bool> const& cuts = {})
+    {
+        int const cells = coordinates.extent_int(0) - 1;
+        if (cells < 1 || offsets.empty()
+            || offsets.size() > std::numeric_limits<int>::max() / size / cells)
+            throw std::invalid_argument("Invalid form quadrature size");
+        grid.cells[axis] = cells;
+        counts[axis] = offsets.size();
+        size *= cells * counts[axis];
+        points_per_cell *= counts[axis];
+        lines[axis] = basis_function::FormBasisTable<
+                MemorySpace>(method, coordinates, grid.periodic[axis], offsets, cuts);
+    }
+
+    struct Location
+    {
+        std::array<int, Dimension> cell;
+        std::array<int, Dimension> sample;
+    };
+
+    KOKKOS_FUNCTION Location locate(int index, bool cell_major) const
+    {
+        Location result;
+        int cell = cell_major ? index / points_per_cell : 0;
+        for (int d = 0; d < Dimension; ++d) {
+            result.sample[d] = index % counts[d];
+            index /= counts[d];
+            int& remaining = cell_major ? cell : index;
+            result.cell[d] = remaining % grid.cells[d];
+            remaining /= grid.cells[d];
+        }
+        return result;
+    }
+};
+} // namespace detail
+
 /** Tensor product of independent line integration rules. Logical coordinates
  * include both ends, including the duplicate endpoint of a periodic line.
  * The mapping supplies its metric at (cell, reference coordinates).
@@ -22,10 +79,8 @@ namespace sil::exterior {
 template <int Dimension, class MemorySpace>
 class FormQuadrature
 {
-    TensorProductComplex<Dimension> m_grid;
-    std::array<basis_function::FormBasisTable<MemorySpace>, Dimension> m_lines;
+    detail::FormQuadratureTable<Dimension, MemorySpace> m_table;
     std::array<Kokkos::View<double* [2], MemorySpace>, Dimension> m_rules;
-    int m_size = 1;
     int m_fixed_axes = 0;
 
     FormQuadrature() = default;
@@ -57,11 +112,6 @@ class FormQuadrature
             Rule const& rule)
     {
         static_assert(std::tuple_size_v<decltype(rule.point(0))> == 1);
-        int const cells = coordinates.extent_int(0) - 1;
-        if (cells < 1 || rule.size > std::numeric_limits<int>::max() / m_size / cells)
-            throw std::invalid_argument("Invalid form quadrature size");
-        m_grid.cells[axis] = cells;
-        m_size *= cells * rule.size;
         std::array<double, Rule::size> offsets;
         Kokkos::View<double* [2], MemorySpace> samples("line quadrature", Rule::size);
         auto host = Kokkos::create_mirror_view(samples);
@@ -71,8 +121,7 @@ class FormQuadrature
         }
         Kokkos::deep_copy(samples, host);
         m_rules[axis] = samples;
-        m_lines[axis] = basis_function::FormBasisTable<
-                MemorySpace>(method, coordinates, m_grid.periodic[axis], offsets);
+        m_table.tabulate(axis, method, coordinates, offsets);
     }
 
 public:
@@ -95,8 +144,8 @@ public:
             std::array<Coordinates, Dimension> const& coordinates,
             std::array<bool, Dimension> const& periodic,
             Rules const&... rules)
-        : m_grid {{}, periodic}
     {
+        m_table.grid.periodic = periodic;
         static_assert(sizeof...(Rules) == Dimension);
         int d = 0;
         auto const add_axis = [&]<class Rule>(Rule const& rule) {
@@ -118,7 +167,7 @@ public:
             Rule const& rule)
     {
         FormQuadrature result;
-        result.m_grid.periodic = periodic;
+        result.m_table.grid.periodic = periodic;
         result.m_fixed_axes = fixed_axes;
         for (int d = 0; d < Dimension; ++d) {
             if (fixed_axes & (1 << d))
@@ -131,26 +180,24 @@ public:
 
     KOKKOS_FUNCTION TensorProductComplex<Dimension> grid() const
     {
-        return m_grid;
+        return m_table.grid;
     }
     KOKKOS_FUNCTION int size() const
     {
-        return m_size;
+        return m_table.size;
     }
     KOKKOS_FUNCTION Point point(int index) const
     {
         Point result {};
+        auto const location = m_table.locate(index, false);
+        result.cell = location.cell;
         for (int d = 0; d < Dimension; ++d) {
-            int const count = m_rules[d].extent_int(0);
-            int const q = index % count;
-            index /= count;
-            result.cell[d] = index % m_grid.cells[d];
-            index /= m_grid.cells[d];
+            int const q = location.sample[d];
             result.coordinates[d] = m_rules[d](q, 0);
-            result.line[d] = &m_lines[d](result.cell[d], q);
+            result.line[d] = &m_table.lines[d](result.cell[d], q);
             if (!(m_fixed_axes & (1 << d))) {
                 result.measure *= result.line[d]->width * m_rules[d](q, 1);
-                if (2 * q >= count)
+                if (2 * q >= m_table.counts[d])
                     result.upper_half |= 1 << d;
             }
         }
@@ -162,11 +209,9 @@ template <class MemorySpace>
 class FormQuadrature3D
 {
     using Line = basis_function::FormBasisLine;
-    basis_function::FormBasisTable<MemorySpace> m_lines[3];
+    detail::FormQuadratureTable<3, MemorySpace> m_table;
     Kokkos::View<MapSample3D*, MemorySpace> m_maps;
-    GridTopology3D m_topology;
-    std::array<bool, 3> m_periodic;
-    int m_nx, m_ny, m_nz;
+    StructuredComplex3D m_grid;
     int m_points;
     int m_column_capacity = 3;
     std::array<double, 4> m_nodes {}, m_weights {}, m_lower {};
@@ -216,18 +261,14 @@ public:
             GridTopology3D topology = GridTopology3D::Open,
             int points_per_axis = 0,
             std::array<bool, 3> periodic_axes = {})
-        : m_topology(topology)
-        , m_periodic(periodic_axes)
-        , m_nx(x.extent(0))
-        , m_ny(y.extent(0))
-        , m_nz(z.extent(0))
+        : m_grid {x.extent_int(0), y.extent_int(0), z.extent_int(0), topology, periodic_axes}
         , m_points(points_per_axis == 0 ? basis.quadrature_points() : points_per_axis)
     {
-        if (m_nx < 2 || m_ny < 2 || m_nz < 2)
+        if (m_grid.nx < 2 || m_grid.ny < 2 || m_grid.nz < 2)
             throw std::invalid_argument("Invalid form reconstruction degree or grid dimensions");
-        if (grid().cylindrical() && m_periodic[0])
+        if (grid().cylindrical() && periodic_axes[0])
             throw std::invalid_argument("The collapsed radial axis cannot be periodic");
-        if (topology != GridTopology3D::Open && (geometry.empty() || m_nz < 5))
+        if (topology != GridTopology3D::Open && (geometry.empty() || m_grid.nz < 5))
             throw std::invalid_argument(
                     "Cylindrical reconstruction requires mapped cells and at least four sectors");
         // p+1 integrates products of degree-p polynomials on affine cells.
@@ -256,14 +297,15 @@ public:
                 breaks.resize(cells);
                 breaks[1] = true;
             }
-            m_lines[axis] = basis_function::FormBasisTable<MemorySpace>(
+            m_table.grid.periodic[axis] = grid().periodic(axis);
+            m_table.tabulate(
+                    axis,
                     // The lowest-order structured element uses constant
                     // longitudinal edges and linear transverse traces.
                     basis.axes[axis] == basis_function::Reconstruction::Constant
                             ? basis_function::Reconstruction::Lagrange1
                             : basis.axes[axis],
                     coords,
-                    grid().periodic(axis),
                     {m_nodes.data(), static_cast<std::size_t>(m_points)},
                     breaks);
             m_column_capacity
@@ -282,10 +324,10 @@ public:
             auto host = Kokkos::create_mirror_view(m_maps);
             for (int q = 0; q < size(); ++q) {
                 int const cell = q / points_per_cell();
-                int const i = cell % (m_nx - 1), j = cell / (m_nx - 1) % (m_ny - 1),
-                          k = cell / ((m_nx - 1) * (m_ny - 1));
+                auto const index = m_table.locate(q, true).cell;
                 host(q) = geometry
-                        [cell](reference_point(q), {widths[0][i], widths[1][j], widths[2][k]});
+                        [cell](reference_point(q),
+                               {widths[0][index[0]], widths[1][index[1]], widths[2][index[2]]});
                 if (!(host(q).determinant > 0.) || !std::isfinite(host(q).determinant))
                     throw std::invalid_argument("Inverted or singular mapped cell");
             }
@@ -298,11 +340,11 @@ public:
     }
     bool global(int axis) const
     {
-        return m_lines[axis].global();
+        return m_table.lines[axis].global();
     }
     KOKKOS_FUNCTION StructuredComplex3D grid() const
     {
-        return {m_nx, m_ny, m_nz, m_topology, m_periodic};
+        return m_grid;
     }
     KOKKOS_FUNCTION int points_per_axis() const
     {
@@ -310,30 +352,27 @@ public:
     }
     KOKKOS_FUNCTION int points_per_cell() const
     {
-        return m_points * m_points * m_points;
+        return m_table.points_per_cell;
     }
     KOKKOS_FUNCTION std::array<double, 3> reference_point(int q) const
     {
-        return {m_nodes[q % m_points],
-                m_nodes[q / m_points % m_points],
-                m_nodes[q / (m_points * m_points) % m_points]};
+        auto const sample = m_table.locate(q, true).sample;
+        return {m_nodes[sample[0]], m_nodes[sample[1]], m_nodes[sample[2]]};
     }
     KOKKOS_FUNCTION int size() const
     {
-        return (m_nx - 1) * (m_ny - 1) * (m_nz - 1) * points_per_cell();
+        return m_table.size;
     }
     KOKKOS_FUNCTION Point point(int q) const
     {
-        int const cell = q / points_per_cell();
-        int const i = cell % (m_nx - 1), j = cell / (m_nx - 1) % (m_ny - 1),
-                  k = cell / ((m_nx - 1) * (m_ny - 1));
-        int const a = q % m_points, b = q / m_points % m_points,
-                  c = q / (m_points * m_points) % m_points;
+        auto const location = m_table.locate(q, true);
+        auto const& [i, j, k] = location.cell;
+        auto const& [a, b, c] = location.sample;
         return {i,
                 j,
                 k,
                 grid(),
-                {&m_lines[0](i, a), &m_lines[1](j, b), &m_lines[2](k, c)},
+                {&m_table.lines[0](i, a), &m_table.lines[1](j, b), &m_table.lines[2](k, c)},
                 m_maps.data() ? &m_maps(q) : nullptr,
                 m_weights[a] * m_weights[b] * m_weights[c],
                 {m_lower[a], m_lower[b], m_lower[c]}};

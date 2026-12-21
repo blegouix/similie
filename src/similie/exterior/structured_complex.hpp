@@ -169,6 +169,15 @@ struct StructuredComplex3D
     }
 
     template <int Degree>
+    struct Space;
+
+    template <int Degree>
+    KOKKOS_FUNCTION Space<Degree> space() const
+    {
+        return {*this};
+    }
+
+    template <int Degree>
     KOKKOS_FUNCTION int row(int axis, int i, int j, int k) const
     {
         static_assert(Degree == 1 || Degree == 2);
@@ -191,7 +200,7 @@ struct StructuredComplex3D
         }
         int const node[] = {i, j, k}, extent[] = {nx, ny, nz};
         for (int d = 0; d < 3; ++d) {
-            bool const spans = Degree == 1 ? axis == d : axis != d;
+            bool const spans = Space<Degree>::mask(axis) & (1 << d);
             if (node[d] + int(spans) >= extent[d])
                 return -1;
         }
@@ -204,4 +213,31 @@ struct StructuredComplex3D
         return row<Degree>(index % 3, n % nx, n / nx % ny, n / (nx * ny)) == index;
     }
 };
+
+// The padded layout interleaves three edge or face components per node.
+// Its size includes inactive slots. Only canonical rows carry coefficients.
+template <int Degree>
+struct StructuredComplex3D::Space
+{
+    static_assert(Degree == 1 || Degree == 2);
+    static constexpr int dimension = 3;
+    static constexpr int components = 3;
+    StructuredComplex3D grid;
+
+    KOKKOS_FUNCTION static constexpr int mask(int axis)
+    {
+        return Degree == 1 ? 1 << axis : 7 ^ (1 << axis);
+    }
+    KOKKOS_FUNCTION int size() const
+    {
+        return grid.size();
+    }
+    KOKKOS_FUNCTION int row(int axis, std::array<int, 3> const& index) const
+    {
+        return grid.row<Degree>(axis, index[0], index[1], index[2]);
+    }
+};
+
+static_assert(DiscreteFormSpaceConcept<StructuredComplex3D::Space<1>>);
+static_assert(DiscreteFormSpaceConcept<StructuredComplex3D::Space<2>>);
 } // namespace sil::exterior

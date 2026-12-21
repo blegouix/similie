@@ -717,6 +717,60 @@ TEST(OnelabIntegration, FormQuadratureUsesDegreeOrExplicitPointCount)
                 std::invalid_argument);
 }
 
+TEST(OnelabIntegration, FormQuadratureLayoutsAgree)
+{
+    using namespace sil::exterior;
+    using Coordinates = Kokkos::View<double*, Kokkos::HostSpace>;
+    using Method = sil::basis_function::Reconstruction;
+    std::array<Coordinates, 3> axes;
+    for (int d = 0; d < 3; ++d) {
+        axes[d] = Coordinates("coordinates", d + 3);
+        for (int i = 0; i < d + 3; ++i)
+            axes[d](i) = d == 1 ? i * (1. + .1 * i) : i;
+    }
+    sil::basis_function::TensorProductBasis<3> const basis(
+            {Method::Lagrange2, Method::Lagrange1, Method::Spline3});
+    GaussLegendreQuadrature<1, 2> const rule;
+    FormQuadrature<3, Kokkos::HostSpace> const general(basis, axes, {}, rule, rule, rule);
+    FormQuadrature3D<Kokkos::HostSpace> const
+            structured(basis, axes[0], axes[1], axes[2], {}, {}, GridTopology3D::Open, 2);
+    ASSERT_EQ(general.size(), 2 * 3 * 4 * 8);
+    ASSERT_EQ(structured.size(), general.size());
+    for (int q = 0; q < general.size(); ++q) {
+        auto const point = general.point(q);
+        auto const& [i, j, k] = point.cell;
+        // Generic order is (a,i,b,j,c,k), fastest first. The mapped
+        // material arrays use (a,b,c,i,j,k).
+        int const sample = q % 2 + 2 * ((q / 4) % 2 + 2 * ((q / 24) % 2));
+        int const row = sample + 8 * (i + 2 * (j + 3 * k));
+        auto const mapped = structured.point(row);
+        EXPECT_EQ(point.line[0]->degree, 2);
+        EXPECT_EQ(point.line[1]->degree, 1);
+        EXPECT_EQ(point.line[2]->degree, 3);
+        EXPECT_EQ(mapped.i, i);
+        EXPECT_EQ(mapped.j, j);
+        EXPECT_EQ(mapped.k, k);
+        EXPECT_EQ(structured.reference_point(row), point.coordinates);
+        EXPECT_NEAR(mapped.weight(), point.weight(), 1.e-14);
+        for (int d = 0; d < 3; ++d) {
+            EXPECT_EQ(mapped.line[d]->first, point.line[d]->first);
+            EXPECT_EQ(mapped.line[d]->nodal, point.line[d]->nodal);
+            EXPECT_EQ(mapped.line[d]->edge, point.line[d]->edge);
+        }
+    }
+}
+
+TEST(OnelabIntegration, RejectsOverflowingFormQuadrature)
+{
+    Kokkos::View<double*, Kokkos::HostSpace> x("coordinates", 326);
+    for (int i = 0; i < x.extent_int(0); ++i)
+        x(i) = i;
+    // 325^3 cells times 4^3 points cannot be indexed by a signed int.
+    EXPECT_THROW(
+            sil::exterior::FormQuadrature3D<Kokkos::HostSpace>(3, x, x, x),
+            std::invalid_argument);
+}
+
 TEST(OnelabIntegration, TensorProductDualFourierProjection)
 {
     using namespace sil::exterior;

@@ -8,6 +8,7 @@
 #include <similie/exterior/concepts.hpp>
 #include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
 #include <similie/exterior/quadrature/periodic_trapezoid.hpp>
+#include <similie/exterior/reduction_and_reconstruction/structured_form.hpp>
 #include <similie/feec/galerkin.hpp>
 #include <similie/feec/hodge_laplacian.hpp>
 #include <similie/feec/mixed_hodge.hpp>
@@ -40,6 +41,62 @@ struct Shear
         return {{{{a, 0.}, {b * Kokkos::cos(step * (cell[1] + p[1])), 1.}}}};
     }
 };
+
+template <int Degree>
+void compare_form_layouts()
+{
+    using Host = Kokkos::HostSpace;
+    using Field = MapSample3D::Field;
+    Kokkos::View<double*, Host> x("coordinates", 5);
+    for (int i = 0; i <= 4; ++i)
+        x(i) = .5 * i;
+    sil::basis_function::TensorProductBasis<3> const basis(
+            {Method::Lagrange2, Method::Spline3, Method::Fourier});
+    FormQuadrature3D<Host> const
+            rule(basis, x, x, x, {}, {}, GridTopology3D::Open, 2, {false, false, true});
+    auto const grid = rule.grid();
+    TensorProductComplex<3> const complex {{4, 4, 4}, {false, false, true}};
+    auto const space = complex.space<Degree>();
+    TensorProductReconstruction const compact(space);
+    StructuredFormReconstruction<Degree> const padded;
+    Kokkos::View<double*, Host> u("compact", space.size()), dual("compact load", space.size());
+    Kokkos::View<double**, Host> v("interleaved", grid.size(), 1),
+            load("interleaved load", grid.size(), 1);
+    // Cyclic yz, zx, xy corresponds to ordered yz, -xz, xy.
+    auto const rows = [&](auto const& visit) {
+        for (int row = 0; row < grid.size(); ++row) {
+            if (!grid.active<Degree>(row))
+                continue;
+            int const node = row / 3, axis = row % 3;
+            int const component = Degree == 1 ? axis : 2 - axis;
+            int const col = space.row(component, {node % 5, node / 5 % 5, node / 25});
+            visit(row, col, Degree == 2 && axis == 1 ? -1. : 1.);
+        }
+    };
+    rows([&](int row, int col, double sign) {
+        u(col) = std::sin(.37 * col);
+        v(row, 0) = sign * u(col);
+    });
+    for (int q = 0; q < rule.size(); ++q) {
+        auto const point = rule.point(q);
+        Field const expected = MapSample3D::change_order<Degree>(compact(point, u));
+        Field const actual = padded(point, v);
+        for (int d = 0; d < 3; ++d)
+            EXPECT_NEAR(actual[d], expected[d], 1.e-12);
+        Field const test {1., -.25, std::cos(.17 * q)};
+        compact.adjoint(dual, point, MapSample3D::change_order<Degree>(test));
+        padded.adjoint(load, point, test);
+    }
+    rows([&](int row, int col, double sign) {
+        EXPECT_NEAR(load(row, 0), sign * dual(col), 1.e-11);
+    });
+}
+
+TEST(FormSpace, StructuredAndCompactReconstruction)
+{
+    compare_form_layouts<1>();
+    compare_form_layouts<2>();
+}
 
 TEST(FormSpace, MixedMappedLaplacian)
 {
