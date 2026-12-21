@@ -2,33 +2,30 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # AI-GENERATED
 name: codex-pr-assistant
-run-name: codex-pr-assistant · PR #${{ github.event.pull_request.number || github.event.issue.number }}
+run-name: codex-pr-assistant · PR #${{ github.event.issue.number }}
 
 on:
-  pull_request_review:
-    types: [submitted]
+  # GitHub loads issue_comment workflows from the default branch.
   issue_comment:
     types: [created]
 
 permissions: {}
 
 concurrency:
-  group: codex-pr-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: >-
+    codex-pr-${{ github.event.issue.pull_request &&
+    github.event.comment.user.id == github.repository_owner_id &&
+    github.triggering_actor == github.repository_owner &&
+    github.event.issue.number || format('ignored-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
   authorize:
     if: >-
-      (github.event_name == 'pull_request_review' &&
-       github.event.review.user.login == github.repository_owner &&
-       github.event.pull_request.user.login == github.repository_owner &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.base.ref == 'main' &&
-       contains(github.event.review.body, '/codex run')) ||
-      (github.event_name == 'issue_comment' &&
-       github.event.issue.pull_request &&
-       github.event.comment.user.login == github.repository_owner &&
-       contains(github.event.comment.body, '/codex run'))
+      github.event.issue.pull_request &&
+      github.event.comment.user.id == github.repository_owner_id &&
+      github.triggering_actor == github.repository_owner &&
+      contains(github.event.comment.body, '/codex run')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -42,25 +39,20 @@ jobs:
       id: pr
       env:
         GH_TOKEN: ${{ github.token }}
-        PR: ${{ github.event.pull_request.number || github.event.issue.number }}
-        OWNER: ${{ github.repository_owner }}
-        EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        REVIEW_SHA: ${{ github.event.review.commit_id }}
+        PR: ${{ github.event.issue.number }}
+        OWNER_ID: ${{ github.repository_owner_id }}
       run: |
         set -euo pipefail
         # Read untrusted message text as data. Accept an exact command line,
         # including CRLF and surrounding whitespace, anywhere in the message.
-        if ! jq -er '(.review.body // .comment.body // "") | split("\n") | any(.[]; test("^[ \\t]*/codex[ \\t]+run[ \\t\\r]*$"))' "$GITHUB_EVENT_PATH" >/dev/null; then
+        if ! jq -er '(.comment.body // "") | split("\n") | any(.[]; test("^[ \\t]*/codex[ \\t]+run[ \\t\\r]*$"))' "$GITHUB_EVENT_PATH" >/dev/null; then
           echo "No standalone Codex command found."
           exit 0
         fi
-        if [ "$GITHUB_EVENT_NAME" = pull_request_review ]; then
-          [[ "$EVENT_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEW_SHA" == "$EVENT_HEAD_SHA" ]]
-        fi
         gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$RUNNER_TEMP/pr.json"
-        jq -e --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" --arg sha "$EVENT_HEAD_SHA" '
-          .state == "open" and ($sha == "" or .head.sha == $sha) and .head.repo.full_name == $repo and
-          .user.login == $owner and .base.ref == "main" and .head.ref != "main"
+        jq -e --arg repo "$GITHUB_REPOSITORY" --argjson owner "$OWNER_ID" '
+          .state == "open" and .head.repo.full_name == $repo and
+          .user.id == $owner and .base.ref == "main" and .head.ref != "main"
         ' "$RUNNER_TEMP/pr.json" >/dev/null
         echo "head_sha=$(jq -r .head.sha "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
         echo "head_ref=$(jq -r .head.ref "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
@@ -68,7 +60,7 @@ jobs:
 
   address-review:
     needs: authorize
-    if: needs.authorize.outputs.accepted == 'true'
+    if: github.triggering_actor == github.repository_owner && needs.authorize.outputs.accepted == 'true'
     runs-on: [self-hosted, linux]
     environment: codex-pr-assistant
     timeout-minutes: 180
@@ -79,13 +71,13 @@ jobs:
       changed: ${{ steps.address-review.outputs.changed }}
       report_url: ${{ steps.report.outputs.artifact-url }}
     env:
-      PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+      PR: ${{ github.event.issue.number }}
       HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
     steps:
-    - name: Check out orchestration for the authorized event
+    - name: Check out orchestration from the default branch revision
       uses: actions/checkout@v6
       with:
-        ref: ${{ github.event_name == 'issue_comment' && github.sha || needs.authorize.outputs.head_sha }}
+        ref: ${{ github.sha }}
         persist-credentials: false
 
     - name: Build Codex agent image
@@ -131,8 +123,7 @@ jobs:
           | .comments.nodes |= map(select(.author.login == $owner))
           | select(.comments.nodes | length > 0)
         ]' < "$RUNNER_TEMP/codex-threads.json" > "$RUNNER_TEMP/codex-reviews.json"
-        # Include the triggering message itself, including Conversation comments.
-        jq '{body: (.review.body // .comment.body), url: (.review.html_url // .comment.html_url), event: (.review | if . == null then "issue_comment" else "pull_request_review" end)}' < "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/codex-trigger.json"
+        jq '{body: .comment.body, url: .comment.html_url, event: "issue_comment"}' < "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/codex-trigger.json"
         # Include review submission bodies as well (not just inline comments).
         gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" |
           jq -s --arg owner "$OWNER" '[.[][] | select(.user.login == $owner and .state != "DISMISSED" and .state != "PENDING" and (.body // "") != "") | {state,body,commit_id,html_url}]' \
@@ -169,14 +160,14 @@ jobs:
 
   publish:
     needs: [authorize, address-review]
-    if: needs.address-review.outputs.changed == 'true'
+    if: github.triggering_actor == github.repository_owner && needs.address-review.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
       actions: write
     env:
-      PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+      PR: ${{ github.event.issue.number }}
       HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
       HEAD_REF: ${{ needs.authorize.outputs.head_ref }}
     steps:
@@ -214,13 +205,13 @@ jobs:
     - name: Verify PR head and push without overwriting newer work
       env:
         GH_TOKEN: ${{ github.token }}
-        OWNER: ${{ github.repository_owner }}
+        OWNER_ID: ${{ github.repository_owner_id }}
       run: |
         set -euo pipefail
         gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
-          jq -e --arg sha "$HEAD_SHA" --arg ref "$HEAD_REF" --arg repo "$GITHUB_REPOSITORY" --arg owner "$OWNER" '
+          jq -e --arg sha "$HEAD_SHA" --arg ref "$HEAD_REF" --arg repo "$GITHUB_REPOSITORY" --argjson owner "$OWNER_ID" '
             .state == "open" and .head.sha == $sha and .head.ref == $ref and
-            .head.repo.full_name == $repo and .user.login == $owner and .base.ref == "main"
+            .head.repo.full_name == $repo and .user.id == $owner and .base.ref == "main"
           ' >/dev/null
         gh auth setup-git
         # Exact lease also rejects concurrent rewinds/deletions.
@@ -245,15 +236,15 @@ jobs:
 
   reply:
     needs: [authorize, address-review, publish]
-    if: always() && needs.authorize.outputs.accepted == 'true'
+    if: always() && github.triggering_actor == github.repository_owner && needs.authorize.outputs.accepted == 'true'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
-      PR: ${{ github.event.pull_request.number || github.event.issue.number }}
-      TRIGGER_URL: ${{ github.event.review.html_url || github.event.comment.html_url }}
+      PR: ${{ github.event.issue.number }}
+      TRIGGER_URL: ${{ github.event.comment.html_url }}
       REPORT_URL: ${{ needs.address-review.outputs.report_url }}
       AGENT_RESULT: ${{ needs.address-review.result }}
       PUBLISH_RESULT: ${{ needs.publish.result }}
