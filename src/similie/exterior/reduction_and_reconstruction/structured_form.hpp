@@ -26,6 +26,7 @@ KOKKOS_FUNCTION void visit_logical_weight(
 }
 
 template <int Degree, class Point, class Action>
+    requires(Degree == 1 || Degree == 2)
 KOKKOS_FUNCTION void visit_logical_weight(
         StructuredComplex3D::Space<Degree> const& space,
         Point const& point,

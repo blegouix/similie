@@ -501,13 +501,14 @@ TEST(FormSpace, ReconstructionCommutesWithIncidence)
     }
 }
 
-TEST(FormSpace, IncidenceAndTranspose)
+template <class Complex>
+void check_incidence(Complex const& grid)
 {
-    TensorProductComplex<3> const grid {{2, 3, 4}, {false, true, false}};
     Exec const exec;
-    Block u("vertex", grid.space<0>().size()), du("edge", grid.space<1>().size()),
-            w("test", du.size()), t("transpose", u.size()), f("face", grid.space<2>().size()),
-            v("volume", grid.space<3>().size());
+    Block u("vertex", grid.template space<0>().size()), du("edge", grid.template space<1>().size()),
+            w("test", du.size()), t("transpose", u.size()),
+            f("face", grid.template space<2>().size()),
+            v("volume", grid.template space<3>().size());
     auto a = Kokkos::create_mirror(u), b = Kokkos::create_mirror(w);
     for (int i = 0; i < u.size(); ++i)
         a(i) = std::cos(.4 * i);
@@ -515,11 +516,11 @@ TEST(FormSpace, IncidenceAndTranspose)
         b(i) = std::sin(.1 * i);
     Kokkos::deep_copy(u, a);
     Kokkos::deep_copy(w, b);
-    Incidence<0, TensorProductComplex<3>> const grad {grid};
-    Incidence<1, TensorProductComplex<3>> const curl {grid};
-    Incidence<2, TensorProductComplex<3>> const div {grid};
+    Incidence<0, Complex> const grad {grid};
+    Incidence<1, Complex> const curl {grid};
+    Incidence<2, Complex> const div {grid};
     static_assert(LinearFieldOperatorConcept<decltype(grad), Exec, Block>);
-    static_assert(DiscreteFormSpaceConcept<decltype(grid.space<2>())>);
+    static_assert(DiscreteFormSpaceConcept<decltype(grid.template space<2>())>);
     grad(exec, du, u);
     grad.adjoint(exec, t, w);
     auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), du);
@@ -539,5 +540,23 @@ TEST(FormSpace, IncidenceAndTranspose)
     auto volume = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), v);
     for (int i = 0; i < v.size(); ++i)
         EXPECT_NEAR(volume(i), 0., 1.e-13);
+}
+
+TEST(FormSpace, IncidenceAndTranspose)
+{
+    check_incidence(TensorProductComplex<3> {{2, 3, 4}, {false, true, false}});
+}
+
+TEST(FormSpace, StructuredIncidenceAndTranspose)
+{
+    check_incidence(StructuredComplex3D {4, 3, 6, GridTopology3D::Open});
+    check_incidence(StructuredComplex3D {4, 3, 6, GridTopology3D::Open, {true, false, true}});
+    StructuredComplex3D const cylinder {4, 3, 6, GridTopology3D::Cylindrical};
+    check_incidence(cylinder);
+    EXPECT_EQ(cylinder.row<0>(0, 0, 1, 3), cylinder.row<0>(0, 0, 1, 0));
+    EXPECT_NE(cylinder.row<3>(0, 0, 1, 3), cylinder.row<3>(0, 0, 1, 0));
+    int faces = 0;
+    cylinder.boundary<2>(0, [&](int, double) { ++faces; });
+    EXPECT_EQ(faces, 5);
 }
 } // namespace

@@ -194,55 +194,55 @@ struct StructuredComplex3D
     }
 
     template <int K, class Action>
-    KOKKOS_FUNCTION void boundary(int face, Action const& visit) const
+    KOKKOS_FUNCTION void boundary(int index, Action const& visit) const
     {
-        static_assert(K == 1);
-        if (!active<2>(face))
+        if (!active<K + 1>(index))
             return;
-        int const n = face / 3, axis = face % 3;
+        constexpr int count = Space<K + 1>::components;
+        int const n = index / count, axis = index % count;
         // The middle cyclic face is zx, opposite to the ordered xz.
+        // Its sign enters both the boundary of a face and that of a volume.
         detail::oriented_boundary(
                 space<K>(),
                 Space<K + 1>::mask(axis),
                 {n % nx, n / nx % ny, n / (nx * ny)},
-                axis == 1 ? -1. : 1.,
-                visit);
+                K + 1 == 2 && axis == 1 ? -1. : 1.,
+                [&](int lower, double sign) {
+                    visit(lower, K == 2 && lower % Space<K>::components == 1 ? -sign : sign);
+                });
     }
 
     template <int Degree>
     KOKKOS_FUNCTION int row(int axis, int i, int j, int k) const
     {
-        static_assert(Degree == 1 || Degree == 2);
         if (periodic(0))
             i = (i + nx - 1) % (nx - 1);
         if (periodic(1))
             j = (j + ny - 1) % (ny - 1);
         if (periodic(2))
             k = (k + nz - 1) % (nz - 1);
-        if (cylindrical()) {
-            if (i == 0) {
-                if constexpr (Degree == 1) {
-                    if (axis == 2)
-                        return -1;
-                    if (axis == 1)
-                        k = 0;
-                } else if (axis == 0)
-                    return -1;
-            }
+        int const mask = Space<Degree>::mask(axis);
+        if (cylindrical() && i == 0 && !(mask & 1)) {
+            // On the axis an angular span collapses. All angular copies
+            // of a vertex or an axial edge represent a single cell.
+            if (mask & 4)
+                return -1;
+            k = 0;
         }
         int const node[] = {i, j, k}, extent[] = {nx, ny, nz};
         for (int d = 0; d < 3; ++d) {
-            bool const spans = Space<Degree>::mask(axis) & (1 << d);
+            bool const spans = mask & (1 << d);
             if (node[d] + int(spans) >= extent[d])
                 return -1;
         }
-        return 3 * (i + nx * (j + ny * k)) + axis;
+        return Space<Degree>::components * (i + nx * (j + ny * k)) + axis;
     }
     template <int Degree>
     KOKKOS_FUNCTION bool active(int index) const
     {
-        int const n = index / 3;
-        return row<Degree>(index % 3, n % nx, n / nx % ny, n / (nx * ny)) == index;
+        constexpr int count = Space<Degree>::components;
+        int const n = index / count;
+        return row<Degree>(index % count, n % nx, n / nx % ny, n / (nx * ny)) == index;
     }
 };
 
@@ -251,18 +251,22 @@ struct StructuredComplex3D
 template <int Degree>
 struct StructuredComplex3D::Space
 {
-    static_assert(Degree == 1 || Degree == 2);
+    static_assert(Degree >= 0 && Degree <= 3);
     static constexpr int dimension = 3;
-    static constexpr int components = 3;
+    static constexpr int components = Degree == 0 || Degree == dimension ? 1 : 3;
     StructuredComplex3D grid;
 
     KOKKOS_FUNCTION static constexpr int mask(int axis)
     {
+        if constexpr (Degree == 0)
+            return 0;
+        if constexpr (Degree == dimension)
+            return 7;
         return Degree == 1 ? 1 << axis : 7 ^ (1 << axis);
     }
     KOKKOS_FUNCTION int size() const
     {
-        return grid.size();
+        return components * grid.nx * grid.ny * grid.nz;
     }
     KOKKOS_FUNCTION int row(int axis, std::array<int, 3> const& index) const
     {
@@ -270,6 +274,8 @@ struct StructuredComplex3D::Space
     }
 };
 
+static_assert(DiscreteFormSpaceConcept<StructuredComplex3D::Space<0>>);
 static_assert(DiscreteFormSpaceConcept<StructuredComplex3D::Space<1>>);
 static_assert(DiscreteFormSpaceConcept<StructuredComplex3D::Space<2>>);
+static_assert(DiscreteFormSpaceConcept<StructuredComplex3D::Space<3>>);
 } // namespace sil::exterior
