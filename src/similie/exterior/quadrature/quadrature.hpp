@@ -23,54 +23,29 @@ concept QuadratureConcept = requires(Rule const& rule, std::size_t sample) {
     { rule.weight(sample) } -> std::same_as<double>;
 };
 
-/** Tensor product trapezoidal rule on the reference cube [0,1]^Dimension.
- * \important This operator and documentation is fully AI-generated.
- * Points and weights describe only integration. The evaluator independently
- * chooses how to reconstruct a field (local cochains, splines, etc.).
- */
-template <std::size_t Dimension>
-struct VertexQuadrature
+namespace detail {
+// Axis zero varies fastest. Keep this order for evaluators that cache
+// geometry or reconstructed values by sample number.
+template <std::size_t Dimension, QuadratureConcept Line>
+struct TensorProductQuadrature
 {
     static_assert(Dimension > 0);
-    static constexpr std::size_t size = std::size_t(1) << Dimension;
+    static_assert(std::tuple_size_v<decltype(Line::point(0))> == 1);
 
-    [[nodiscard]] KOKKOS_FUNCTION static std::array<double, Dimension> point(std::size_t sample)
-    {
-        std::array<double, Dimension> result {};
-        for (std::size_t axis = 0; axis < Dimension; ++axis)
-            result[axis] = (sample >> axis) & 1;
-        return result;
-    }
-
-    [[nodiscard]] KOKKOS_FUNCTION static constexpr double weight(std::size_t)
-    {
-        return 1.0 / size;
-    }
-};
-
-/** Tensor product Simpson rule on [0,1]^Dimension.
- * \important This operator and documentation is fully AI-generated.
- * The three nodes coincide with the quadratic Lagrange interpolation nodes.
- * Evaluating products of nodal basis functions here gives a diagonal mass.
- */
-template <std::size_t Dimension>
-struct SimpsonQuadrature
-{
-    static_assert(Dimension > 0);
     static constexpr std::size_t size = [] {
-        std::size_t result = 1;
+        std::size_t count = 1;
         for (std::size_t axis = 0; axis < Dimension; ++axis)
-            result *= 3;
-        return result;
+            count *= Line::size;
+        return count;
     }();
 
     [[nodiscard]] KOKKOS_FUNCTION static constexpr std::array<double, Dimension> point(
             std::size_t sample)
     {
         std::array<double, Dimension> result {};
-        for (std::size_t axis = 0; axis < Dimension; ++axis) {
-            result[axis] = 0.5 * (sample % 3);
-            sample /= 3;
+        for (double& coordinate : result) {
+            coordinate = Line::point(sample % Line::size)[0];
+            sample /= Line::size;
         }
         return result;
     }
@@ -79,11 +54,92 @@ struct SimpsonQuadrature
     {
         double result = 1.;
         for (std::size_t axis = 0; axis < Dimension; ++axis) {
-            result *= sample % 3 == 1 ? 2. / 3. : 1. / 6.;
-            sample /= 3;
+            result *= Line::weight(sample % Line::size);
+            sample /= Line::size;
         }
         return result;
     }
+};
+
+template <std::size_t Samples, std::size_t Intervals>
+struct UniformLine
+{
+    static_assert(Samples > 0 && Intervals > 0);
+    static constexpr std::size_t size = Samples;
+    KOKKOS_FUNCTION static constexpr std::array<double, 1> point(std::size_t i)
+    {
+        return {double(i) / Intervals};
+    }
+    KOKKOS_FUNCTION static constexpr double weight(std::size_t)
+    {
+        return 1. / Samples;
+    }
+};
+
+struct SimpsonLine
+{
+    static constexpr std::size_t size = 3;
+    KOKKOS_FUNCTION static constexpr std::array<double, 1> point(std::size_t i)
+    {
+        return {.5 * i};
+    }
+    KOKKOS_FUNCTION static constexpr double weight(std::size_t i)
+    {
+        return i == 1 ? 2. / 3. : 1. / 6.;
+    }
+};
+
+template <std::size_t Order>
+struct GaussLegendreLine
+{
+    static_assert(Order >= 1 && Order <= 4);
+    static constexpr std::size_t size = Order;
+    KOKKOS_FUNCTION static std::array<double, 1> point(std::size_t i)
+    {
+        if constexpr (Order == 1)
+            return {.5};
+        else if constexpr (Order == 2)
+            return {.5 + (i == 0 ? -1. : 1.) * Kokkos::sqrt(3.) / 6.};
+        else if constexpr (Order == 3)
+            return {.5 + (static_cast<double>(i) - 1.) * Kokkos::sqrt(15.) / 10.};
+        else {
+            double const sign = i == 0 || i == 3 ? 1. : -1.;
+            double const root = Kokkos::sqrt((15. + sign * 2. * Kokkos::sqrt(30.)) / 35.);
+            return {.5 * (1. + (i < 2 ? -root : root))};
+        }
+    }
+    KOKKOS_FUNCTION static double weight(std::size_t i)
+    {
+        if constexpr (Order == 1)
+            return 1.;
+        else if constexpr (Order == 2)
+            return .5;
+        else if constexpr (Order == 3)
+            return i == 1 ? 4. / 9. : 5. / 18.;
+        else
+            return (18. + (i == 0 || i == 3 ? -1. : 1.) * Kokkos::sqrt(30.)) / 72.;
+    }
+};
+} // namespace detail
+
+/** Tensor product trapezoidal rule on the reference cube [0,1]^Dimension.
+ * \important This operator and documentation is fully AI-generated.
+ * Points and weights describe only integration. The evaluator independently
+ * chooses how to reconstruct a field (local cochains, splines, etc.).
+ */
+template <std::size_t Dimension>
+struct VertexQuadrature : detail::TensorProductQuadrature<Dimension, detail::UniformLine<2, 1>>
+{
+};
+
+/** Tensor product Simpson rule on [0,1]^Dimension.
+ * \important This operator and documentation is fully AI-generated.
+ * The three nodes coincide with the quadratic Lagrange interpolation nodes.
+ * Evaluating products of nodal basis functions here gives a diagonal mass.
+ */
+template <std::size_t Dimension>
+struct SimpsonQuadrature : detail::TensorProductQuadrature<Dimension, detail::SimpsonLine>
+{
 };
 
 /** Tensor product Gauss-Legendre rule on [0,1]^Dimension, with one to four
@@ -92,51 +148,8 @@ struct SimpsonQuadrature
  */
 template <std::size_t Dimension, std::size_t Order>
 struct GaussLegendreQuadrature
+    : detail::TensorProductQuadrature<Dimension, detail::GaussLegendreLine<Order>>
 {
-    static_assert(Dimension > 0 && Order >= 1 && Order <= 4);
-    static constexpr std::size_t size = [] {
-        std::size_t result = 1;
-        for (std::size_t axis = 0; axis < Dimension; ++axis)
-            result *= Order;
-        return result;
-    }();
-
-    [[nodiscard]] KOKKOS_FUNCTION static std::array<double, Dimension> point(std::size_t sample)
-    {
-        std::array<double, Dimension> result {};
-        for (std::size_t axis = 0; axis < Dimension; ++axis) {
-            std::size_t const index = sample % Order;
-            sample /= Order;
-            if constexpr (Order == 1)
-                result[axis] = 0.5;
-            else if constexpr (Order == 2)
-                result[axis] = 0.5 + (index == 0 ? -1.0 : 1.0) * Kokkos::sqrt(3.0) / 6.0;
-            else if constexpr (Order == 3)
-                result[axis] = 0.5 + (static_cast<double>(index) - 1.0) * Kokkos::sqrt(15.0) / 10.0;
-            else {
-                double const sign = index == 0 || index == 3 ? 1. : -1.;
-                double const root = Kokkos::sqrt((15. + sign * 2. * Kokkos::sqrt(30.)) / 35.);
-                result[axis] = .5 * (1. + (index < 2 ? -root : root));
-            }
-        }
-        return result;
-    }
-
-    [[nodiscard]] KOKKOS_FUNCTION static double weight(std::size_t sample)
-    {
-        double result = 1.0;
-        for (std::size_t axis = 0; axis < Dimension; ++axis) {
-            std::size_t const index = sample % Order;
-            sample /= Order;
-            if constexpr (Order == 2)
-                result *= 0.5;
-            else if constexpr (Order == 3)
-                result *= index == 1 ? 4.0 / 9.0 : 5.0 / 18.0;
-            else if constexpr (Order == 4)
-                result *= (18. + (index == 0 || index == 3 ? -1. : 1.) * Kokkos::sqrt(30.)) / 72.;
-        }
-        return result;
-    }
 };
 
 static_assert(QuadratureConcept<VertexQuadrature<1>>);
@@ -157,9 +170,10 @@ template <QuadratureConcept Rule, class Evaluator, class Measure>
         Measure const& measure)
 {
     double result = 0.0;
-    for (std::size_t sample = 0; sample < Rule::size; ++sample)
-        result += rule.weight(sample) * measure(rule.point(sample), sample)
-                  * evaluator(rule.point(sample), sample);
+    for (std::size_t sample = 0; sample < Rule::size; ++sample) {
+        auto const point = rule.point(sample);
+        result += rule.weight(sample) * measure(point, sample) * evaluator(point, sample);
+    }
     return result;
 }
 

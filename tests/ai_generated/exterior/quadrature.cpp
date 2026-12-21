@@ -3,6 +3,7 @@
 // AI-GENERATED
 
 #include <gtest/gtest.h>
+#include <similie/exterior/quadrature/periodic_trapezoid.hpp>
 #include <similie/exterior/quadrature/quadrature.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_reconstructed_derivative.hpp>
 #include <similie/feec/cartesian_scalar.hpp>
@@ -17,6 +18,38 @@ struct Y
 struct Z
 {
 };
+
+template <class Cube, class Line>
+void check_tensor_product()
+{
+    static_assert(sil::exterior::QuadratureConcept<Cube>);
+    static_assert(Cube::size == Line::size * Line::size * Line::size);
+    double total = 0.;
+    std::size_t sample = 0;
+    for (std::size_t z = 0; z < Line::size; ++z)
+        for (std::size_t y = 0; y < Line::size; ++y)
+            for (std::size_t x = 0; x < Line::size; ++x, ++sample) {
+                std::array<double, 3> const point
+                        = {Line::point(x)[0], Line::point(y)[0], Line::point(z)[0]};
+                EXPECT_EQ(Cube::point(sample), point);
+                EXPECT_DOUBLE_EQ(
+                        Cube::weight(sample),
+                        Line::weight(x) * Line::weight(y) * Line::weight(z));
+                total += Cube::weight(sample);
+            }
+    EXPECT_NEAR(total, 1., 1.e-14);
+}
+
+TEST(Quadrature, TensorProductOrderingAndWeights)
+{
+    using namespace sil::exterior;
+    check_tensor_product<VertexQuadrature<3>, VertexQuadrature<1>>();
+    check_tensor_product<SimpsonQuadrature<3>, SimpsonQuadrature<1>>();
+    check_tensor_product<GaussLegendreQuadrature<3, 4>, GaussLegendreQuadrature<1, 4>>();
+    check_tensor_product<PeriodicTrapezoidQuadrature<3, 3>, PeriodicTrapezoidQuadrature<3>>();
+    static_assert(PeriodicTrapezoidQuadrature<3, 2>::point(8)[1] == 2. / 3.);
+    static_assert(VertexQuadrature<3>::weight(0) == 1. / 8.);
+}
 
 struct QuadratureChecks
 {
