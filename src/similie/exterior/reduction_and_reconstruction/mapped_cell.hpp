@@ -173,15 +173,25 @@ struct MapSample3D
         return g;
     }
 
+    // One row of the pullback in cyclic coordinates. A dual integral
+    // needs just the row corresponding to its oriented cell.
+    template <int Degree>
+    KOKKOS_FUNCTION auto pullback_row(int component) const
+    {
+        static_assert(Degree >= 0 && Degree <= 3);
+        if constexpr (Degree == 0 || Degree == 3)
+            return Scalar {Degree == 0 ? 1. : determinant};
+        else
+            return Field(Degree == 1 ? tangent[component] : cofactor[component]);
+    }
+
     template <int Degree>
     KOKKOS_FUNCTION Field pullback(Field const& physical) const
     {
         static_assert(Degree == 1 || Degree == 2);
         Field result {};
-        auto const& columns = Degree == 1 ? tangent : cofactor;
         for (int a = 0; a < 3; ++a)
-            for (int i = 0; i < 3; ++i)
-                result[a] += columns[a][i] * physical[i];
+            result[a] = coefficient_pairing(pullback_row<Degree>(a), physical);
         return result;
     }
 

@@ -1489,7 +1489,7 @@ public:
                                     Kokkos::atomic_add(&values(row), op.m_gauge_penalty * value);
                                 });
                     });
-        sil::exterior::assemble_face_hodge<true>(
+        sil::exterior::assemble_derivative_hodge<true>(
                 typename MemorySpace::execution_space(),
                 m_quadrature,
                 m_d,
@@ -1534,7 +1534,7 @@ public:
                                     add(i, j, op.m_gauge_penalty * value);
                                 });
                 });
-        sil::exterior::assemble_face_hodge<false>(
+        sil::exterior::assemble_derivative_hodge<false>(
                 typename MemorySpace::execution_space(),
                 m_quadrature,
                 m_d,
@@ -3016,45 +3016,33 @@ Result run_on_hexahedral_grid(
         auto rhs_host = Kokkos::create_mirror_view(rhs);
         Kokkos::View<double**, Kokkos::HostSpace>
                 stream("dual face load", grid.cylindrical ? 3 * num_nodes : 0, 1);
-        if (inputs.formulation == sil::exterior::Formulation::StrongFormulation) {
-            if (grid.cylindrical) {
-                for (int q = 0; q < basis.size(); ++q) {
-                    auto const point = basis.point(q);
-                    sil::exterior::
-                            reduce_dual_edges(stream, point, winding.stream(point.map->position));
-                }
-            } else {
-                for (int q = 0; q < basis.size(); q += basis.points_per_cell()) {
-                    auto const point = basis.point(q);
-                    sil::exterior::reduce_dual_faces(
-                            rhs_host,
-                            point,
-                            sil::exterior::MapSample3D::Field(
-                                    cell_inputs_3d[grid.cell_index(point.i, point.j, point.k)]
-                                            .current_density));
-                }
-            }
-        } else {
+        bool const strong = inputs.formulation == sil::exterior::Formulation::StrongFormulation;
+        if (grid.cylindrical) {
             for (int q = 0; q < basis.size(); ++q) {
                 auto const point = basis.point(q);
-                if (grid.cylindrical)
-                    sil::feec::integrate_test_form(
-                            Faces {},
-                            stream,
-                            point,
-                            winding.stream(point.map->position));
+                auto const value = winding.stream(point.map->position);
+                if (strong)
+                    sil::exterior::reduce_dual_form<2>(stream, point, value);
                 else
-                    sil::feec::integrate_test_form(
-                            Edges {},
+                    sil::feec::integrate_test_form(Faces {}, stream, point, value);
+            }
+            d.adjoint(Kokkos::DefaultHostExecutionSpace(), rhs_host, stream);
+        } else {
+            for (int begin = 0; begin < basis.size(); begin += basis.points_per_cell()) {
+                auto const point = basis.point(begin);
+                sil::exterior::MapSample3D::Field const current(
+                        cell_inputs_3d[grid.cell_index(point.i, point.j, point.k)].current_density);
+                if (strong)
+                    sil::exterior::reduce_cell_flux(
                             rhs_host,
-                            point,
-                            sil::exterior::MapSample3D::Field(
-                                    cell_inputs_3d[grid.cell_index(point.i, point.j, point.k)]
-                                            .current_density));
+                            basis,
+                            begin / basis.points_per_cell(),
+                            current);
+                else
+                    for (int q = begin; q < begin + basis.points_per_cell(); ++q)
+                        sil::feec::integrate_test_form(Edges {}, rhs_host, basis.point(q), current);
             }
         }
-        if (grid.cylindrical)
-            d.adjoint(Kokkos::DefaultHostExecutionSpace(), rhs_host, stream);
         Kokkos::deep_copy(rhs, rhs_host);
     }
     log_info(logger, "SimiLie right-hand side assembled");

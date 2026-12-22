@@ -728,6 +728,47 @@ TEST(OnelabIntegration, GeometricDualEdgeIntegrals)
     }
 }
 
+TEST(OnelabIntegration, DualFluxAndVolumeIntegrals)
+{
+    using namespace sil::exterior;
+    using Host = Kokkos::HostSpace;
+    Kokkos::View<double*, Host> x("x", 2);
+    x(1) = 1.;
+    MappedCell3D cell {};
+    for (int n = 0; n < 8; ++n) {
+        double const u = n & 1, v = (n >> 1) & 1, w = n >> 2;
+        cell.vertices[n] = {2. * u, u + 3. * v, 4. * w};
+    }
+    for (bool mapped : {false, true}) {
+        std::vector<MappedCell3D> geometry;
+        if (mapped)
+            geometry.push_back(cell);
+        FormQuadrature3D<Host> const rule(2, x, x, x, {}, geometry);
+        auto const grid = rule.grid();
+        Kokkos::View<double**, Host> flux("flux", grid.size(), 1),
+                sampled("sampled", grid.size(), 1), density("density", grid.space<0>().size(), 1),
+                scalar("scalar", grid.space<3>().size(), 1);
+        MapSample3D::Field const current {1., 2., 3.};
+        reduce_cell_flux(flux, rule, 0, current);
+        for (int q = 0; q < rule.size(); ++q) {
+            auto const point = rule.point(q);
+            reduce_dual_form<1>(sampled, point, current);
+            reduce_dual_form<0>(density, point, MapSample3D::Scalar {1.});
+            reduce_dual_form<3>(scalar, point, MapSample3D::Scalar {1.});
+        }
+        // The cofactor columns are (12,0,0), (-4,8,0), (0,0,6).
+        MapSample3D::Field const expected = mapped ? MapSample3D::Field {12., 12., 18.} : current;
+        for (int row = 0; row < grid.size(); ++row) {
+            EXPECT_NEAR(flux(row, 0), grid.active<1>(row) ? expected[row % 3] / 4. : 0., 1.e-12);
+            EXPECT_NEAR(sampled(row, 0), flux(row, 0), 1.e-12);
+        }
+        for (int row = 0; row < grid.space<0>().size(); ++row) {
+            EXPECT_NEAR(density(row, 0), (mapped ? 24. : 1.) / 8., 1.e-12);
+            EXPECT_NEAR(scalar(row, 0), row == 0 ? 1. : 0., 1.e-12);
+        }
+    }
+}
+
 TEST(OnelabIntegration, MappedDualEdgesIncludeTransverseVariation)
 {
     using namespace sil::exterior;

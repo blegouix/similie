@@ -13,51 +13,52 @@
 
 namespace sil::exterior {
 
-// Average line integrals over parallel, shifted dual grids. Each logical
-// segment uses the physical tangent of the map and the Gauss subinterval
-// assigned to that side. The same offsets in adjacent cells give continuous
-// paths across shared faces. On a Fourier line, project onto the resolved
-// spectrum and integrate on the staggered dual grid instead.
-template <class Point, class Action>
-KOKKOS_FUNCTION void for_each_dual_edge(Point const& point, Action const& action)
+// A primal K-cell indexes its complementary (3-K)-cell. Average over
+// shifted dual grids, projecting Fourier axes onto the staggered grid.
+// Pull back the physical form before integrating the logical intervals.
+template <int K, class Point, class Action>
+KOKKOS_FUNCTION void for_each_dual_cell(Point const& point, Action const& action)
 {
-    for (int axis = 0; axis < 3; ++axis) {
-        int count[3];
-        for (int d = 0; d < 3; ++d)
-            count[d] = point.line[d]->dual_count(axis != d);
-        for (int k = 0; k < count[2]; ++k)
-            for (int j = 0; j < count[1]; ++j)
-                for (int i = 0; i < count[0]; ++i) {
-                    int const face
-                            = point.grid
-                                      .template row<2>(axis, point.i + i, point.j + j, point.k + k);
-                    if (face < 0)
-                        continue;
-                    int const local[] = {i, j, k};
-                    double scale = point.reference_weight;
-                    for (int d = 0; d < 3; ++d)
-                        scale *= point.line[d]->dual_value(local[d], axis != d, point.lower[d]);
-                    MapSample3D::Field weight {};
-                    if (point.map) {
-                        for (int d = 0; d < 3; ++d)
-                            weight[d] = scale * point.map->tangent[axis][d];
-                    } else
-                        weight[axis] = scale;
-                    action(face, weight);
-                }
+    auto const space = point.grid.template space<K>();
+    for (int c = 0; c < space.components; ++c) {
+        typename StructuredFormWeights<K>::Field direction {};
+        if (point.map)
+            direction = point.map->template pullback_row<3 - K>(c);
+        else
+            direction[c] = 1.;
+        basis_function::for_each_dual_weight<3>(
+                point.line,
+                space.mask(c),
+                {point.i, point.j, point.k},
+                point.lower,
+                [&](auto const& index, auto const&, double weight) {
+                    int const row = space.row(c, index);
+                    if (row < 0)
+                        return;
+                    auto oriented = direction;
+                    for (double& value : oriented)
+                        value *= point.reference_weight * weight;
+                    action(row, oriented);
+                });
     }
 }
 
-// Compose dual-edge integration with the transpose incidence. Each
+template <class Point, class Action>
+KOKKOS_FUNCTION void for_each_dual_edge(Point const& point, Action const& action)
+{
+    for_each_dual_cell<2>(point, action);
+}
+
+// Compose dual integration with the transpose incidence. Each
 // signed contribution is visited separately, including shared edges.
-template <class Point, class Incidence, class Action>
+template <int K = 2, class Point, class Incidence, class Action>
 KOKKOS_FUNCTION void for_each_dual_boundary(
         Point const& point,
         Incidence const& incidence,
         Action const& action)
 {
-    for_each_dual_edge(point, [&](int face, auto const& weight) {
-        incidence.for_each(face, [&](int row, double sign) {
+    for_each_dual_cell<K>(point, [&](int cell, auto const& weight) {
+        incidence.for_each(cell, [&](int row, double sign) {
             auto oriented = weight;
             for (double& value : oriented)
                 value *= sign;
@@ -76,11 +77,11 @@ template <
         class Stencil,
         class Tangent,
         class Add>
-void assemble_face_hodge(
+void assemble_derivative_hodge(
         Exec const& exec,
         Rule const& rule,
         Incidence const& incidence,
-        Stencil stencil,
+        Stencil const& stencil,
         Tangent const& tangent,
         bool galerkin,
         bool upper_triangle,
@@ -100,7 +101,9 @@ void assemble_face_hodge(
                     typename Stencil::Field const& response) {
                 auto const point = rule.point(q);
                 if (!galerkin) {
-                    for_each_dual_boundary(point, incidence, [&](int row, auto const& test) {
+                    for_each_dual_boundary<
+                            Stencil::source_degree
+                            + 1>(point, incidence, [&](int row, auto const& test) {
                         if ((!DiagonalOnly || row == trial.row)
                             && (!upper_triangle || row <= trial.row))
                             add(row, trial.row, coefficient_pairing(test, response));
@@ -122,30 +125,47 @@ void assemble_face_hodge(
             budget);
 }
 
-template <class Output, class Point, class Field>
-KOKKOS_FUNCTION void reduce_dual_edges(Output const& output, Point const& point, Field const& value)
+template <bool DiagonalOnly, class... Args>
+void assemble_face_hodge(Args const&... args)
 {
-    for_each_dual_edge(point, [&](int face, Field const& weight) {
-        Kokkos::atomic_add(&output(face, 0), coefficient_pairing(weight, value));
+    assemble_derivative_hodge<DiagonalOnly>(args...);
+}
+
+template <int K, class Output, class Point, class Field>
+KOKKOS_FUNCTION void reduce_dual_form(Output const& output, Point const& point, Field const& value)
+{
+    for_each_dual_cell<K>(point, [&](int row, auto const& weight) {
+        Kokkos::atomic_add(&output(row, 0), coefficient_pairing(weight, value));
     });
 }
 
-// A constant Cartesian 2-form contributes one quarter of each
-// cross-section to the dual face surrounding a primal edge.
 template <class Output, class Point, class Field>
-void reduce_dual_faces(Output const& output, Point const& point, Field const& current)
+KOKKOS_FUNCTION void reduce_dual_edges(Output const& output, Point const& point, Field const& value)
 {
-    auto const flux = point.map ? point.map->template pullback<2>(current) : current;
-    for (int d = 0; d < 3; ++d) {
-        double const area = point.line[(d + 1) % 3]->width * point.line[(d + 2) % 3]->width;
-        for (int n = 0; n < 8; ++n) {
-            if (n & (1 << d))
-                continue;
-            int const edge = point.grid.template row<
-                    1>(d, point.i + (n & 1), point.j + ((n >> 1) & 1), point.k + (n >> 2));
-            if (edge >= 0)
-                output(edge, 0) += .25 * area * flux[d];
-        }
+    reduce_dual_form<2>(output, point, value);
+}
+
+// Single-cell shortcut for a constant Cartesian flux.
+template <class Output, class Point, class Field>
+void reduce_dual_faces(Output const& output, Point point, Field const& current)
+{
+    point.lower = {.5, .5, .5};
+    point.reference_weight = 1.;
+    reduce_dual_form<1>(output, point, current);
+}
+
+// A cellwise constant physical source needs only one sample when the
+// pullback is constant and each dual interval splits into two halves.
+template <class Output, class Rule, class Field>
+void reduce_cell_flux(Output const& output, Rule const& rule, int cell, Field const& value)
+{
+    int const begin = cell * rule.points_per_cell();
+    auto const point = rule.point(begin);
+    if (!point.map && !rule.global_capacity()) {
+        reduce_dual_faces(output, point, value);
+    } else {
+        for (int q = begin; q < begin + rule.points_per_cell(); ++q)
+            reduce_dual_form<1>(output, rule.point(q), value);
     }
 }
 

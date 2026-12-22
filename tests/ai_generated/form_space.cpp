@@ -441,6 +441,70 @@ TEST(FormSpace, BatchedFormResponses)
     }
 }
 
+template <int K>
+void check_derivative_hodge(FormQuadrature3D<Exec::memory_space> const& rule)
+{
+    using Stencil = QuadratureStencil<Exec::memory_space, StructuredFormWeights<K>>;
+    Exec const exec;
+    auto const grid = rule.grid();
+    int const size = grid.space<K - 1>().size();
+    Block x("input", size), dx("derivative", grid.space<K>().size()), direct("direct", size),
+            assembled("assembled", size);
+    Kokkos::View<double**> load("load", dx.size(), 1);
+    Kokkos::parallel_for(
+            "input",
+            Kokkos::RangePolicy<Exec>(exec, 0, size),
+            KOKKOS_LAMBDA(int row) { x(row) = Kokkos::sin(.39 * row); });
+    Incidence<K - 1, StructuredComplex3D> const incidence {grid};
+    incidence(exec, dx, x);
+    for (bool galerkin : {false, true}) {
+        Kokkos::deep_copy(exec, load, 0.);
+        Kokkos::deep_copy(exec, assembled, 0.);
+        Kokkos::parallel_for(
+                "direct reduction",
+                Kokkos::RangePolicy<Exec>(exec, 0, rule.size()),
+                KOKKOS_LAMBDA(int q) {
+                    auto const point = rule.point(q);
+                    StructuredFormReconstruction<K> const reconstruction;
+                    auto const value = reconstruction(point, dx);
+                    if (galerkin)
+                        sil::feec::integrate_test_form(reconstruction, load, point, value);
+                    else
+                        reduce_dual_form<K>(load, point, value);
+                });
+        incidence.adjoint(exec, direct, Kokkos::subview(load, Kokkos::ALL, 0));
+        assemble_derivative_hodge<false>(
+                exec,
+                rule,
+                sil::exterior::detail::BoundaryRows<K - 1, StructuredComplex3D> {grid},
+                Stencil {},
+                KOKKOS_LAMBDA(int) {
+                    constexpr int n = Stencil::components;
+                    std::array<double, n * n> identity {};
+                    for (int d = 0; d < n; ++d)
+                        identity[d * n + d] = 1.;
+                    return identity;
+                },
+                galerkin,
+                false,
+                KOKKOS_LAMBDA(int row, int col, double value) {
+                    Kokkos::atomic_add(&assembled(row), value * x(col));
+                });
+        auto const a = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), assembled);
+        auto const b = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), direct);
+        for (int row = 0; row < size; ++row)
+            EXPECT_NEAR(a(row), b(row), 1.e-10) << row;
+    }
+}
+
+TEST(FormSpace, AssembledDerivativeHodge)
+{
+    auto const x = axis(2, 1.);
+    FormQuadrature3D<Exec::memory_space> const rule(2, x, x, x);
+    check_derivative_hodge<1>(rule);
+    check_derivative_hodge<3>(rule);
+}
+
 TEST(FormSpace, PointwiseResponseUsesTrialColumns)
 {
     Form<std::array<double, 2>> const trial {2., -1.}, test {3., 4.};

@@ -218,31 +218,68 @@ public:
     }
 };
 
-// The mask selects edge factors in the oriented directions and nodal
-// factors transversely. Layout and identification of rows belong to the
-// complex. The innermost loop is the first coordinate in every dimension.
-template <int Dimension, class Lines, class Visit>
-KOKKOS_FUNCTION void for_each_form_weight(Lines const& lines, int mask, Visit const& visit)
+// Enumerate a tensor product with the first coordinate varying fastest.
+// Primal reconstruction and dual reduction have different line supports.
+template <int Dimension, class Factor, class Visit>
+KOKKOS_FUNCTION void for_each_tensor_weight(
+        std::array<int, Dimension> const& first,
+        std::array<int, Dimension> const& count,
+        Factor const& factor,
+        Visit const& visit)
 {
     std::array<int, Dimension> local {};
     for (;;) {
         std::array<int, Dimension> index {};
         double weight = 1.;
         for (int d = 0; d < Dimension; ++d) {
-            auto const& line = *lines[d];
-            index[d] = line.first + local[d];
-            weight *= line.value(local[d], mask & (1 << d));
+            index[d] = first[d] + local[d];
+            weight *= factor(d, local[d]);
         }
         visit(index, local, weight);
         int d = 0;
         for (; d < Dimension; ++d) {
-            if (++local[d] < lines[d]->count(mask & (1 << d)))
+            if (++local[d] < count[d])
                 break;
             local[d] = 0;
         }
         if (d == Dimension)
             break;
     }
+}
+
+// The mask selects edge factors in the oriented directions and nodal
+// factors transversely. Layout and identification of rows belong to the complex.
+template <int Dimension, class Lines, class Visit>
+KOKKOS_FUNCTION void for_each_form_weight(Lines const& lines, int mask, Visit const& visit)
+{
+    std::array<int, Dimension> first, count;
+    for (int d = 0; d < Dimension; ++d) {
+        first[d] = lines[d]->first;
+        count[d] = lines[d]->count(mask & (1 << d));
+    }
+    for_each_tensor_weight<Dimension>(
+            first,
+            count,
+            [&](int d, int i) { return lines[d]->value(i, mask & (1 << d)); },
+            visit);
+}
+
+template <int Dimension, class Lines, class Visit>
+KOKKOS_FUNCTION void for_each_dual_weight(
+        Lines const& lines,
+        int mask,
+        std::array<int, Dimension> const& cell,
+        std::array<double, Dimension> const& lower,
+        Visit const& visit)
+{
+    std::array<int, Dimension> count;
+    for (int d = 0; d < Dimension; ++d)
+        count[d] = lines[d]->dual_count(mask & (1 << d));
+    for_each_tensor_weight<Dimension>(
+            cell,
+            count,
+            [&](int d, int i) { return lines[d]->dual_value(i, mask & (1 << d), lower[d]); },
+            visit);
 }
 
 // Nonzero entries (face component, tensor channel, coefficient) of the
