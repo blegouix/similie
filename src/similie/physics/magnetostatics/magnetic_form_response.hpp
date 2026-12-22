@@ -48,11 +48,7 @@ private:
     [[nodiscard]] KOKKOS_FUNCTION sil::exterior::Form<std::array<double, 3>> dual(
             sil::exterior::Form<std::array<double, 3>> const& induction) const
     {
-        sil::exterior::Form<std::array<double, 3>> result {};
-        for (std::size_t row = 0; row < 3; ++row)
-            for (std::size_t column = 0; column < 3; ++column)
-                result[row] += m_star[3 * row + column] * induction[column];
-        return result;
+        return sil::exterior::apply_form_matrix(m_star, induction);
     }
 
     [[nodiscard]] KOKKOS_FUNCTION double norm_squared(
@@ -60,10 +56,7 @@ private:
             sil::exterior::Form<std::array<double, 3>> const& dual_induction) const
     {
         // B wedge star B = |B|_g^2 vol_g in signed complementary order.
-        double result = 0.0;
-        for (std::size_t component = 0; component < 3; ++component)
-            result += induction[component] * dual_induction[component];
-        return result / m_volume;
+        return sil::exterior::coefficient_pairing(induction, dual_induction) / m_volume;
     }
 
     template <class MemorySpace>

@@ -15,6 +15,7 @@
 #include <similie/misc/type_seq_conversion.hpp>
 
 #include "extrapolation_basis.hpp"
+#include "periodic_extrapolation_rule.hpp"
 #include "scalar_extrapolation_rules.hpp"
 
 namespace sil::tensor {
@@ -262,6 +263,74 @@ ExtrapolationRules(std::pair<LeftRule, RightRule>, OtherRulePairs...)
         -> ExtrapolationRules<std::pair<LeftRule, RightRule>, OtherRulePairs...>;
 
 namespace detail {
+
+// A transpose into the same field requires a linear combination of its
+// samples. Prescribed values and samples from another domain are excluded.
+template <class Rule>
+inline constexpr bool has_local_transpose = std::is_same_v<Rule, PeriodicExtrapolationRule>
+                                            || requires { requires Rule::STORED_SAMPLES_ONLY; };
+
+template <class... Pairs>
+inline constexpr bool has_local_transpose<ExtrapolationRules<Pairs...>>
+        = ((has_local_transpose<typename Pairs::first_type>
+            && has_local_transpose<typename Pairs::second_type>)
+           && ...);
+
+template <class Rule, bool Upper, class Expected>
+inline constexpr bool uniform_face_rule = std::is_same_v<Rule, Expected>;
+
+template <bool Upper, class Expected, class... Pairs>
+inline constexpr bool uniform_face_rule<ExtrapolationRules<Pairs...>, Upper, Expected>
+        = (std::is_same_v<
+                   std::conditional_t<
+                           Upper,
+                           typename Pairs::second_type,
+                           typename Pairs::first_type>,
+                   Expected>
+           && ...);
+
+// For a shift with all offsets nonnegative (Upper) or nonpositive, only
+// one side of each axis is sampled. A periodic shift is a permutation and
+// zero extension drops out-of-domain entries. Both transpose by gathering
+// the inverse shift alone. Other closures also scatter the exterior rows.
+template <class Rule, bool Upper>
+    requires has_local_transpose<Rule>
+struct ShiftTranspose
+{
+    static constexpr bool needs_scatter = !uniform_face_rule<Rule, Upper, PeriodicExtrapolationRule>
+                                          && !uniform_face_rule<Rule, Upper, ZeroExtrapolationRule>;
+
+    template <class Domain, class Element>
+    KOKKOS_FUNCTION static bool gather(Domain const& domain, Element& point)
+    {
+        if constexpr (uniform_face_rule<Rule, Upper, PeriodicExtrapolationRule>) {
+            point = periodic_element(domain, point);
+            return true;
+        } else
+            return misc::domain_contains(domain, point);
+    }
+
+    template <class Domain, class Element, class Add>
+    KOKKOS_FUNCTION static void scatter(
+            Rule const& rule,
+            Domain const& domain,
+            Element point,
+            Add const& add)
+    {
+        auto const basis = rule.value(domain, point);
+        ddc::device_for_each(basis.domain(), [&](auto entry) {
+            double const weight = basis.mem(entry);
+            if (weight == 0.)
+                return;
+            // Only periodic faces can reference an evaluated source here.
+            // They wrap the original point, including at a blended corner.
+            if (entry.template uid<ExtrapolationSource>() == 0)
+                add(typename Domain::discrete_element_type(entry), weight);
+            else
+                add(periodic_element(domain, point), weight);
+        });
+    }
+};
 
 template <class ExtrapolationRule, std::size_t... Dimension>
 KOKKOS_FUNCTION auto repeat_extrapolation_rule(

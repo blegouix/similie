@@ -7,7 +7,6 @@
 #include <cmath>
 #include <tuple>
 
-#include <similie/exterior/interior_product/staged_vertex_form_composition.hpp>
 #include <similie/exterior/laplacian/composed_laplacian.hpp>
 #include <similie/exterior/lie_derivative/lie_derivative.hpp>
 #include <similie/exterior/operator_representation.hpp>
@@ -64,7 +63,6 @@ class VorticityDEC
             Geometric<K, Tensor>,
             typename Geometric<K, Tensor>::staged_storage_type::template rebind<
                     Kokkos::DefaultExecutionSpace>>;
-    using OneCodifferential = Staged<1, VectorTensor>;
     using TwoCodifferential = Staged<2, TwoFormTensor>;
     using ThreeCodifferential = Staged<3, ThreeFormTensor>;
     using InverseMetric = sil::tensor::relabelize_indices_of_t<
@@ -74,16 +72,21 @@ class VorticityDEC
                     ddc::to_type_seq_t<typename MetricTensor::accessor_t::natural_domain_t>>>;
     using Product
             = sil::exterior::InteriorProduct<sil::tensor::Contravariant<CurlDirection>, TwoForm>;
-    using StagedInteriorProduct
-            = sil::exterior::StagedOperator<sil::exterior::VertexFormBilinearComposition<
-                    Product,
-                    Vector,
-                    TwoForm,
-                    Vector,
-                    SpatialDomain,
-                    Field::memory_space,
-                    InverseMetric>>;
-    std::unique_ptr<StagedInteriorProduct> m_interior_product;
+    using VertexReconstruction = sil::exterior::StagedVertexTransfer<
+            false,
+            SpatialDomain,
+            Field::memory_space,
+            sil::tensor::PeriodicExtrapolationRule,
+            Vector,
+            TwoForm>;
+    using VertexProjection = sil::exterior::StagedVertexTransfer<
+            true,
+            SpatialDomain,
+            Field::memory_space,
+            sil::tensor::PeriodicExtrapolationRule,
+            Vector>;
+    std::unique_ptr<VertexReconstruction> m_vertex_reconstruction;
+    std::unique_ptr<VertexProjection> m_vertex_projection;
     std::unique_ptr<sil::exterior::PeriodicHodge> m_projection_mass;
     std::unique_ptr<sil::exterior::PeriodicFormReconstruction> m_reconstruction;
     using Reduction = sil::exterior::QuadratureReduction<sil::exterior::PeriodicFormProjection>;
@@ -101,7 +104,6 @@ class VorticityDEC
     Field m_one, m_two, m_two_output, m_physical_one, m_physical_two, m_three, m_axial;
     std::unique_ptr<LaplacianOperator<sil::exterior::Cochain<TwoFormTensor>>> m_laplacian;
     std::unique_ptr<TwoCodifferential> m_codifferential;
-    std::unique_ptr<OneCodifferential> m_one_codifferential;
     std::unique_ptr<ThreeCodifferential> m_three_codifferential;
 
     template <class Index, class Storage>
@@ -165,13 +167,6 @@ public:
                 grid.codifferential_geometry(),
                 sil::tensor::PeriodicExtrapolationRule {},
                 grid.variation());
-        m_one_codifferential = std::make_unique<OneCodifferential>(
-                Kokkos::DefaultExecutionSpace(),
-                sil::exterior::Cochain(tensor<Vector>(m_one)),
-                grid.euclidean_metric(),
-                grid.codifferential_geometry(),
-                sil::tensor::PeriodicExtrapolationRule {},
-                grid.variation());
         if ((grid.configuration.feec || grid.mapped_hodge)
             && grid.configuration.fluid == Physics::Incompressible)
             m_three_codifferential = std::make_unique<ThreeCodifferential>(
@@ -203,14 +198,19 @@ public:
                 m_projection = std::make_unique<Reduction>(
                         sil::exterior::PeriodicFormProjection(*m_reconstruction, mass),
                         sil::exterior::GaussLegendreQuadrature<3, 2> {});
-        } else
-            m_interior_product = std::make_unique<StagedInteriorProduct>(
+        } else {
+            m_vertex_reconstruction = std::make_unique<VertexReconstruction>(
                     Kokkos::DefaultExecutionSpace(),
-                    sil::exterior::Cochain(tensor<Vector>(m_two_output)),
-                    sil::exterior::Cochain(tensor<Vector>(m_one)),
-                    sil::exterior::Cochain(tensor<TwoForm>(m_two)),
                     grid.geometry(),
-                    inverse_metric());
+                    sil::tensor::PeriodicExtrapolationRule {},
+                    sil::exterior::Cochain(tensor<Vector>(m_one)),
+                    sil::exterior::Cochain(tensor<TwoForm>(m_two)));
+            m_vertex_projection = std::make_unique<VertexProjection>(
+                    Kokkos::DefaultExecutionSpace(),
+                    grid.geometry(),
+                    sil::tensor::PeriodicExtrapolationRule {},
+                    sil::exterior::Form(tensor<Vector>(m_axial)));
+        }
         Kokkos::fence("vorticity_hodge_setup_complete");
     }
     void reduce_one_form(Field const& coefficients, Field const& cochain)
@@ -399,6 +399,16 @@ public:
                 });
         unpack(m_axial, output);
     }
+    static constexpr int dimension = 3;
+    template <int K>
+    std::size_t block_size() const
+    {
+        if constexpr (K < 0 || K > dimension)
+            return 0;
+        else
+            return m_grid.cells * FormIndex<K>::mem_size();
+    }
+
     // In coordinates scaled by cell measure, incidence is D/h and its
     // Euclidean transpose is h times the reference codifferential.
     // In mapped strong form the staged operator includes physical geometry.
@@ -419,7 +429,7 @@ public:
         auto const source = sil::exterior::Cochain(tensor<FormIndex<K + 1>>(input));
         auto const target = sil::exterior::Cochain(tensor<FormIndex<K>>(output));
         if constexpr (K == 0)
-            (*m_one_codifferential)(target, source);
+            m_grid.one_form_codifferential()(target, source);
         else if constexpr (K == 1)
             (*m_codifferential)(target, source);
         else
@@ -442,10 +452,7 @@ public:
     void pressure_load(Field const& force, Field const& output)
     {
         pack(force, m_one);
-        mass<1>(m_one);
-        (*m_one_codifferential)(
-                sil::exterior::Cochain(m_grid.scalar(output)),
-                sil::exterior::Cochain(tensor<Vector>(m_one)));
+        m_grid.one_form_load(m_one, output, 0);
     }
 
     void derivative_scalar(Field const& input, Field const& edges)
@@ -498,24 +505,42 @@ public:
         sil::exterior::Cochain const result(tensor<Vector>(m_two_output));
         sil::exterior::Cochain const u(tensor<Vector>(m_one));
         sil::exterior::Cochain const form(tensor<TwoForm>(m_two));
-        if (m_grid.mapped_hodge && m_grid.configuration.basis != "constant") {
-            m_grid.mapped_hodge->interior_product<
-                    Vector,
-                    TwoForm>(m_two_output.data(), m_one.data(), m_two.data());
-        } else if (m_projection) {
-            sil::exterior::OperatorActingOnCochainInPlaceOfForm<Product> {}.integrate(
-                    Kokkos::DefaultExecutionSpace(),
+        sil::exterior::OperatorActingOnCochainInPlaceOfForm<Product> const product;
+        Kokkos::DefaultExecutionSpace const exec;
+        std::tuple const inputs {u, form};
+        std::tuple const physical {
+                sil::exterior::Form(tensor<Vector>(m_physical_one)),
+                sil::exterior::Form(tensor<TwoForm>(m_physical_two))};
+        sil::exterior::Form const transformed(tensor<Vector>(m_axial));
+        if (m_vertex_reconstruction)
+            product(exec,
                     result,
-                    std::tuple {u, form},
-                    std::
-                            tuple {sil::exterior::Form(tensor<Vector>(m_physical_one)),
-                                   sil::exterior::Form(tensor<TwoForm>(m_physical_two))},
-                    sil::exterior::Form(tensor<Vector>(m_axial)),
+                    inputs,
+                    physical,
+                    transformed,
+                    *m_vertex_reconstruction,
+                    *m_vertex_projection,
+                    inverse_metric());
+        else if (m_projection)
+            product.integrate(
+                    exec,
+                    result,
+                    inputs,
+                    physical,
+                    transformed,
                     *m_reconstruction,
                     *m_projection,
                     inverse_metric());
-        } else
-            (*m_interior_product)(result, u, form);
+        else
+            product.integrate(
+                    exec,
+                    result,
+                    inputs,
+                    physical,
+                    transformed,
+                    *m_grid.mapped_hodge,
+                    *m_grid.mapped_hodge,
+                    inverse_metric());
         unpack(m_two_output, output);
     }
     void codifferential(Field const& two_cochain, Field const& one_cochain)
@@ -531,9 +556,7 @@ public:
     template <int K>
     void codifferential(Field const& input, Field const& output)
     {
-        mass<K>(input);
-        transpose<K - 1>(input, output);
-        inverse_mass<K - 1>(output);
+        sil::exterior::composed_codifferential<K>(*this, input, output);
     }
     void positive_laplacian(Field const& input, Field const& output)
     {
@@ -576,15 +599,7 @@ public:
     void negative_codifferential_one_form(Field const& one_cochain, Field const& output)
     {
         pack(one_cochain, m_one);
-        m_grid.mass<Vector>(m_one.data());
-        (*m_one_codifferential)(
-                sil::exterior::Cochain(m_grid.scalar(output)),
-                sil::exterior::Cochain(tensor<Vector>(m_one)));
-        m_grid.mass<Scalar>(output.data(), true);
-        Kokkos::parallel_for(
-                "physical_cochain_divergence",
-                m_grid.cells,
-                KOKKOS_LAMBDA(int i) { output(0, i) *= -1; });
+        m_grid.negative_codifferential(m_one, output, 0);
     }
 
     double closure_rms(Field const& two_cochain)

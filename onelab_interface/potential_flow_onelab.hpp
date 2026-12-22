@@ -478,22 +478,28 @@ inline Result run(
         return order == 3 ? geometry[i + (ni + 1) * j] : strip_point(i, j);
     };
     auto const [system, jump_rhs] = [&] {
-        if (order > 1 || inputs.formulation == sil::exterior::Formulation::FEEC)
-            return sil::exterior::assemble_strip_laplacian(
-                    spans,
-                    nodes_j,
-                    order,
-                    inputs.density,
-                    control,
-                    [&](int u, int v) { return index(cut_node_i + u, v); },
-                    [&](int row) -> std::optional<double> {
-                        if (boundary[row] == 10)
-                            return 0.;
-                        if (boundary[row] == 11)
-                            return inputs.velocity * inputs.box_size;
-                        return std::nullopt;
-                    },
-                    inputs.formulation);
+        if (order > 1 || inputs.formulation == sil::exterior::Formulation::FEEC) {
+            auto const assemble = [&](auto const& pairing) {
+                return sil::exterior::assemble_strip_laplacian(
+                        spans,
+                        nodes_j,
+                        order,
+                        inputs.density,
+                        control,
+                        [&](int u, int v) { return index(cut_node_i + u, v); },
+                        [&](int row) -> std::optional<double> {
+                            if (boundary[row] == 10)
+                                return 0.;
+                            if (boundary[row] == 11)
+                                return inputs.velocity * inputs.box_size;
+                            return std::nullopt;
+                        },
+                        pairing);
+            };
+            return inputs.formulation == sil::exterior::Formulation::FEEC
+                           ? assemble(sil::feec::TestGradientPairing {})
+                           : assemble(sil::exterior::DualFluxPairing {});
+        }
         auto const base_domains = bind_indexed_domains(1.0);
         solvers::AssembledLinearSystem const system
                 = sil::domain_decomposition::assemble_domain_decomposition_laplacian<GradientIndex>(

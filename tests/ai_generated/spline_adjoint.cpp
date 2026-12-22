@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 #include <similie/basis_function/greville.hpp>
-#include <similie/exterior/laplacian/cartesian_scalar_laplacian.hpp>
+#include <similie/feec/cartesian_scalar.hpp>
 
 namespace {
 namespace splines = sil::basis_function::splines;
@@ -279,11 +279,47 @@ void check_tensor_product()
             2,
             4>>(Exec(), mesh, spacing, gradient, coeff, destination);
     ddc::Chunk cached(c.domain(), Alloc {});
-    sil::feec::SplineGradientGram<Space> const gram(c.domain(), spacing);
+    auto const gram = sil::feec::spline_gradient_gram<Space>(c.domain(), spacing);
     gram(Exec(), coeff, cached.span_view());
     auto const reference = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), out.span_cview());
     auto const result = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), cached.span_cview());
     ddc::host_for_each(c.domain(), [&](auto i) { EXPECT_NEAR(reference(i), result(i), 1.e-11); });
+
+    // Independently integrate M c with the DDC evaluator and its adjoint.
+    // The Greville builder placed c in the admissible coefficient space.
+    ddc::parallel_fill(Exec(), destination, 0.);
+    ddc::parallel_for_each(
+            Exec(),
+            mesh.remove_last(ddc::DiscreteVector<MeshX, MeshY>(1, 1)),
+            KOKKOS_LAMBDA(Mesh::discrete_element_type cell) {
+                using Gauss = sil::exterior::GaussLegendreQuadrature<2, 4>;
+                for (std::size_t q = 0; q < Gauss::size; ++q) {
+                    Point const
+                            point(cell.uid<MeshX>() + Gauss::point(q)[0],
+                                  cell.uid<MeshY>() + Gauss::point(q)[1]);
+                    evaluator.adjoint(
+                            destination,
+                            point,
+                            Gauss::weight(q) * evaluator(point, coeff));
+                }
+            });
+    // A force normal to the admissible space must not change the solution.
+    // Use the left cubic trace at x=1/3, interpolated from x=0,1,2,3.
+    Kokkos::parallel_for(
+            "Greville constraint force",
+            1,
+            KOKKOS_LAMBDA(int) {
+                evaluator.adjoint(destination, Point(1. / 3., 2.5), 1.);
+                for (int i = 0; i < 4; ++i)
+                    evaluator.adjoint(
+                            destination,
+                            Point(double(i), 2.5),
+                            -bf::OpenBoundary::weight(i, 3, 1. / 3.));
+            });
+    gram.solve_mass(Exec(), destination);
+    auto const expected = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), coeff);
+    auto const recovered = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), out.span_cview());
+    ddc::host_for_each(c.domain(), [&](auto i) { EXPECT_NEAR(recovered(i), expected(i), 1.e-10); });
 }
 
 TEST(SplineAdjoint, TensorProduct)

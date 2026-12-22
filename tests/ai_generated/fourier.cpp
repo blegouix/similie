@@ -4,10 +4,12 @@
 
 #include <gtest/gtest.h>
 #include <similie/basis_function/periodic_filter.hpp>
-#include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
+#include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
 #include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
 #include <similie/exterior/reduction_and_reconstruction/mapped_vertex_derivative.hpp>
+#include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
 #include <similie/feec/mapped_periodic_hodge.hpp>
+#include <similie/feec/periodic_hodge.hpp>
 #include <similie/tensor/metric.hpp>
 #include <similie/tensor/tensor_indices/character.hpp>
 
@@ -233,6 +235,36 @@ TEST(PeriodicStencil, HalfCellTracesAndSkewVertexDerivative)
         }
 }
 
+// Closed-form integrals on unit cells independently check the generated
+// transfer rows. The half-step average is applied by the caller.
+TEST(PeriodicStencil, PolynomialTransferSymbols)
+{
+    using sil::exterior::PeriodicFormSymbol;
+    for (int n : {7, 8, 64})
+        for (int k = 0; k <= n / 2; ++k) {
+            double const angle = 2. * std::numbers::pi * k / n;
+            double const c = std::cos(angle);
+            auto const check =
+                    [&](Reconstruction method, double mean, double projection, double observation) {
+                        SCOPED_TRACE(
+                                ::testing::Message()
+                                << "basis " << int(method) << " mode " << k << " of " << n);
+                        auto const symbol = PeriodicFormSymbol::evaluate(method, angle);
+                        EXPECT_NEAR(symbol.mean, mean, 1.e-12);
+                        EXPECT_NEAR(symbol.vertex_projection, projection, 1.e-12);
+                        EXPECT_NEAR(symbol.vertex_observation, observation, 1.e-12);
+                    };
+            check(Reconstruction::Constant, 1., 1., 1.);
+            check(Reconstruction::Lagrange1, (3. + c) / 4., 1., 1.);
+            check(Reconstruction::Spline1, (3. + c) / 4., 1., 1.);
+            check(Reconstruction::Lagrange2, (11. + c) / 12., (7. - c) / 6., (5. - c) / 4.);
+            check(Reconstruction::Spline3,
+                  (230. + 152. * c + 2. * std::cos(2. * angle)) / (128. * (2. + c)),
+                  (5. + c) / (2. * (2. + c)),
+                  (11. + c) / (4. * (2. + c)));
+        }
+}
+
 TEST(PeriodicStencil, PolynomialHodgeAndTransfers)
 {
     for (int n : {7, 8, 64}) {
@@ -322,6 +354,27 @@ TEST(PeriodicStrong, DualCellAndMidpointSpectra)
             double const ratio = fourier[k].edge / fourier[k].nodal;
             EXPECT_NEAR(ratio, mass[k].edge / mass[k].nodal, 1.e-12);
             EXPECT_NEAR(4. * std::pow(std::sin(.5 * a), 2) * ratio, a * a, 1.e-12);
+        }
+    }
+}
+
+TEST(PeriodicFEEC, FourierPairingMatchesQuadrature)
+{
+    EXPECT_THROW(
+            sil::feec::periodic_mass_spectrum(1, Reconstruction::Fourier),
+            std::invalid_argument);
+    for (int n : {2, 7, 8, 32}) {
+        // Integrate trial and test forms independently with the mapped
+        // path's two samples per cell, including the real Nyquist modes.
+        auto const integrated
+                = sil::feec::periodic_mass_rows(n, Reconstruction::Fourier).spectrum(n);
+        auto const exact = sil::feec::periodic_mass_spectrum(n, Reconstruction::Fourier);
+        for (int k = 0; k < n; ++k) {
+            SCOPED_TRACE(::testing::Message() << "n=" << n << ", k=" << k);
+            EXPECT_NEAR(exact[k].nodal, integrated[k].nodal, 1.e-12);
+            EXPECT_NEAR(exact[k].edge, integrated[k].edge, 1.e-12);
+            double const angle = 2. * std::numbers::pi * std::min(k, n - k) / n;
+            EXPECT_NEAR(exact[k].laplacian(angle, .5), 4. * angle * angle, 1.e-12);
         }
     }
 }
@@ -449,6 +502,34 @@ void check_plane()
     using namespace sil::exterior;
     ddc::host_for_each(nodes.spectrum, [&](Basis::Mode k) {
         double const kx = nodes.angle(k, 0) / .25, ky = nodes.angle(k, 1) / .5;
+        // Check the physical factors before taking the Laplacian ratio.
+        // A common normalization error would cancel in that ratio.
+        for (int mask = 0; mask < 4; ++mask) {
+            auto component = nodes;
+            double dual = 1., measure = 1.;
+            for (int d = 0; d < 2; ++d) {
+                component.integrated[d] = mask & (1 << d);
+                double const factor = Kokkos::abs(component.edge_factor(k, d));
+                dual *= component.integrated[d] ? factor : 1. / factor;
+                measure *= component.spacing[d] * (component.nyquist(k, d) ? .5 : 1.);
+            }
+            EXPECT_NEAR(fourier_hodge(component, k), dual, 1.e-12);
+            EXPECT_NEAR(
+                    sil::feec::fourier_mass(component, k),
+                    measure * Kokkos::norm(component.correction(k)),
+                    1.e-11);
+        }
+        double gram = 0.;
+        for (int d = 0; d < nodes.dimension; ++d) {
+            auto edge = nodes;
+            edge.integrated[d] = true;
+            double const diff = 2. * std::sin(.5 * nodes.angle(k, d));
+            gram += diff * diff * sil::feec::fourier_mass(edge, k);
+        }
+        EXPECT_NEAR(
+                fourier_laplacian_symbol(nodes, k, Formulation::FEEC),
+                gram / sil::feec::fourier_mass(nodes, k),
+                1.e-11);
         for (auto formulation : {Formulation::StrongFormulation, Formulation::FEEC})
             EXPECT_NEAR(fourier_laplacian_symbol(nodes, k, formulation), kx * kx + ky * ky, 1.e-11);
     });
@@ -570,6 +651,60 @@ TEST(PeriodicHodge, MappedFluxConservation)
                 derivative({n, 1., method}, {delta, n, 1.}, volume);
         for (int axis = 0; axis < 3; ++axis)
             EXPECT_NEAR(integrated_derivative(derivative, volume, axis), 0., 1.e-11);
+    }
+}
+
+struct FaceDirection : sil::tensor::TensorNaturalIndex<Axis<0>, Axis<1>, Axis<2>>
+{
+};
+struct OtherFaceDirection : sil::tensor::TensorNaturalIndex<Axis<0>, Axis<1>, Axis<2>>
+{
+};
+
+TEST(PeriodicHodge, MappedPhysicalProjection)
+{
+    using Map = sil::exterior::PeriodicMapping;
+    using Face = sil::tensor::TensorAntisymmetricIndex<
+            sil::tensor::Covariant<FaceDirection>,
+            sil::tensor::Covariant<OtherFaceDirection>>;
+    using Mesh = ddc::DiscreteDomain<Grid<0>, Grid<1>, Grid<2>>;
+    constexpr int n = 4;
+    constexpr double h = .35;
+    Mesh const mesh(Mesh::discrete_element_type(0, 0, 0), Mesh::discrete_vector_type(n, n, n));
+    ddc::DiscreteDomain<Grid<0>, Grid<1>, Grid<2>, Face> const
+            faces(mesh, sil::tensor::TensorAccessor<Face>::domain());
+    ddc::Chunk u(faces, ddc::DeviceAllocator<double>()),
+            result(faces, ddc::DeviceAllocator<double>()),
+            scratch(faces, ddc::DeviceAllocator<double>());
+    ddc::Chunk host(faces, ddc::HostAllocator<double>());
+    int index = 0;
+    ddc::host_for_each(faces, [&](auto i) { host(i) = std::sin(.19 * ++index); });
+    ddc::parallel_deepcopy(u.span_view(), host.span_cview());
+    Map::Vertices delta("displacement", mesh.size());
+    auto warp = Kokkos::create_mirror(delta);
+    for (int i = 0; i < mesh.size(); ++i)
+        for (int d = 0; d < 3; ++d)
+            warp(i, d) = .02 * h * std::sin(.35 * i + d);
+    Kokkos::deep_copy(delta, warp);
+    sil::exterior::Cochain const input {sil::tensor::Tensor(u)},
+            output {sil::tensor::Tensor(result)};
+    sil::exterior::Form const physical {sil::tensor::Tensor(scratch)};
+    Exec const exec;
+    // Projection of the physical reconstruction is the identity on the
+    // represented space, even with non-unit spacing and a varying metric.
+    for (auto method :
+         {Reconstruction::Lagrange1, Reconstruction::Spline3, Reconstruction::Fourier}) {
+        SCOPED_TRACE(int(method));
+        auto const reference = sil::feec::periodic_feec_hodge(h, n, method);
+        sil::feec::MappedPeriodicHodge const gram({delta, n, h}, reference, method);
+        auto const prepared = gram.prepare(exec, 0, input);
+        gram(exec, output, [&](auto const& point) {
+            gram(exec, physical, prepared, point);
+            return physical;
+        });
+        auto const actual
+                = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), result.span_cview());
+        ddc::host_for_each(faces, [&](auto i) { EXPECT_NEAR(actual(i), host(i), 1.e-10); });
     }
 }
 

@@ -106,10 +106,10 @@ TEST(MixedHodge, ObliqueMetricAndComplementaryDegrees)
 {
     // x = 2 xi + eta, y = eta, z = zeta. det J = 2.
     sil::exterior::PeriodicMapping::Jacobian map {};
-    map.j[0][0] = 2.;
-    map.j[0][1] = map.j[1][1] = map.j[2][2] = 1.;
-    map.factor();
-    EXPECT_DOUBLE_EQ(map.volume, 2.);
+    map.tangent[0][0] = 2.;
+    map.tangent[1][0] = map.tangent[1][1] = map.tangent[2][2] = 1.;
+    map.finish();
+    EXPECT_DOUBLE_EQ(map.determinant, 2.);
     double one[] = {1., 2., 3.};
     map.star<1>(one);
     EXPECT_DOUBLE_EQ(one[0], -1.);
@@ -131,6 +131,45 @@ TEST(MixedHodge, ObliqueMetricAndComplementaryDegrees)
     EXPECT_DOUBLE_EQ(scalar, 2.);
     map.star<3>(&scalar);
     EXPECT_DOUBLE_EQ(scalar, 1.);
+}
+
+void check_periodic_seam()
+{
+    using Map = sil::exterior::PeriodicMapping;
+    Map::Vertices displacement("displacement", 64);
+    auto host = Kokkos::create_mirror(displacement);
+    for (int i = 0; i < 64; ++i) {
+        host(i, 0) = host(i, 1) = 0.;
+        host(i, 2) = (i / 16) * (i / 4 % 4) / 16.;
+    }
+    Kokkos::deep_copy(displacement, host);
+    Map const map {displacement, 4, .5};
+    Kokkos::View<Map::Jacobian*> samples("seam", 2);
+    Kokkos::parallel_for(
+            "sample periodic seam",
+            1,
+            KOKKOS_LAMBDA(int) {
+                Map::Point const point {.25, .5, .75};
+                samples(0) = map({3, 3, 3}, point);
+                samples(1) = map.jacobian(63, point);
+            });
+    auto const result = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), samples);
+    // Across the seam the interpolated vertical displacement is
+    // 9(1-u)(1-v)/16. Only the displacement wraps, not the base cell.
+    for (int i = 0; i < 2; ++i) {
+        auto const& sample = result(i);
+        EXPECT_DOUBLE_EQ(sample.position[0], .625);
+        EXPECT_DOUBLE_EQ(sample.position[1], .75);
+        EXPECT_DOUBLE_EQ(sample.position[2], .875 + 9. * .75 * .5 / 16.);
+        EXPECT_DOUBLE_EQ(sample.tangent[0][2], -9. * .5 / 8.);
+        EXPECT_DOUBLE_EQ(sample.tangent[1][2], -9. * .75 / 8.);
+        EXPECT_DOUBLE_EQ(sample.determinant, 1.);
+    }
+}
+
+TEST(MixedHodge, PeriodicDisplacementKeepsUnwrappedCoordinates)
+{
+    check_periodic_seam();
 }
 
 TEST(MixedHodge, WeakLaplacianEliminatesBothFluxes)

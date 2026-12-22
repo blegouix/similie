@@ -3,10 +3,10 @@
 // AI-GENERATED
 
 #include <gtest/gtest.h>
+#include <similie/exterior/quadrature/periodic_trapezoid.hpp>
 #include <similie/exterior/quadrature/quadrature.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_reconstructed_derivative.hpp>
 #include <similie/feec/cartesian_scalar.hpp>
-#include <similie/feec/quadratic_mass.hpp>
 
 namespace {
 struct X
@@ -18,6 +18,38 @@ struct Y
 struct Z
 {
 };
+
+template <class Cube, class Line>
+void check_tensor_product()
+{
+    static_assert(sil::exterior::QuadratureConcept<Cube>);
+    static_assert(Cube::size == Line::size * Line::size * Line::size);
+    double total = 0.;
+    std::size_t sample = 0;
+    for (std::size_t z = 0; z < Line::size; ++z)
+        for (std::size_t y = 0; y < Line::size; ++y)
+            for (std::size_t x = 0; x < Line::size; ++x, ++sample) {
+                std::array<double, 3> const point
+                        = {Line::point(x)[0], Line::point(y)[0], Line::point(z)[0]};
+                EXPECT_EQ(Cube::point(sample), point);
+                EXPECT_DOUBLE_EQ(
+                        Cube::weight(sample),
+                        Line::weight(x) * Line::weight(y) * Line::weight(z));
+                total += Cube::weight(sample);
+            }
+    EXPECT_NEAR(total, 1., 1.e-14);
+}
+
+TEST(Quadrature, TensorProductOrderingAndWeights)
+{
+    using namespace sil::exterior;
+    check_tensor_product<VertexQuadrature<3>, VertexQuadrature<1>>();
+    check_tensor_product<SimpsonQuadrature<3>, SimpsonQuadrature<1>>();
+    check_tensor_product<GaussLegendreQuadrature<3, 4>, GaussLegendreQuadrature<1, 4>>();
+    check_tensor_product<PeriodicTrapezoidQuadrature<3, 3>, PeriodicTrapezoidQuadrature<3>>();
+    static_assert(PeriodicTrapezoidQuadrature<3, 2>::point(8)[1] == 2. / 3.);
+    static_assert(VertexQuadrature<3>::weight(0) == 1. / 8.);
+}
 
 struct QuadratureChecks
 {
@@ -133,14 +165,88 @@ TEST(Quadrature, QuadraticScalarMass)
         host(node) = mx[node.uid<X>() - 2] * my[node.uid<Y>() - 1];
     });
     ddc::parallel_deepcopy(field.span_view(), host.span_cview());
-    sil::feec::QuadraticMassInverse<X, Exec::memory_space> const inverse_x(x);
-    sil::feec::QuadraticMassInverse<Y, Exec::memory_space> const inverse_y(y);
-    inverse_x(Exec(), field.span_view());
-    inverse_y(Exec(), field.span_view());
+    sil::feec::TensorProductGradientGram const
+            gram {sil::feec::reference_gram<Exec::memory_space>(
+                          sil::basis_function::Lagrange<2> {},
+                          x.size() - 1,
+                          .5,
+                          sil::feec::MassQuadrature::GaussLegendre),
+                  sil::feec::reference_gram<Exec::memory_space>(
+                          sil::basis_function::Lagrange<2> {},
+                          y.size() - 1,
+                          2.,
+                          sil::feec::MassQuadrature::GaussLegendre)};
+    gram.solve_mass(Exec(), field.span_view());
     ddc::parallel_deepcopy(host.span_view(), field.span_cview());
     ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
         EXPECT_NEAR(host(node), double(node.uid<X>() == 4 && node.uid<Y>() == 3), 1.e-13);
     });
+
+    // Apply the stiffness to the recovered unit vector. These are the
+    // exact third columns on the same unit cells, before metric scaling.
+    double const kx[] = {1. / 6., -4. / 3., 7. / 3., -4. / 3., 1. / 6.};
+    double const ky[] = {1. / 6., -4. / 3., 7. / 6. + 1., -1.};
+    ddc::Chunk load(mesh, ddc::DeviceAllocator<double>());
+    gram(Exec(), field.span_cview(), load.span_view());
+    ddc::parallel_deepcopy(host.span_view(), load.span_cview());
+    ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
+        int const i = node.uid<X>() - 2, j = node.uid<Y>() - 1;
+        EXPECT_NEAR(host(node), 4. * kx[i] * my[j] + .25 * mx[i] * ky[j], 1.e-13);
+    });
+}
+
+TEST(Quadrature, MixedLineGrams)
+{
+    using Exec = Kokkos::DefaultExecutionSpace;
+    using Space = Exec::memory_space;
+    using Rule = sil::feec::MassQuadrature;
+    ddc::DiscreteDomain<X, Y> const
+            mesh(ddc::DiscreteElement<X, Y>(3, 2), ddc::DiscreteVector<X, Y>(5, 4));
+    sil::feec::TensorProductGradientGram const
+            gram {sil::feec::reference_gram<
+                          Space>(sil::basis_function::Lagrange<2> {}, 4, 1., Rule::GaussLegendre),
+                  sil::feec::reference_gram<
+                          Space>(sil::basis_function::Constant {}, 3, 1., Rule::GaussLegendre)};
+    ddc::Chunk u(mesh, ddc::DeviceAllocator<double>()), load(mesh, ddc::DeviceAllocator<double>());
+    ddc::Chunk host(mesh, ddc::HostAllocator<double>());
+    // Unit slopes give only boundary fluxes, integrated with the mass
+    // of the other axis. The clipped constant supports have half weight.
+    double const wx[] = {1. / 3., 4. / 3., 2. / 3., 4. / 3., 1. / 3.};
+    double const wy[] = {.5, 1., 1., .5};
+    ddc::host_for_each(mesh, [&](auto node) {
+        host(node) = node.template uid<X>() + node.template uid<Y>();
+    });
+    ddc::parallel_deepcopy(u.span_view(), host.span_cview());
+    gram(Exec(), u.span_cview(), load.span_view());
+    ddc::parallel_deepcopy(host.span_view(), load.span_cview());
+    double const column[] = {-1. / 15., 2. / 15., 8. / 15., 2. / 15., -1. / 15.};
+    ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
+        int const i = node.uid<X>() - 3, j = node.uid<Y>() - 2;
+        EXPECT_NEAR(
+                host(node),
+                ((i == 4) - (i == 0)) * wy[j] + ((j == 3) - (j == 0)) * wx[i],
+                1.e-13);
+        host(node) = column[i] * wy[j];
+    });
+    ddc::parallel_deepcopy(load.span_view(), host.span_cview());
+    gram.solve_mass(Exec(), load.span_view());
+    ddc::parallel_deepcopy(host.span_view(), load.span_cview());
+    ddc::host_for_each(mesh, [&](ddc::DiscreteElement<X, Y> node) {
+        EXPECT_NEAR(host(node), double(node.uid<X>() == 5), 1.e-13);
+    });
+}
+
+TEST(Quadrature, InvalidBandedMass)
+{
+    using Inverse = sil::feec::BandedMassInverse<Kokkos::DefaultExecutionSpace::memory_space>;
+    Inverse::Matrix lower("mass", 3, 2), columns("constraints", 3, 2);
+    EXPECT_THROW((Inverse(lower)), std::invalid_argument);
+    for (int i = 0; i < 3; ++i) {
+        lower(i, 0) = 2.;
+        columns(i, 0) = i + 1.;
+        columns(i, 1) = 2. * columns(i, 0);
+    }
+    EXPECT_THROW((Inverse(lower, columns)), std::invalid_argument);
 }
 
 TEST(Quadrature, RejectsFoldedAndDegenerateReconstructionCells)

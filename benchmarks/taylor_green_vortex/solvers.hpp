@@ -175,9 +175,9 @@ public:
         : m_grid(grid)
     {
         if (grid.configuration.direct_feec() && active)
-            m_direct.emplace(forms, grid.cells, 0, 3 * grid.cells);
+            m_direct.emplace(forms);
         else if (grid.configuration.feec && active)
-            m_mixed.emplace(forms, grid.cells, 0, 3 * grid.cells);
+            m_mixed.emplace(forms);
         else if (active) {
             m_input = Field("scalar_poisson_input", 1, grid.cells);
             m_output = Field("scalar_poisson_output", 1, grid.cells);
@@ -355,9 +355,9 @@ public:
         , symmetric(grid.configuration.feec || !grid.mapped_hodge)
     {
         if (grid.configuration.direct_feec())
-            m_direct.emplace(dec, 3 * m_cells, 3 * m_cells, m_cells);
+            m_direct.emplace(dec);
         else if (grid.configuration.feec)
-            m_mixed.emplace(dec, 3 * m_cells, 3 * m_cells, m_cells);
+            m_mixed.emplace(dec);
         else {
             m_input = Field("poisson_input", 3, m_cells);
             m_output = Field("poisson_output", 3, m_cells);

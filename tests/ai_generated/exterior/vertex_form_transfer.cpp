@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // AI-GENERATED
 
+#include <type_traits>
+
 #include <gtest/gtest.h>
 #include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 
@@ -10,6 +12,15 @@
 namespace {
 using namespace local_staging_test;
 using FormTwo = sil::tensor::TensorAntisymmetricIndex<sil::tensor::Covariant<Other>, One>;
+
+using Projection = sil::exterior::VertexFormProjectionField<Field<PositionIndex>>;
+using Reconstruction = sil::exterior::VertexFormReconstructionField<Field<PositionIndex>>;
+using Edge = sil::exterior::Cochain<Field<One>>;
+using Velocity = sil::exterior::Form<Field<One>>;
+static_assert(std::is_invocable_v<Projection, Exec, Edge, Velocity>);
+static_assert(!std::is_invocable_v<Projection, Exec, Velocity, Edge>);
+static_assert(std::is_invocable_v<Reconstruction, Exec, Velocity, Edge>);
+static_assert(!std::is_invocable_v<Reconstruction, Exec, Edge, Velocity>);
 
 struct TransferChecks
 {
@@ -159,4 +170,35 @@ TEST(VertexFormTransfer, WarpedCellsPreserveStokesAndConstantOneForms)
     TransferChecks::check(true);
 }
 
+TEST(VertexFormTransfer, UnequalEdgesAtSharedVertex)
+{
+    // x = i^2 gives consecutive edges [1,4] and [4,9]. Each endpoint
+    // must use the length of the edge being integrated, including at x=4.
+    auto positions = allocate<PositionIndex>(halo());
+    auto values = allocate<One>(domain()), integrals = allocate<One>(domain()),
+         traces = allocate<One>(domain());
+    Field<PositionIndex> const position(positions);
+    auto coordinates = ddc::create_mirror_view(Kokkos::HostSpace(), positions.span_view());
+    ddc::host_for_each(halo(), [&](Domain::discrete_element_type i) {
+        double const x = i.uid<GridX>();
+        coordinates(i, ddc::DiscreteElement<PositionIndex>(0)) = x * x;
+        coordinates(i, ddc::DiscreteElement<PositionIndex>(1)) = i.uid<GridY>();
+        coordinates(i, ddc::DiscreteElement<PositionIndex>(2)) = i.uid<GridZ>();
+    });
+    ddc::parallel_deepcopy(positions.span_view(), coordinates);
+    // The x component of dx + dy + dz integrates to each edge length and both traces are 1.
+    ddc::parallel_fill(values.span_view(), 1.);
+    sil::exterior::Form const input {Field<One>(values)}, output {Field<One>(traces)};
+    sil::exterior::Cochain const edges {Field<One>(integrals)};
+    sil::exterior::VertexFormProjectionField {position}(Exec(), edges, input);
+    sil::exterior::VertexFormReconstructionField {position}(Exec(), output, edges);
+    auto const projected
+            = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), integrals.span_cview());
+    auto const reconstructed
+            = ddc::create_mirror_view_and_copy(Kokkos::HostSpace(), traces.span_cview());
+    ddc::DiscreteElement<One> const x(0);
+    EXPECT_DOUBLE_EQ(projected(Domain::discrete_element_type(1, 1, 1), x), 3.);
+    EXPECT_DOUBLE_EQ(projected(Domain::discrete_element_type(2, 1, 1), x), 5.);
+    EXPECT_NEAR(reconstructed(Domain::discrete_element_type(2, 1, 1), x), 1., 1.e-14);
+}
 } // namespace

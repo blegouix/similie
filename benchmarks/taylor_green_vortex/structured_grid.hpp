@@ -11,9 +11,7 @@
 #include <ddc/ddc.hpp>
 
 #include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
-#include <similie/exterior/discrete_hodge_star/periodic_strong_hodge.hpp>
 #include <similie/exterior/exterior.hpp>
-#include <similie/exterior/interior_product/staged_vertex_form_composition.hpp>
 #include <similie/exterior/reduction_and_reconstruction/periodic_form_transfer.hpp>
 #include <similie/exterior/reduction_and_reconstruction/vertex_form_transfer.hpp>
 #include <similie/feec/mapped_periodic_hodge.hpp>
@@ -81,9 +79,13 @@ class StructuredGrid
             typename TwoFormTensor::non_indices_domain_t::discrete_element_type,
             sil::exterior::CellComplex::Primal,
             Coefficients>>;
-    using Observation = sil::exterior::detail::
-            VertexTransferFactors<Vector, SpatialDomain, Field::memory_space>;
-    Observation m_observation;
+    using Observation = sil::exterior::StagedVertexTransfer<
+            false,
+            SpatialDomain,
+            Field::memory_space,
+            sil::tensor::PeriodicExtrapolationRule,
+            Vector>;
+    std::unique_ptr<Observation> m_observation;
     SpatialDomain m_domain;
     SpatialDomain m_geometry_domain;
     Field m_position, m_logical, m_metric, m_oneform, m_pointwise, m_twoform, m_face_pointwise,
@@ -160,15 +162,27 @@ public:
     void negative_reduced_codifferential(Field const& output, int component)
     {
         reduce_one_form();
-        negative_codifferential(output, component);
+        negative_codifferential(m_oneform, output, component);
     }
-    void negative_codifferential(Field const& output, int component, bool dual = false)
+    VectorCodifferential const& one_form_codifferential() const
+    {
+        return *m_codifferential;
+    }
+    void one_form_load(Field const& work, Field const& output, int component, bool dual = false)
     {
         if (!dual)
-            mass<Vector>(m_oneform.data());
+            mass<Vector>(work.data());
         (*m_codifferential)(
                 sil::exterior::Cochain(scalar(output, component)),
-                sil::exterior::Cochain(vector(m_oneform)));
+                sil::exterior::Cochain(vector(work)));
+    }
+    void negative_codifferential(
+            Field const& work,
+            Field const& output,
+            int component,
+            bool dual = false)
+    {
+        one_form_load(work, output, component, dual);
         mass<Scalar>(output.data() + component * cells, true);
         Kokkos::parallel_for(
                 "codifferential_to_divergence",
@@ -253,10 +267,11 @@ public:
         if (!(minimum > 0.) || !std::isfinite(total_volume))
             throw std::invalid_argument("Mesh requires positive scalar integration weights");
         if (configuration.feec)
-            m_observation = Observation::build<false>(
+            m_observation = std::make_unique<Observation>(
                     Kokkos::DefaultExecutionSpace(),
-                    sil::exterior::Cochain(vector(m_oneform)),
-                    position());
+                    position(),
+                    sil::tensor::PeriodicExtrapolationRule {},
+                    sil::exterior::Cochain(vector(m_oneform)));
     }
 
     void transpose_scalar_pairing(double* data) const
@@ -275,7 +290,7 @@ public:
     {
         // Observation converts line integrals to physical velocity (1/h).
         // The inverse of the normalized one-form Gram needs h^2 here.
-        m_observation.adjoint(Kokkos::DefaultExecutionSpace(), output, input, volume, h * h);
+        m_observation->adjoint(Kokkos::DefaultExecutionSpace(), output, input, volume, h * h);
         transfer.transfer<Vector>(output, false, true);
         if (solve_mass)
             mass<Vector>(output.data_handle(), true);
@@ -791,7 +806,7 @@ public:
                     sil::exterior::Cochain(vector(m_oneform)),
                     sil::exterior::Form(vector(m_pointwise)),
                     false);
-            negative_codifferential(output, out_component, true);
+            negative_codifferential(m_oneform, output, out_component, true);
         } else {
             sil::exterior::VertexFormProjectionField const
                     project(position(), sil::tensor::PeriodicExtrapolationRule {});
@@ -799,7 +814,7 @@ public:
                     sil::exterior::Cochain(vector(m_oneform)),
                     sil::exterior::Form(vector(m_pointwise)));
             transfer.transfer<Vector>(vector(m_oneform), true, true);
-            negative_codifferential(output, out_component);
+            negative_codifferential(m_oneform, output, out_component);
         }
     }
     void negative_reduced_codifferential(Field const& velocity, Field const& output)
@@ -822,7 +837,7 @@ public:
                     sil::exterior::Cochain(vector(m_oneform)),
                     sil::exterior::Cochain(scalar(input, component)),
                     sil::tensor::PeriodicExtrapolationRule {});
-            negative_codifferential(output, out_component);
+            negative_codifferential(m_oneform, output, out_component);
             return;
         }
         if (fused_laplacian())
@@ -878,7 +893,7 @@ public:
                 sil::exterior::Cochain(rotation));
         if (!mapped_hodge)
             transfer.transfer<TwoForm>(reconstructed, false, true);
-        negative_codifferential(divergence, 0);
+        negative_codifferential(m_oneform, divergence, 0);
         ddc::DiscreteDomain<GridX, GridY, GridZ, sil::tensor::Covariant<VolumeDirection>> const
                 axial_domain(
                         m_domain,

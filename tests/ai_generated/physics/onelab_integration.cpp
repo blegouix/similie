@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // AI-GENERATED
 
+#include <algorithm>
+#include <array>
+
 #include <gtest/gtest.h>
 
 #include "magnetostatics_onelab.hpp"
@@ -391,6 +394,44 @@ TEST(OnelabIntegration, MultigridPreconditionerControlRoundTrip)
             similie::solvers::PreconditionerType::Multigrid);
 }
 
+TEST(OnelabIntegration, LumpedGradientTranspose)
+{
+    using namespace sil::exterior;
+    using Host = Kokkos::HostSpace;
+    using Line = Kokkos::View<double*, Host>;
+    StructuredComplex3D const grid {5, 4, 6, GridTopology3D::Open};
+    std::array<Line, 3> const coords {Line("x", grid.nx), Line("y", grid.ny), Line("z", grid.nz)};
+    for (int d = 0; d < 3; ++d)
+        for (int i = 0; i < coords[d].extent_int(0); ++i)
+            coords[d](i) = (d + 1.) * i + (i == 0 ? -.25 : 0.);
+    for (int degree : {1, 2, 3}) {
+        LumpedHodge3D const mass(degree, coords[0], coords[1], coords[2]);
+        LumpedGradientTranspose<Host> rows;
+        rows.build(grid, mass, coords);
+        Line weighted("weighted edges", grid.size()), expected("load", grid.space<0>().size());
+        for (int edge = 0; edge < grid.size(); ++edge) {
+            if (!grid.active<1>(edge))
+                continue;
+            int const n = edge / 3;
+            weighted(edge) = std::sin(.23 * edge)
+                             * mass.mass<1>(
+                                     edge % 3,
+                                     {n % grid.nx, n / grid.nx % grid.ny, n / (grid.nx * grid.ny)},
+                                     coords);
+        }
+        Kokkos::DefaultHostExecutionSpace const exec;
+        Incidence<0, StructuredComplex3D> {grid}.adjoint(exec, expected, weighted);
+        exec.fence();
+        for (int n = 0; n < rows.size(); ++n) {
+            double result = 0.;
+            rows.for_each(n, [&](int edge, double weight) {
+                result += weight * std::sin(.23 * edge);
+            });
+            EXPECT_NEAR(result, expected(n), 1.e-12);
+        }
+    }
+}
+
 TEST(OnelabIntegration, LumpedHodgePreservesIntegratedConstants)
 {
     for (int degree : {1, 2, 3}) {
@@ -400,7 +441,9 @@ TEST(OnelabIntegration, LumpedHodgePreservesIntegratedConstants)
                 x(i) = i;
             return x;
         };
-        sil::exterior::LumpedHodge3D const hodge(degree, line(9), line(8), line(7));
+        std::array const coordinates {line(9), line(8), line(7)};
+        sil::exterior::LumpedHodge3D const
+                hodge(degree, coordinates[0], coordinates[1], coordinates[2]);
         double volume = 0.;
         for (int i = 0; i < 9; ++i)
             for (int j = 0; j < 8; ++j)
@@ -408,8 +451,17 @@ TEST(OnelabIntegration, LumpedHodgePreservesIntegratedConstants)
                     double const weight = hodge.volume(i, j, k);
                     EXPECT_GT(weight, 0.);
                     EXPECT_NEAR(weight, hodge.face(1, i, j, k) * hodge.edge(1, i, j, k), 1.e-14);
-                    volume += weight * (i == 0 || i == 8 ? .5 : 1.) * (j == 0 || j == 7 ? .5 : 1.)
-                              * (k == 0 || k == 6 ? .5 : 1.);
+                    double const vx = i == 0 || i == 8 ? .5 : 1.;
+                    double const vy = j == 0 || j == 7 ? .5 : 1.;
+                    double const vz = k == 0 || k == 6 ? .5 : 1.;
+                    double const mass = hodge.mass<0>(0, {i, j, k}, coordinates);
+                    EXPECT_NEAR(mass, weight * vx * vy * vz, 1.e-14);
+                    if (i < 8)
+                        EXPECT_NEAR(
+                                hodge.mass<1>(0, {i, j, k}, coordinates),
+                                hodge.edge(0, i, j, k) * vy * vz,
+                                1.e-14);
+                    volume += mass;
                 }
         EXPECT_NEAR(volume, 8. * 7. * 6., 1.e-10);
     }
@@ -644,6 +696,19 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
             for (int i = 0; i < size; ++i)
                 penalty += g(i, 0) * gradient(i, 0);
             EXPECT_GT(penalty, 0.);
+            // A pure gradient isolates the gauge action in the tangent.
+            auto const gauged_matrix = gauged.assemble(state);
+            auto const gauged_diagonal = gauged.assemble_diagonal(state);
+            std::vector<double> gauge_product(size), diagonal(size);
+            for (auto const& e : gauged_matrix.nonzeros) {
+                gauge_product[e.row] += e.value * gradient(e.column, 0);
+                if (e.column == e.row)
+                    diagonal[e.row] += e.value;
+            }
+            for (int i = 0; i < size; ++i)
+                EXPECT_NEAR(gauge_product[i], g(i, 0), 1.e-10);
+            for (auto const& e : gauged_diagonal.nonzeros)
+                EXPECT_NEAR(diagonal[e.row], e.value, 1.e-10);
         }
 }
 
@@ -660,6 +725,47 @@ TEST(OnelabIntegration, GeometricDualEdgeIntegrals)
     for (int axis = 0; axis < 3; ++axis) {
         EXPECT_NEAR(h(edges.grid().row<2>(axis, 1, 1, 1), 0), 2. * (axis + 1), 1.e-13);
         EXPECT_NEAR(h(edges.grid().row<2>(axis, 0, 0, 0), 0), .5 * (axis + 1), 1.e-13);
+    }
+}
+
+TEST(OnelabIntegration, DualFluxAndVolumeIntegrals)
+{
+    using namespace sil::exterior;
+    using Host = Kokkos::HostSpace;
+    Kokkos::View<double*, Host> x("x", 2);
+    x(1) = 1.;
+    MappedCell3D cell {};
+    for (int n = 0; n < 8; ++n) {
+        double const u = n & 1, v = (n >> 1) & 1, w = n >> 2;
+        cell.vertices[n] = {2. * u, u + 3. * v, 4. * w};
+    }
+    for (bool mapped : {false, true}) {
+        std::vector<MappedCell3D> geometry;
+        if (mapped)
+            geometry.push_back(cell);
+        FormQuadrature3D<Host> const rule(2, x, x, x, {}, geometry);
+        auto const grid = rule.grid();
+        Kokkos::View<double**, Host> flux("flux", grid.size(), 1),
+                sampled("sampled", grid.size(), 1), density("density", grid.space<0>().size(), 1),
+                scalar("scalar", grid.space<3>().size(), 1);
+        MapSample3D::Field const current {1., 2., 3.};
+        reduce_cell_flux(flux, rule, 0, current);
+        for (int q = 0; q < rule.size(); ++q) {
+            auto const point = rule.point(q);
+            reduce_dual_form<1>(sampled, point, current);
+            reduce_dual_form<0>(density, point, MapSample3D::Scalar {1.});
+            reduce_dual_form<3>(scalar, point, MapSample3D::Scalar {1.});
+        }
+        // The cofactor columns are (12,0,0), (-4,8,0), (0,0,6).
+        MapSample3D::Field const expected = mapped ? MapSample3D::Field {12., 12., 18.} : current;
+        for (int row = 0; row < grid.size(); ++row) {
+            EXPECT_NEAR(flux(row, 0), grid.active<1>(row) ? expected[row % 3] / 4. : 0., 1.e-12);
+            EXPECT_NEAR(sampled(row, 0), flux(row, 0), 1.e-12);
+        }
+        for (int row = 0; row < grid.space<0>().size(); ++row) {
+            EXPECT_NEAR(density(row, 0), (mapped ? 24. : 1.) / 8., 1.e-12);
+            EXPECT_NEAR(scalar(row, 0), row == 0 ? 1. : 0., 1.e-12);
+        }
     }
 }
 
@@ -717,6 +823,106 @@ TEST(OnelabIntegration, FormQuadratureUsesDegreeOrExplicitPointCount)
                 std::invalid_argument);
 }
 
+void check_staged_curl(sil::exterior::FormQuadrature3D<Kokkos::HostSpace> const& rule)
+{
+    using namespace sil::exterior;
+    using Stencil = QuadratureStencil<Kokkos::HostSpace, StructuredFormWeights<2>>;
+    auto const incidence = magnetostatics::detail::magnetostatics_local::potential_coboundary<
+            Kokkos::HostSpace>(rule.grid(), false);
+    Kokkos::DefaultHostExecutionSpace const exec;
+    Kokkos::View<double**, Kokkos::HostSpace> edges("edges", rule.grid().size(), 1);
+    for (int i = 0; i < rule.grid().size(); ++i)
+        edges(i, 0) = std::sin(.23 * i);
+    auto const faces = incidence(exec, edges);
+    Stencil stencil;
+    stencil.build(rule, incidence);
+    int visited = 0;
+    stencil.for_each_batch(rule, incidence, [&](Stencil const& batch, int begin, int length) {
+        exec.fence();
+        ASSERT_EQ(batch.capacity(), rule.column_capacity());
+        for (int q = begin; q < begin + length; ++q) {
+            auto const expected = StructuredFormReconstruction<2> {}(rule.point(q), faces);
+            MapSample3D::Field actual {};
+            batch.for_each(q, rule, incidence, [&](Stencil::Entry const& entry) {
+                for (int d = 0; d < 3; ++d)
+                    actual[d] += entry.weight[d] * edges(entry.row, 0);
+            });
+            for (int d = 0; d < 3; ++d)
+                EXPECT_NEAR(actual[d], expected[d], 1.e-11) << q;
+            ++visited;
+        }
+    });
+    EXPECT_EQ(visited, rule.size());
+}
+
+TEST(OnelabIntegration, FormQuadratureLayoutsAgree)
+{
+    using namespace sil::exterior;
+    using Coordinates = Kokkos::View<double*, Kokkos::HostSpace>;
+    using Method = sil::basis_function::Reconstruction;
+    std::array<Coordinates, 3> axes;
+    for (int d = 0; d < 3; ++d) {
+        axes[d] = Coordinates("coordinates", d + 3);
+        for (int i = 0; i < d + 3; ++i)
+            axes[d](i) = d == 1 ? i * (1. + .1 * i) : i;
+    }
+    sil::basis_function::TensorProductBasis<3> const basis(
+            {Method::Lagrange2, Method::Lagrange1, Method::Spline3});
+    GaussLegendreQuadrature<1, 2> const rule;
+    FormQuadrature<3, Kokkos::HostSpace> const general(basis, axes, {}, rule, rule, rule);
+    FormQuadrature3D<Kokkos::HostSpace> const
+            structured(basis, axes[0], axes[1], axes[2], {}, {}, GridTopology3D::Open, 2);
+    ASSERT_EQ(general.size(), 2 * 3 * 4 * 8);
+    ASSERT_EQ(structured.size(), general.size());
+    EXPECT_EQ(EdgeStencilLayout(structured).size(), 3 * 5 * 3 * 7);
+    EXPECT_EQ(structured.column_capacity(), 2 * 2 * 4 + 3 * 1 * 4 + 3 * 2 * 3);
+    check_staged_curl(structured);
+    for (int q = 0; q < general.size(); ++q) {
+        auto const point = general.point(q);
+        auto const& [i, j, k] = point.cell;
+        // Generic order is (a,i,b,j,c,k), fastest first. The mapped
+        // material arrays use (a,b,c,i,j,k).
+        int const sample = q % 2 + 2 * ((q / 4) % 2 + 2 * ((q / 24) % 2));
+        int const row = sample + 8 * (i + 2 * (j + 3 * k));
+        auto const mapped = structured.point(row);
+        EXPECT_EQ(point.line[0]->degree, 2);
+        EXPECT_EQ(point.line[1]->degree, 1);
+        EXPECT_EQ(point.line[2]->degree, 3);
+        EXPECT_EQ(mapped.i, i);
+        EXPECT_EQ(mapped.j, j);
+        EXPECT_EQ(mapped.k, k);
+        EXPECT_EQ(structured.reference_point(row), point.coordinates);
+        EXPECT_NEAR(mapped.weight(), point.weight(), 1.e-14);
+        for (int d = 0; d < 3; ++d) {
+            EXPECT_EQ(mapped.line[d]->first, point.line[d]->first);
+            EXPECT_EQ(mapped.line[d]->nodal, point.line[d]->nodal);
+            EXPECT_EQ(mapped.line[d]->edge, point.line[d]->edge);
+        }
+    }
+}
+
+TEST(OnelabIntegration, RejectsOverflowingFormQuadrature)
+{
+    Kokkos::View<double*, Kokkos::HostSpace> x("coordinates", 326);
+    for (int i = 0; i < x.extent_int(0); ++i)
+        x(i) = i;
+    // 325^3 cells times 4^3 points cannot be indexed by a signed int.
+    EXPECT_THROW(
+            sil::exterior::FormQuadrature3D<Kokkos::HostSpace>(3, x, x, x),
+            std::invalid_argument);
+}
+
+struct PrescribedFlux
+{
+    using Field = sil::exterior::MapSample3D::Field;
+    Kokkos::View<double*, Kokkos::HostSpace> values;
+
+    KOKKOS_FUNCTION Field operator()(int q, Field const&, Field const&) const
+    {
+        return {values(q), values(q), values(q)};
+    }
+};
+
 TEST(OnelabIntegration, TensorProductDualFourierProjection)
 {
     using namespace sil::exterior;
@@ -731,13 +937,46 @@ TEST(OnelabIntegration, TensorProductDualFourierProjection)
     FormQuadrature3D<Kokkos::HostSpace> const
             rule(mixed, x, x, x, {}, {}, GridTopology3D::Open, 0, {true, true, false});
     Kokkos::View<double**, Kokkos::HostSpace> dual("dual", rule.grid().size(), 1);
+    EdgeStencilLayout const layout(rule);
+    EXPECT_EQ(layout.size(), 3 * n * n * 5);
+    for (int row = 0; row < rule.grid().size(); ++row) {
+        EXPECT_EQ(layout.column(row, layout.slot(row, row)), row);
+        if (!rule.grid().active<1>(row))
+            continue;
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j) {
+                int const col = rule.grid().row<1>(row % 3, i, j, row / (3 * (n + 1) * (n + 1)));
+                EXPECT_EQ(layout.column(row, layout.slot(row, col)), col);
+            }
+    }
+    PrescribedFlux const flux {Kokkos::View<double*, Kokkos::HostSpace>("flux", rule.size())};
     for (int q = 0; q < rule.size(); ++q) {
         auto const point = rule.point(q);
         auto const xi = rule.reference_point(q);
         double const value
                 = std::cos(omega * (point.i + xi[0])) * std::cos(omega * (point.j + xi[1]));
+        flux.values(q) = value;
         reduce_dual_edges(dual, point, MapSample3D::Field {value, value, value});
     }
+    Kokkos::DefaultHostExecutionSpace const exec;
+    Kokkos::View<double**, Kokkos::HostSpace> const zero("zero", rule.grid().size(), 1);
+    auto const factored = factored_face_hodge(exec, rule, zero, {}, flux, false);
+    exec.fence();
+    for (int row = 0; row < rule.grid().size(); ++row)
+        EXPECT_NEAR(factored(row, 0), dual(row, 0), 1.e-12) << row;
+    auto const incidence = magnetostatics::detail::magnetostatics_local::potential_coboundary<
+            Kokkos::HostSpace>(rule.grid(), false);
+    auto const load = Kokkos::create_mirror(dual);
+    incidence.adjoint(exec, load, dual);
+    exec.fence();
+    std::vector<double> composed(rule.grid().size());
+    for (int q = 0; q < rule.size(); ++q)
+        for_each_dual_boundary(rule.point(q), incidence, [&](int row, auto const& weight) {
+            for (double coefficient : weight)
+                composed[row] += coefficient * flux.values(q);
+        });
+    for (int row = 0; row < rule.grid().size(); ++row)
+        EXPECT_NEAR(composed[row], load(row, 0), 1.e-12);
     for (int j = 0; j < n; ++j)
         for (int i = 0; i < n; ++i) {
             double const average = 2. * std::sin(.5 * omega) / omega;
@@ -756,15 +995,91 @@ TEST(OnelabIntegration, TensorProductDualFourierProjection)
 
 struct FaceResponse
 {
+    bool identity = false;
     using Field = sil::exterior::MapSample3D::Field;
 
     KOKKOS_FUNCTION Field operator()(int q, Field const& b0, Field b) const
     {
+        if (identity)
+            return b;
         for (int a = 0; a < 3; ++a)
             b[a] *= 1. + b0[(a + 1) % 3] * b0[(a + 1) % 3] + .1 * Kokkos::cos(double(q));
         return b;
     }
 };
+
+struct ReversedCoboundary : magnetostatics::detail::magnetostatics_local::PotentialCoboundary3D
+{
+    template <class... Args>
+    KOKKOS_FUNCTION static auto value(Args const&... args)
+    {
+        auto stencil = magnetostatics::detail::magnetostatics_local::PotentialCoboundary3D::value(
+                args...);
+        stencil *= -1.;
+        return stencil;
+    }
+};
+
+TEST(OnelabIntegration, ImplicitAndStagedFaceIncidence)
+{
+    using namespace sil::exterior;
+    using Exec = Kokkos::DefaultExecutionSpace;
+    using Block = Kokkos::View<double**, Exec::memory_space>;
+    Exec const exec;
+    for (StructuredComplex3D const grid :
+         {StructuredComplex3D {4, 3, 6, GridTopology3D::Open},
+          StructuredComplex3D {4, 3, 6, GridTopology3D::Open, {true, false, true}},
+          StructuredComplex3D {4, 3, 6, GridTopology3D::Cylindrical}}) {
+        using magnetostatics::detail::magnetostatics_local::potential_coboundary;
+        for (bool gauge : {false, true}) {
+            auto const standard = potential_coboundary<Kokkos::HostSpace>(grid, gauge);
+            auto const reversed
+                    = potential_coboundary<Kokkos::HostSpace, ReversedCoboundary>(grid, gauge);
+            for (int face = 0; face < grid.size(); ++face) {
+                auto const columns = [face](auto const& rows, int orientation) {
+                    std::array<int, 4> entries {};
+                    int i = 0;
+                    rows.for_each(face, [&](int edge, double sign) {
+                        entries[i++] = orientation * int(sign) * (edge + 1);
+                    });
+                    std::sort(entries.begin(), entries.end());
+                    return entries;
+                };
+                EXPECT_EQ(columns(standard, 1), columns(reversed, -1)) << face;
+            }
+        }
+        Incidence<1, StructuredComplex3D> const incidence {grid};
+        auto const cached = potential_coboundary<Exec::memory_space>(grid, false);
+        Block input("edges", grid.size(), 1), load("face load", grid.size(), 1),
+                faces("faces", grid.size(), 1), dual("dual", grid.size(), 1),
+                accumulated("accumulated", grid.size(), 1);
+        auto u = Kokkos::create_mirror_view(input), v = Kokkos::create_mirror_view(load);
+        for (int i = 0; i < grid.size(); ++i) {
+            u(i, 0) = std::sin(.37 * i);
+            v(i, 0) = std::cos(.17 * i);
+        }
+        Kokkos::deep_copy(exec, input, u);
+        Kokkos::deep_copy(exec, load, v);
+        Kokkos::deep_copy(exec, dual, 2.);
+        Kokkos::deep_copy(exec, accumulated, 2.);
+        auto const column = [](Block const& data) { return Kokkos::subview(data, Kokkos::ALL, 0); };
+        incidence(exec, column(faces), column(input));
+        incidence.adjoint(exec, column(dual), column(load));
+        auto const staged = cached(exec, input);
+        cached.adjoint(exec, accumulated, load);
+        auto const host = [](Block const& data) {
+            return Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), data);
+        };
+        auto const a = host(faces), b = host(staged), c = host(dual), d = host(accumulated);
+        double pairing = 0.;
+        for (int i = 0; i < grid.size(); ++i) {
+            EXPECT_NEAR(a(i, 0), b(i, 0), 1.e-13);
+            EXPECT_NEAR(c(i, 0) + 2., d(i, 0), 1.e-13);
+            pairing += a(i, 0) * v(i, 0) - u(i, 0) * c(i, 0);
+        }
+        EXPECT_NEAR(pairing, 0., 1.e-12);
+    }
+}
 
 TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
 {
@@ -814,6 +1129,40 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
                               - potential(i, j, k);
     using Method = sil::basis_function::Reconstruction;
     using Basis = sil::basis_function::TensorProductBasis<3>;
+    // A global axial factor selects batched assembly. Local angular
+    // supports far from the seam still meet the same edge on the axis.
+    for (Method angular : {Method::Lagrange1, Method::Spline3}) {
+        Quadrature const
+                rule(Basis({Method::Lagrange1, Method::Fourier, angular}),
+                     r,
+                     y,
+                     theta,
+                     {},
+                     geometry,
+                     GridTopology3D::Cylindrical,
+                     2,
+                     {false, true, false});
+        auto const incidence = magnetostatics::detail::magnetostatics_local::potential_coboundary<
+                Kokkos::HostSpace>(rule.grid(), false);
+        using Weights = StructuredFormWeights<2>;
+        ASSERT_GT(rule.global_capacity(), 0);
+        check_staged_curl(rule);
+        std::vector<int> columns(rule.global_capacity());
+        for (int q = 0; q < rule.size(); q += rule.points_per_cell()) {
+            auto const point = rule.point(q);
+            std::fill(columns.begin(), columns.end(), -1);
+            Weights::for_each_weight(point, [&](int face, auto const&) {
+                incidence.for_each(face, [&](int col, double) {
+                    int const slot = Weights::column_slot(point, col);
+                    ASSERT_GE(slot, 0);
+                    ASSERT_LT(slot, rule.global_capacity());
+                    if (columns[slot] < 0)
+                        columns[slot] = col;
+                    EXPECT_EQ(columns[slot], col);
+                });
+            });
+        }
+    }
     Basis const mixed({Method::Lagrange2, Method::Spline3, Method::Fourier});
     EXPECT_THROW(Quadrature(mixed, r, y, theta), std::invalid_argument);
     theta(2) += .1;
@@ -833,11 +1182,41 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
                 Kokkos::HostSpace>(basis.grid(), false);
         Kokkos::DefaultHostExecutionSpace const exec;
         auto const exact = d(exec, gradient), axial = d(exec, azimuth);
+        // F = (0,y,0) has unit divergence. Its axial flux through a
+        // triangular sector on the first ring is y times the sector area.
+        auto const grid = basis.grid();
+        Kokkos::View<double**, Kokkos::HostSpace> scalar("constant", grid.space<0>().size(), 1),
+                density("divergence", grid.space<3>().size(), 1);
+        Kokkos::View<double*, Kokkos::HostSpace> field("axial flux", grid.space<2>().size());
+        Kokkos::deep_copy(scalar, 1.);
+        for (int k = 0; k < nt; ++k)
+            for (int j = 0; j < ny; ++j)
+                field(grid.row<2>(1, 0, j, k)) = j * .5 * std::sin(2 * std::numbers::pi / nt);
+        Incidence<2, StructuredComplex3D> {
+                grid}(exec, Kokkos::subview(density, Kokkos::ALL, 0), field);
+        exec.fence();
         // Compare both reductions with direct pointwise integration, including
         // angular variation on the collapsed axis and a nonzero tangent state.
         Kokkos::View<double**, Kokkos::HostSpace> const trial("trial", basis.grid().size(), 1);
         for (int row = 0; row < basis.grid().size(); ++row)
             trial(row, 0) = std::sin(.37 * row);
+        // The factorized inductor kernel must give the same Gram load as
+        // physical reconstruction followed by the weighted adjoint.
+        sil::feec::GalerkinComplex const complex(exec, basis);
+        Kokkos::View<double*, Kokkos::HostSpace> coefficients("faces", grid.size()),
+                gram("face Gram", grid.size());
+        Kokkos::deep_copy(coefficients, Kokkos::subview(trial, Kokkos::ALL, 0));
+        complex.mass<2>(coefficients, gram);
+        auto const factored = factored_face_hodge(
+                exec,
+                basis,
+                trial,
+                {},
+                FaceResponse {.identity = true},
+                true);
+        exec.fence();
+        for (int row = 0; row < grid.size(); ++row)
+            EXPECT_NEAR(gram(row), factored(row, 0), 1.e-11) << row;
         for (bool galerkin : {false, true}) {
             FaceResponse const response {};
             auto const actual = factored_face_hodge(exec, basis, trial, axial, response, galerkin);
@@ -871,8 +1250,11 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
                 pairing += point.weight() * f[a] * reconstructed[a];
             // The fan has a constant physical curl. On non-affine
             // hexahedra the lowest-order flux is exact in integral form.
-            if (point.i == 0)
+            EXPECT_NEAR(StructuredFormReconstruction<0> {}(point, scalar)[0], 1., 1.e-12);
+            if (point.i == 0) {
                 EXPECT_NEAR(Faces {}(point, axial)[1], 1., 1.e-12);
+                EXPECT_NEAR(StructuredFormReconstruction<3> {}(point, density)[0], 1., 1.e-12);
+            }
             if (basis.global(2)) {
                 auto const& line = *point.line[2];
                 double value = 0., gradient_value = 0., edge_value = 0.;

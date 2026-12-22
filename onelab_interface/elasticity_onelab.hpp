@@ -460,46 +460,47 @@ public:
         if (order == 3)
             geometry = sil::basis_function::control_net(nx, ny, position, {int(nx - 1)});
         using sil::basis_function::Span;
-        for (int j = 0; j < ny - 1; ++j) {
-            auto const sy = Span::support(j, ny - 1, order);
-            if (m_galerkin && j && sy.first == Span::support(j - 1, ny - 1, order).first)
-                continue;
-            for (int i = 0; i < nx - 1; ++i) {
-                auto const sx = Span::support(i, nx - 1, order);
-                if (m_galerkin && i && sx.first == Span::support(i - 1, nx - 1, order).first)
-                    continue;
-                sil::exterior::PatchGradient const patch {sx, sy};
-                auto const index = [&](int a) { return patch.i(a) + nx * patch.j(a); };
-                auto const control = [&](int u, int v) {
-                    return order == 3 ? geometry[u + nx * v] : position(u, v);
-                };
-                auto const add = [&](auto const& gradients,
-                                     int b,
-                                     auto const& normal,
-                                     double weight) {
-                    for (int a = 0; a < patch.count(); ++a)
-                        for (int component = 0; component < 2; ++component) {
-                            auto const [dx, dy] = gradients[a];
-                            auto const stress = linear_elasticity_stress(
-                                    equations,
-                                    physics::elasticity::DisplacementToStrain::from_gradient(
-                                            component == 0 ? dx : 0.,
-                                            component == 1 ? dy : 0.,
-                                            component == 0 ? dy : 0.,
-                                            component == 1 ? dx : 0.));
-                            auto const [tx, ty] = normal;
-                            rows[2 * index(b)][2 * index(a) + component]
-                                    += weight * (tx * stress.xx + ty * stress.xy);
-                            rows[2 * index(b) + 1][2 * index(a) + component]
-                                    += weight * (tx * stress.xy + ty * stress.yy);
-                        }
-                };
-                if (m_galerkin)
-                    sil::feec::integrate_test_gradient(patch, control, add);
-                else
-                    sil::exterior::integrate_dual_flux(patch, i, j, control, add);
-            }
-        }
+        auto const assemble = [&](auto const& pairing) {
+            sil::exterior::for_each_gradient_patch(
+                    nx - 1,
+                    ny - 1,
+                    [&](int i) { return Span::support(i, nx - 1, order); },
+                    [&](int j) { return Span::support(j, ny - 1, order); },
+                    pairing,
+                    [&](sil::exterior::PatchGradient const& patch, auto const& integrate) {
+                        auto const index = [&](int a) { return patch.i(a) + nx * patch.j(a); };
+                        auto const control = [&](int u, int v) {
+                            return order == 3 ? geometry[u + nx * v] : position(u, v);
+                        };
+                        auto const add = [&](auto const& gradients,
+                                             int b,
+                                             auto const& normal,
+                                             double weight) {
+                            for (int a = 0; a < patch.count(); ++a)
+                                for (int component = 0; component < 2; ++component) {
+                                    auto const [dx, dy] = gradients[a];
+                                    auto const stress = linear_elasticity_stress(
+                                            equations,
+                                            physics::elasticity::DisplacementToStrain::
+                                                    from_gradient(
+                                                            component == 0 ? dx : 0.,
+                                                            component == 1 ? dy : 0.,
+                                                            component == 0 ? dy : 0.,
+                                                            component == 1 ? dx : 0.));
+                                    auto const [tx, ty] = normal;
+                                    rows[2 * index(b)][2 * index(a) + component]
+                                            += weight * (tx * stress.xx + ty * stress.xy);
+                                    rows[2 * index(b) + 1][2 * index(a) + component]
+                                            += weight * (tx * stress.xy + ty * stress.yy);
+                                }
+                        };
+                        integrate(control, add);
+                    });
+        };
+        if (m_galerkin)
+            assemble(sil::feec::TestGradientPairing {});
+        else
+            assemble(sil::exterior::DualFluxPairing {});
         auto columns_host = Kokkos::create_mirror_view(m_columns);
         auto coefficients_host = Kokkos::create_mirror_view(m_coefficients);
         auto counts_host = Kokkos::create_mirror_view(m_counts);

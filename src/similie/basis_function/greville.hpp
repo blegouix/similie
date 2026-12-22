@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <stdexcept>
+
 #include "open_boundary.hpp"
 #include "splines.hpp"
 
@@ -17,6 +19,39 @@ struct GrevilleGrid : ddc::NonUniformPointSampling<Axis>
 {
 };
 
+// Enforce the same one-sided interpolation as the builder on control
+// coefficients. Each column represents one homogeneous boundary constraint.
+template <class Basis, class Boundary = OpenBoundary, class Matrix>
+void greville_constraints(ddc::DiscreteDomain<Basis> const& domain, Matrix const& columns)
+{
+    static_assert(Basis::degree() == 3);
+    int const n = domain.size();
+    if (columns.extent_int(0) != n || columns.extent_int(1) != 2)
+        throw std::invalid_argument("Invalid Greville constraint dimensions");
+    if (n < 6)
+        throw std::invalid_argument("Cubic Greville closure needs four samples");
+
+    auto const& basis = ddc::discrete_space<Basis>();
+    for (int side = 0; side < 2; ++side) {
+        // The two extra Greville values must match the one-sided
+        // interpolants of the first and last four physical samples.
+        auto add = [&](double t, double weight) {
+            std::array<double, 4> values;
+            int const first
+                    = basis.eval_basis(
+                                   Kokkos::mdspan<double, Kokkos::extents<std::size_t, 4>>(
+                                           values.data()),
+                                   ddc::Coordinate<typename Basis::continuous_dimension_type>(
+                                           side ? n - 3 - t : t))
+                              .uid();
+            for (int j = 0; j < 4; ++j)
+                columns(first + j, side) += weight * values[j];
+        };
+        add(1. / 3., 1.);
+        for (int j = 0; j < 4; ++j)
+            add(j, -Boundary::weight(j, 3, 1. / 3.));
+    }
+}
 namespace detail {
 template <bool Transpose, class Boundary, class Exec, class Samples, class Input>
 void transfer_greville(Exec const& exec, Samples const& samples, Input const& input)

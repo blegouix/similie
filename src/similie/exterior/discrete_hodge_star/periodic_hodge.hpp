@@ -5,16 +5,106 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <numbers>
 #include <span>
+#include <stdexcept>
+#include <vector>
 
+#include <similie/basis_function/fourier.hpp>
 #include <similie/basis_function/periodic_filter.hpp>
 #include <similie/basis_function/periodic_stencil.hpp>
+#include <similie/exterior/formulation.hpp>
 
-#include "periodic_hodge_symbol.hpp"
+#include "quadrature_hodge.hpp"
 
 namespace sil::exterior {
+
+struct PeriodicHodgeSymbol
+{
+    double nodal, edge;
+
+    // Normalized line factors. The strong star integrates a mode over
+    // the dual interval. The Gram pairs two reconstructed modes, and a
+    // real Nyquist sine or cosine has half the mean square.
+    KOKKOS_FUNCTION static PeriodicHodgeSymbol fourier(
+            double angle,
+            bool nyquist,
+            Formulation formulation)
+    {
+        double const mean = basis_function::fourier_cell_mean(angle);
+        if (formulation == Formulation::FEEC) {
+            double const norm = nyquist ? .5 : 1.;
+            return {norm, norm / (mean * mean)};
+        }
+        return {mean, 1. / mean};
+    }
+
+    // Only the longitudinal factor survives in M0^-1 D^T M1 D.
+    KOKKOS_FUNCTION double laplacian(double angle, double spacing) const
+    {
+        double const difference = 2. * Kokkos::sin(.5 * angle) / spacing;
+        return difference * difference * edge / nodal;
+    }
+};
+
+// Restore physical units for a single component on a flat tensor grid.
+template <class... Grid>
+KOKKOS_FUNCTION double fourier_hodge(
+        basis_function::FourierBasis<Grid...> const& basis,
+        typename basis_function::FourierBasis<Grid...>::Mode const& k,
+        Formulation formulation = Formulation::StrongFormulation)
+{
+    double scale = 1.;
+    for (int d = 0; d < basis.dimension; ++d) {
+        PeriodicHodgeSymbol const line
+                = PeriodicHodgeSymbol::fourier(basis.angle(k, d), basis.nyquist(k, d), formulation);
+        scale *= basis.integrated[d] ? line.edge / basis.spacing[d] : line.nodal * basis.spacing[d];
+    }
+    return scale;
+}
+
+template <class Evaluate>
+std::vector<PeriodicHodgeSymbol> periodic_line_spectrum(int cells, Evaluate const& evaluate)
+{
+    if (cells < 2)
+        throw std::invalid_argument("Invalid periodic line size");
+    std::vector<PeriodicHodgeSymbol> result(cells);
+    for (int k = 0; k <= cells / 2; ++k) {
+        result[k] = evaluate(std::numbers::pi * (2. * k / cells), 2 * k == cells);
+        if (k)
+            result[cells - k] = result[k];
+    }
+    return result;
+}
+
+// Each row groups opposite offsets. Both degrees use the same change
+// of coordinates from controls to cochains, by the commuting derivative.
+struct PeriodicHodgeRows
+{
+    std::vector<double> nodal, edge, collocation;
+
+    PeriodicHodgeSymbol symbol(double angle) const
+    {
+        auto evaluate = [angle](std::vector<double> const& row) {
+            double result = 0.;
+            for (std::size_t j = 0; j < row.size(); ++j)
+                result += row[j] * std::cos(j * angle);
+            return result;
+        };
+        double const scale = evaluate(collocation);
+        PeriodicHodgeSymbol const result {evaluate(nodal) / scale, evaluate(edge) / scale};
+        if (!(scale > 0. && result.nodal > 0. && result.edge > 0.))
+            throw std::invalid_argument("Invalid periodic Hodge factors");
+        return result;
+    }
+
+    std::vector<PeriodicHodgeSymbol> spectrum(int cells) const
+    {
+        return periodic_line_spectrum(cells, [this](double angle, bool) { return symbol(angle); });
+    }
+};
 
 /** Tensor-product Hodge factors on a uniform periodic cube.
  * The normalized factors G_k multiply the geometric stars. Consequently
@@ -77,8 +167,7 @@ public:
         for (int i = 0; i < n; ++i) {
             double const angle = std::numbers::pi * (2. * std::min(i, n - i) / n);
             mass(i) = spectrum[i];
-            double const difference = 2. * std::sin(angle / 2.) / h;
-            lap(i) = difference * difference * mass(i).edge / mass(i).nodal;
+            lap(i) = mass(i).laplacian(angle, h);
         }
         Kokkos::deep_copy(m_mass, mass);
         Kokkos::deep_copy(m_laplacian, lap);
@@ -204,4 +293,96 @@ public:
                 });
     }
 };
+
+namespace detail {
+// Stage the translation-invariant line action by applying the same
+// reconstruction and reduction as on a mapped grid to unit cochains.
+// A reference ring wider than twice the support avoids aliasing local
+// weights, even when the target grid has an odd number of cells.
+struct PeriodicLine
+{
+    using Rule = FormQuadrature<1, Kokkos::HostSpace>;
+    basis_function::TensorProductBasis<1> basis;
+    std::array<Kokkos::View<double*, Kokkos::HostSpace>, 1> coordinates;
+
+    explicit PeriodicLine(basis_function::Reconstruction method, int cells)
+        : basis(std::array {method})
+    {
+        int const n = method == basis_function::Reconstruction::Fourier ? cells
+                                                                        : 2 * (basis.radius() + 1);
+        coordinates[0] = Kokkos::View<double*, Kokkos::HostSpace>("unit line", n + 1);
+        for (int i = 0; i <= n; ++i)
+            coordinates[0](i) = i;
+    }
+
+    template <QuadratureConcept LineRule>
+    Rule volume(LineRule const& rule) const
+    {
+        return Rule(basis, coordinates, {true}, rule);
+    }
+
+    template <int K, class Reduction>
+    std::vector<double> response(Rule const& rule, Reduction const& reduce) const
+    {
+        auto const space = rule.grid().template space<K>();
+        TensorProductReconstruction const evaluator(space);
+        int const n = space.size();
+        Kokkos::View<double*, Kokkos::HostSpace> load("line response", n);
+        int const origins = basis_function::periodic_origins(basis.axes[0]);
+        std::vector<double> row(n / 2 + 1);
+        for (int p = 0; p < origins; ++p) {
+            Kokkos::deep_copy(load, 0.);
+            for (int q = 0; q < rule.size(); ++q) {
+                auto const point = rule.point(q);
+                auto const value
+                        = evaluator(point, [p] KOKKOS_FUNCTION(int i) { return double(i == p); });
+                reduce(evaluator, load, point, value);
+            }
+            for (int i = 0; i < n; ++i)
+                row[std::min(i, n - i)] += load((i + p) % n) / origins;
+        }
+        while (row.size() > 1 && row.back() == 0.)
+            row.pop_back();
+        return row;
+    }
+    template <int K>
+    std::vector<double> dual() const
+    {
+        auto const rule
+                = Rule::dual(basis, coordinates, {true}, K, GaussLegendreQuadrature<1, 2> {});
+        return response<K>(rule, DualCellReduction {rule.grid().template space<K>(), 0});
+    }
+};
+} // namespace detail
+
+inline PeriodicHodgeRows periodic_strong_rows(basis_function::Reconstruction method)
+{
+    if (method == basis_function::Reconstruction::Fourier)
+        throw std::invalid_argument("Fourier uses mode weights");
+    detail::PeriodicLine const line(method, 0);
+    return {line.dual<0>(), line.dual<1>(), basis_function::periodic_collocation(method)};
+}
+
+inline std::vector<PeriodicHodgeSymbol> periodic_strong_spectrum(
+        int cells,
+        basis_function::Reconstruction method)
+{
+    if (method != basis_function::Reconstruction::Fourier)
+        return periodic_strong_rows(method).spectrum(cells);
+    return periodic_line_spectrum(cells, [](double angle, bool nyquist) {
+        return PeriodicHodgeSymbol::fourier(angle, nyquist, Formulation::StrongFormulation);
+    });
+}
+
+inline PeriodicHodge periodic_strong_hodge(
+        double h,
+        int cells,
+        basis_function::Reconstruction method)
+{
+    if (method == basis_function::Reconstruction::Constant)
+        return {};
+    if (method == basis_function::Reconstruction::Fourier)
+        return PeriodicHodge(h, periodic_strong_spectrum(cells, method));
+    return PeriodicHodge(h, cells, periodic_strong_rows(method));
+}
 } // namespace sil::exterior

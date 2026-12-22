@@ -7,9 +7,8 @@
 #include <functional>
 #include <utility>
 
-#include <similie/exterior/discrete_hodge_star/fourier_hodge.hpp>
+#include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
 #include <similie/exterior/formulation.hpp>
-#include <similie/feec/fourier_mass.hpp>
 
 namespace sil::exterior {
 
@@ -24,16 +23,12 @@ KOKKOS_FUNCTION double fourier_laplacian_symbol(
 {
     double result = 0.;
     for (int d = 0; d < nodes.dimension; ++d) {
-        auto edge = nodes;
-        edge.integrated[d] = true;
-        double const difference = 2. * Kokkos::sin(.5 * nodes.angle(k, d));
-        double const hodge = formulation == Formulation::FEEC ? feec::fourier_mass(edge, k)
-                                                              : fourier_hodge(edge, k);
-        result += difference * difference * hodge;
+        double const angle = nodes.angle(k, d);
+        PeriodicHodgeSymbol const line
+                = PeriodicHodgeSymbol::fourier(angle, nodes.nyquist(k, d), formulation);
+        result += line.laplacian(angle, nodes.spacing[d]);
     }
-    return result
-           / (formulation == Formulation::FEEC ? feec::fourier_mass(nodes, k)
-                                               : fourier_hodge(nodes, k));
+    return result;
 }
 
 template <class Edge, class Exec, class Input, class Output, class Gradient, class... Grid>

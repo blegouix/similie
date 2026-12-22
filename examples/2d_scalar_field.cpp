@@ -21,6 +21,7 @@
 #include <similie/basis_function/greville.hpp>
 #include <similie/exterior/laplacian/cartesian_scalar_laplacian.hpp>
 #include <similie/exterior/laplacian/fourier_scalar_laplacian.hpp>
+#include <similie/feec/cartesian_scalar.hpp>
 #include <similie/physics/scalar_field/scalar_field_with_power_coupling.hpp>
 #include <similie/similie.hpp>
 
@@ -637,6 +638,39 @@ int main(int argc, char** argv)
                               auto const& coefficients,
                               auto const& evaluation_coefficients,
                               auto const& samples) {
+        auto const fields = sil::exterior::CartesianScalarFields {
+                half_step_potential,
+                minus_spatial_moments_div,
+                potential_grad,
+                spatial_moments,
+                reconstructed_spatial_moments};
+        auto const prepare = [&](auto action) {
+            return sil::exterior::make_cartesian_scalar_laplacian<AlphaLow, DummyIndex, Local>(
+                    Exec(),
+                    mesh_xy,
+                    spacing,
+                    std::move(builder),
+                    evaluator,
+                    std::move(storage),
+                    coefficients,
+                    evaluation_coefficients,
+                    samples,
+                    fields,
+                    std::move(action),
+                    selected_formulation == sil::exterior::Formulation::StrongFormulation);
+        };
+        if (selected_formulation == sil::exterior::Formulation::FEEC)
+            return prepare(
+                    sil::feec::make_weak_scalar_action<DummyIndex>(
+                            Exec(),
+                            mesh_xy,
+                            spacing,
+                            evaluator,
+                            evaluation_coefficients,
+                            fields,
+                            mass_quadrature == "simpson"
+                                    ? sil::feec::MassQuadrature::Simpson
+                                    : sil::feec::MassQuadrature::GaussLegendre));
         // Codifferential
         auto codifferential
                 = sil::exterior::make_staged_codifferential<MetricIndex, AlphaLow, AlphaLow>(
@@ -646,27 +680,14 @@ int main(int argc, char** argv)
                         position,
                         sil::tensor::ConstantScalarExtrapolationRule {});
 
-        return sil::exterior::make_cartesian_scalar_laplacian<AlphaLow, DummyIndex, Local>(
-                Exec(),
-                mesh_xy,
-                spacing,
-                std::move(builder),
-                evaluator,
-                std::move(storage),
-                coefficients,
-                evaluation_coefficients,
-                samples,
-                sil::exterior::CartesianScalarFields {
-                        half_step_potential,
-                        minus_spatial_moments_div,
-                        potential_grad,
-                        spatial_moments,
-                        reconstructed_spatial_moments},
-                codifferential,
-                selected_formulation,
-                order == "2",
-                mass_quadrature == "simpson" ? sil::feec::MassQuadrature::Simpson
-                                             : sil::feec::MassQuadrature::GaussLegendre);
+        return prepare(
+                sil::exterior::make_strong_scalar_action<AlphaLow, Local>(
+                        Exec(),
+                        mesh_xy,
+                        evaluator,
+                        evaluation_coefficients,
+                        fields,
+                        codifferential));
     };
     std::move_only_function<void(bool)> laplacian;
     if (fourier) {

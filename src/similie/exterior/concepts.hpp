@@ -180,6 +180,15 @@ concept StagingStorageConcept = requires(
     { storage.apply(exec, output, input) } -> std::same_as<Output>;
 };
 
+// Whole-field linear maps can use global transforms or linear solves.
+// The adjoint here uses Euclidean coefficient pairings on both spaces.
+template <class Operator, class Exec, class Output, class Input = Output>
+concept LinearFieldOperatorConcept
+        = requires(Operator const& op, Exec const& exec, Output const& output, Input const& input) {
+              { op(exec, output, input) } -> std::same_as<void>;
+              { op.adjoint(exec, input, output) } -> std::same_as<void>;
+          };
+
 // Explicit arity contracts. The historical concepts above describe linear maps.
 template <class Operator, class Output, class Input = Output>
 concept LinearStagedOperatorConcept = StagedOperatorConcept<Operator, Output, Input>;

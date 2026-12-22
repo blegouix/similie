@@ -59,4 +59,15 @@ void integrate_dual_flux(
         }
     }
 }
+
+struct DualFluxPairing
+{
+    static constexpr bool per_span = false;
+    template <class Patch, class Position, class Add>
+    void operator()(Patch const& patch, int i, int j, Position const& position, Add const& add)
+            const
+    {
+        integrate_dual_flux(patch, i, j, position, add);
+    }
+};
 } // namespace sil::exterior

@@ -11,8 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include <similie/basis_function/form_basis.hpp>
 #include <similie/basis_function/periodic_filter.hpp>
-#include <similie/basis_function/periodic_form_basis.hpp>
 #include <similie/basis_function/periodic_stencil.hpp>
 #include <similie/exterior/cochain.hpp>
 #include <similie/exterior/discrete_hodge_star/periodic_hodge.hpp>
@@ -81,8 +81,8 @@ public:
             throw std::invalid_argument("Expected a periodic compatible form basis");
         if (method == Method::Fourier)
             m_fourier = std::make_unique<Filter>(n);
-        if (method == Method::Spline3)
-            m_controls = {n, {1.}, {2. / 3., 1. / 3.}};
+        else
+            m_controls = {n, {1.}, basis_function::periodic_collocation(method)};
         m_work = Buffer("periodic line", std::size_t(n) * n * n);
     }
 
@@ -93,25 +93,20 @@ public:
             detail::PeriodicFormSample& sample = point[d];
             sample.offset = offset[d];
             if (!m_fourier) {
-                int patches = 0;
-                basis_function::visit_periodic_polynomial_spans(
-                        m_method,
-                        [&](basis_function::Span const& span) {
-                            // A Gram integral averages products on the two P2
-                            // patches, whereas observation averages their values.
-                            if (patch >= 0 && m_method == basis_function::Reconstruction::Lagrange2
-                                && span.first != -((patch >> d) & 1))
-                                return;
-                            ++patches;
-                            basis_function::FormBasisLine const line = basis_function::
-                                    FormBasisLine::evaluate(span, 0, 1., sample.offset);
-                            for (int e = 0; e < 2; ++e)
-                                for (int j = 0; j < line.count(e); ++j)
-                                    sample.row[e][line.first + j + 1] += line.value(j, e);
-                        });
-                for (auto& row : sample.row)
-                    for (double& x : row)
-                        x /= patches;
+                // Observation averages traces. Pairings select one origin
+                // for both operands and average the products afterwards.
+                int const origins = basis_function::periodic_origins(m_method);
+                int const count = patch < 0 ? origins : 1;
+                for (int p = 0; p < count; ++p) {
+                    int const origin = patch < 0 ? p : patch % origins;
+                    auto const line = basis_function::
+                            periodic_polynomial_line(m_method, origin, sample.offset);
+                    for (int e = 0; e < 2; ++e)
+                        for (int j = 0; j < line.count(e); ++j)
+                            sample.row[e][line.first + j + 1] += line.value(j, e) / count;
+                }
+                if (patch >= 0)
+                    patch /= origins;
             }
         }
         return point;
@@ -211,6 +206,25 @@ public:
         }
     }
 
+    // Accumulate R(q)^T times a weighted sample. Convert controls back
+    // to cochain coordinates only after the last sample.
+    template <class Index>
+    void accumulate(
+            Kokkos::DefaultExecutionSpace const& exec,
+            double* result,
+            double const* value,
+            double* load,
+            Point const& point,
+            double factor)
+    {
+        evaluate<Index>(value, load, point, true);
+        std::size_t const size = std::size_t(m_n) * m_n * m_n * Index::mem_size();
+        Kokkos::parallel_for(
+                "integrate periodic form",
+                Kokkos::RangePolicy<>(exec, 0, size),
+                KOKKOS_LAMBDA(int i) { result[i] += factor * load[i]; });
+    }
+
     template <class Index>
     void finish_adjoint(double* data) const
     {
@@ -274,14 +288,13 @@ public:
         static_assert(std::is_same_v<typename Value::layout_type, Kokkos::layout_right>);
         if (value.domain() != output.domain())
             throw std::invalid_argument("Incompatible projection domain");
-        double* const result = output.data_handle();
-        double* const load = m_load.data();
-        double const factor = m_reconstruction.measure(output) * weight;
-        m_reconstruction.evaluate<Index>(value.data_handle(), load, point, true);
-        Kokkos::parallel_for(
-                "integrate periodic form",
-                Kokkos::RangePolicy<>(exec, 0, m_load.size()),
-                KOKKOS_LAMBDA(int i) { result[i] += factor * load[i]; });
+        m_reconstruction.accumulate<Index>(
+                exec,
+                output.data_handle(),
+                value.data_handle(),
+                m_load.data(),
+                point,
+                m_reconstruction.measure(output) * weight);
     }
 
     template <CochainType Output>
