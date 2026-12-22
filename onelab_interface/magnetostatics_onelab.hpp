@@ -1288,9 +1288,8 @@ public:
     using coord_view_type = detail::coord_view_type<MemorySpace>;
     using Reconstruction = sil::exterior::StructuredFormReconstruction<2>;
     using Field = sil::exterior::MapSample3D::Field;
-    // At most p(p+1)^2 edges per direction for p <= 3.
     using Stencil = sil::exterior::
-            QuadratureStencil<MemorySpace, sil::exterior::StructuredFormWeights<2>, 3 * 3 * 4 * 4>;
+            QuadratureStencil<MemorySpace, sil::exterior::StructuredFormWeights<2>>;
     using Response = physics::magnetostatics::MagneticFormResponse<X, Y, Z>;
     static constexpr bool IS_LINEAR = Equations::IS_LINEAR;
     KOKKOS_FUNCTION bool is_symmetric() const
@@ -1310,11 +1309,6 @@ private:
     sil::exterior::StructuredCoboundary<MemorySpace> m_d;
     Stencil m_stencil;
 
-    void stage()
-    {
-        int const p = m_hodge.order;
-        m_stencil.build(m_quadrature, m_d, 3 * p * (p + 1) * (p + 1));
-    }
     Kokkos::View<int* [CODIFFERENTIAL_STENCIL_MAX_SIZE], MemorySpace> m_codifferential_columns;
     Kokkos::View<double* [CODIFFERENTIAL_STENCIL_MAX_SIZE], MemorySpace>
             m_codifferential_coefficients;
@@ -1357,7 +1351,7 @@ public:
         , m_d(potential_coboundary<MemorySpace, PotentialCoboundary>(m_quadrature.grid()))
     {
         if (precompute_stencils)
-            stage();
+            m_stencil.build(m_quadrature, m_d);
         initialize_divergence();
     }
     void initialize_divergence()
@@ -1626,7 +1620,7 @@ public:
     gko::matrix_data<double, gko::int32> assemble(State const& state) const
     {
         auto op = *this;
-        op.stage();
+        op.m_stencil.build(m_quadrature, m_d);
         auto const base = linearization(typename MemorySpace::execution_space(), state);
         int const radius = m_hodge.order;
         int const width = 2 * radius + 1;

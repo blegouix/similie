@@ -23,7 +23,7 @@ KOKKOS_FUNCTION void for_each_dual_edge(Point const& point, Action const& action
     for (int axis = 0; axis < 3; ++axis) {
         int count[3];
         for (int d = 0; d < 3; ++d)
-            count[d] = point.line[d]->period ? point.line[d]->period : 1 + int(axis == d);
+            count[d] = point.line[d]->dual_count(axis != d);
         for (int k = 0; k < count[2]; ++k)
             for (int j = 0; j < count[1]; ++j)
                 for (int i = 0; i < count[0]; ++i) {
@@ -33,15 +33,9 @@ KOKKOS_FUNCTION void for_each_dual_edge(Point const& point, Action const& action
                     if (face < 0)
                         continue;
                     int const local[] = {i, j, k};
-                    double scale = point.line[axis]->width * point.reference_weight;
-                    for (int d = 0; d < 3; ++d) {
-                        auto const& line = *point.line[d];
-                        if (line.period) {
-                            auto const& w = line.kernel[local[d] ? line.period - local[d] : 0];
-                            scale *= axis == d ? w.dual_edge : w.dual_node;
-                        } else if (axis == d)
-                            scale *= local[d] ? 1. - point.lower[d] : point.lower[d];
-                    }
+                    double scale = point.reference_weight;
+                    for (int d = 0; d < 3; ++d)
+                        scale *= point.line[d]->dual_value(local[d], axis != d, point.lower[d]);
                     MapSample3D::Field weight {};
                     if (point.map) {
                         for (int d = 0; d < 3; ++d)
@@ -338,14 +332,12 @@ void contract_faces(
                 for (int a = 0; a < (grid.cylindrical() && !dual ? 4 : 3); ++a) {
                     int const axis = a == 3 ? 2 : a;
                     bool const spans = axis != D;
-                    int const count = dual && !line.period ? 1 + int(!spans) : line.count(spans);
+                    int const count = dual ? line.dual_count(spans) : line.count(spans);
                     double sum = 0.;
                     for (int l = 0; l < count; ++l) {
                         int index = (dual ? i : line.first) + l;
-                        if (D != 2 && grid.periodic(D)) {
-                            int const period = (D == 0 ? grid.nx : grid.ny) - 1;
-                            index = (index + period) % period;
-                        }
+                        if constexpr (D != 2)
+                            index = grid.canonical_index(D, index);
                         int row;
                         int column;
                         if constexpr (D == 2) {
@@ -359,15 +351,9 @@ void contract_faces(
                             column = a;
                         }
                         double w;
-                        if (dual) {
-                            if (line.period) {
-                                auto const& k = line.kernel[l ? line.period - l : 0];
-                                w = spans ? k.dual_node : k.dual_edge;
-                            } else
-                                w = spans ? 1. : l ? 1. - point.lower[D] : point.lower[D];
-                            if (!spans)
-                                w *= line.width;
-                        } else if (a == 3 && D == 2)
+                        if (dual)
+                            w = line.dual_value(l, spans, point.lower[D]);
+                        else if (a == 3 && D == 2)
                             w = line.gradient(l);
                         else if (a == 3 && D == 0)
                             w = i == 0 ? 1. : 0.;
@@ -402,11 +388,16 @@ auto expand_faces(Exec const& exec, Rule const& rule, Input const& input)
 template <class Point, class Samples>
 KOKKOS_FUNCTION MapSample3D::Field face_value(Point const& point, Samples const& samples, int n)
 {
-    MapSample3D::Field b {samples(n, 0), samples(n, 1), samples(n, 2)};
+    MapSample3D::Field b {};
     if (point.grid.cylindrical() && point.i == 0) {
-        double const r = point.line[0]->nodal[1];
-        b[0] = r * b[0] - r * (1. - r) * samples(n, 3);
-        b[1] *= 2. * r;
+        basis_function::for_each_face_trace(
+                point.line[0]->nodal[1],
+                [&](int component, int channel, double factor) {
+                    b[component] += factor * samples(n, channel);
+                });
+    } else {
+        for (int a = 0; a < 3; ++a)
+            b[a] = samples(n, a);
     }
     return point.map ? point.map->template pushforward<2>(b) : b;
 }
@@ -441,14 +432,16 @@ Kokkos::View<double**, typename Input::memory_space> factored_face_hodge(
                 double const scale
                         = galerkin ? point.weight() / (point.map ? point.map->determinant : 1.)
                                    : point.reference_weight;
-                for (int a = 0; a < 3; ++a)
-                    samples(n, a) = scale * logical[a];
-                samples(n, 3) = 0.;
                 if (galerkin && g.cylindrical() && point.i == 0) {
-                    double const r = point.line[0]->nodal[1];
-                    samples(n, 3) = -r * (1. - r) * samples(n, 0);
-                    samples(n, 0) *= r;
-                    samples(n, 1) *= 2. * r;
+                    basis_function::for_each_face_trace(
+                            point.line[0]->nodal[1],
+                            [&](int component, int channel, double factor) {
+                                samples(n, channel) = factor * scale * logical[component];
+                            });
+                } else {
+                    for (int a = 0; a < 3; ++a)
+                        samples(n, a) = scale * logical[a];
+                    samples(n, 3) = 0.;
                 }
             });
     auto const alloc = Kokkos::view_alloc(exec, "dual face samples");

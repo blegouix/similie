@@ -287,6 +287,7 @@ public:
             throw std::invalid_argument("Expected 0 (automatic), 2, 3 or 4 Gauss points per axis");
         }
         std::array<std::vector<double>, 3> widths;
+        TensorProductComplex<3> support {};
         int axis = 0;
         for (auto const& coords : {x, y, z}) {
             int const cells = coords.extent_int(0) - 1;
@@ -308,8 +309,9 @@ public:
                     coords,
                     {m_nodes.data(), static_cast<std::size_t>(m_points)},
                     breaks);
-            m_column_capacity
-                    *= global(axis) ? cells : basis_function::degree(basis.axes[axis]) + 1;
+            int const nodes = m_table.lines[axis].max_nodes();
+            support.cells[axis] = nodes - 1;
+            m_column_capacity *= nodes;
             if (!geometry.empty()) {
                 auto const h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), coords);
                 for (int i = 0; i < cells; ++i)
@@ -317,6 +319,10 @@ public:
             }
             ++axis;
         }
+        // Local stencils store only edges in the support. Batched global
+        // assembly also addresses every component of each nodal slot.
+        if (!global(0) && !global(1) && !global(2))
+            m_column_capacity = support.space<1>().size();
         if (!geometry.empty()) {
             if (geometry.size() != size() / points_per_cell())
                 throw std::invalid_argument("Wrong mapped grid size");
@@ -333,6 +339,10 @@ public:
             }
             Kokkos::deep_copy(m_maps, host);
         }
+    }
+    int column_capacity() const
+    {
+        return m_column_capacity;
     }
     int global_capacity() const
     {

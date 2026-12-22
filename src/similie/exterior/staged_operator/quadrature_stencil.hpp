@@ -12,7 +12,7 @@ namespace sil::exterior {
 
 // Stage a reconstruction composed with an incidence operator. Combine
 // coincident columns before forming a diagonal or a bilinear product.
-template <class MemorySpace, class Weights, int MaxColumns>
+template <class MemorySpace, class Weights, int MaxColumns = Weights::max_columns>
 class QuadratureStencil
 {
     using Field = typename Weights::Field;
@@ -29,6 +29,21 @@ private:
     Kokkos::View<int*, MemorySpace> m_counts;
     int m_begin = 0;
 
+    template <class Point, class Incidence, class Lookup>
+    KOKKOS_FUNCTION static void accumulate(
+            Point const& point,
+            Incidence const& incidence,
+            Lookup const& lookup)
+    {
+        Weights::for_each_weight(point, [&](int row, Field const& weight) {
+            incidence.for_each(row, [&](int col, double sign) {
+                Entry& entry = lookup(col);
+                for (std::size_t d = 0; d < weight.size(); ++d)
+                    entry.weight[d] += sign * weight[d];
+            });
+        });
+    }
+
     template <class Point, class Incidence, class Action>
     KOKKOS_FUNCTION static void compose(
             Point const& point,
@@ -37,25 +52,28 @@ private:
     {
         Entry local[MaxColumns] {};
         int count = 0;
-        Weights::for_each_weight(point, [&](int row, Field const& weight) {
-            incidence.for_each(row, [&](int col, double sign) {
-                int n = 0;
-                while (n < count && local[n].row != col)
-                    ++n;
-                if (n == count) {
-                    KOKKOS_ASSERT(n < MaxColumns);
-                    local[n] = {col, {}};
-                    ++count;
-                }
-                for (int d = 0; d < Weights::dimension; ++d)
-                    local[n].weight[d] += sign * weight[d];
-            });
+        accumulate(point, incidence, [&](int col) -> Entry& {
+            int n = 0;
+            while (n < count && local[n].row != col)
+                ++n;
+            if (n == count) {
+                KOKKOS_ASSERT(n < MaxColumns);
+                local[n] = {col, {}};
+                ++count;
+            }
+            return local[n];
         });
         for (int n = 0; n < count; ++n)
             action(local[n]);
     }
 
 public:
+    template <class Quadrature, class Incidence>
+    void build(Quadrature const& quadrature, Incidence const& incidence)
+    {
+        build(quadrature, incidence, quadrature.column_capacity());
+    }
+
     template <class Quadrature, class Incidence>
     void build(Quadrature const& quadrature, Incidence const& incidence, int capacity)
     {
@@ -127,20 +145,17 @@ public:
                 KOKKOS_LAMBDA(int q) {
                     auto const point = quadrature.point(begin + q);
                     int count = 0;
-                    Weights::for_each_weight(point, [&](int row, Field const& weight) {
-                        incidence.for_each(row, [&](int col, double sign) {
-                            int const slot = Weights::column_slot(point, col);
-                            KOKKOS_ASSERT(slot >= 0 && slot < capacity);
-                            int& index = indices(q, slot);
-                            if (!index) {
-                                self.m_entries(q, count) = {col, {}};
-                                index = ++count;
-                            }
-                            Entry& e = self.m_entries(q, index - 1);
-                            KOKKOS_ASSERT(e.row == col);
-                            for (int d = 0; d < Weights::dimension; ++d)
-                                e.weight[d] += sign * weight[d];
-                        });
+                    accumulate(point, incidence, [&](int col) -> Entry& {
+                        int const slot = Weights::column_slot(point, col);
+                        KOKKOS_ASSERT(slot >= 0 && slot < capacity);
+                        int& index = indices(q, slot);
+                        if (!index) {
+                            self.m_entries(q, count) = {col, {}};
+                            index = ++count;
+                        }
+                        Entry& e = self.m_entries(q, index - 1);
+                        KOKKOS_ASSERT(e.row == col);
+                        return e;
                     });
                     self.m_counts(q) = count;
                 });

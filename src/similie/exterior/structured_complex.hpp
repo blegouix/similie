@@ -35,6 +35,12 @@ auto form_index(std::index_sequence<D...>, std::index_sequence<I...>)
                 tensor::TensorNaturalIndex<std::integral_constant<std::size_t, D>...>,
                 I>...>;
 
+KOKKOS_FUNCTION inline int periodic_index(int index, int period)
+{
+    int const remainder = index % period;
+    return remainder < 0 ? remainder + period : remainder;
+}
+
 // Delete each oriented axis in turn. Its two endpoints have opposite
 // signs. The lower space identifies seams and omits collapsed cells.
 template <DiscreteFormSpaceConcept Lower, class Action>
@@ -122,12 +128,7 @@ struct TensorProductComplex
             int row = 0;
             for (int d = Dimension - 1; d >= 0; --d) {
                 int const n = extent(component, d);
-                int i = index[d];
-                if (periodic[d]) {
-                    i %= n;
-                    if (i < 0)
-                        i += n;
-                }
+                int const i = periodic[d] ? detail::periodic_index(index[d], n) : index[d];
                 KOKKOS_ASSERT(i >= 0 && i < n);
                 row = row * n + i;
             }
@@ -175,6 +176,18 @@ struct StructuredComplex3D
         return periodic_axes[axis] || (axis == 2 && cylindrical());
     }
 
+    KOKKOS_FUNCTION int canonical_index(int d, int index) const
+    {
+        if (!periodic(d))
+            return index;
+        return detail::periodic_index(index, (d == 0 ? nx : d == 1 ? ny : nz) - 1);
+    }
+
+    KOKKOS_FUNCTION bool on_axis(int radial_index, int mask) const
+    {
+        return cylindrical() && radial_index == 0 && !(mask & 1);
+    }
+
     KOKKOS_FUNCTION int size() const
     {
         return 3 * nx * ny * nz;
@@ -215,14 +228,11 @@ struct StructuredComplex3D
     template <int Degree>
     KOKKOS_FUNCTION int row(int axis, int i, int j, int k) const
     {
-        if (periodic(0))
-            i = (i + nx - 1) % (nx - 1);
-        if (periodic(1))
-            j = (j + ny - 1) % (ny - 1);
-        if (periodic(2))
-            k = (k + nz - 1) % (nz - 1);
+        i = canonical_index(0, i);
+        j = canonical_index(1, j);
+        k = canonical_index(2, k);
         int const mask = Space<Degree>::mask(axis);
-        if (cylindrical() && i == 0 && !(mask & 1)) {
+        if (on_axis(i, mask)) {
             // On the axis an angular span collapses. All angular copies
             // of a vertex or an axial edge represent a single cell.
             if (mask & 4)
@@ -232,7 +242,7 @@ struct StructuredComplex3D
         int const node[] = {i, j, k}, extent[] = {nx, ny, nz};
         for (int d = 0; d < 3; ++d) {
             bool const spans = mask & (1 << d);
-            if (node[d] + int(spans) >= extent[d])
+            if (node[d] < 0 || node[d] + int(spans) >= extent[d])
                 return -1;
         }
         return Space<Degree>::components * (i + nx * (j + ny * k)) + axis;

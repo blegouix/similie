@@ -40,6 +40,21 @@ struct FormBasisLine
         auto const& w = kernel[index == 0 ? 0 : period - index];
         return spans ? w.edge : w.nodal;
     }
+    // A direction spanned by the primal cell is transverse to its dual.
+    // Polynomial lines split a dual interval between adjacent vertices.
+    // Fourier lines project onto the whole staggered grid.
+    KOKKOS_FUNCTION int dual_count(bool primal_spans) const
+    {
+        return period ? period : 1 + int(!primal_spans);
+    }
+    KOKKOS_FUNCTION double dual_value(int index, bool primal_spans, double lower) const
+    {
+        if (period) {
+            auto const& w = kernel[index == 0 ? 0 : period - index];
+            return primal_spans ? w.dual_node : width * w.dual_edge;
+        }
+        return primal_spans ? 1. : width * (index == 0 ? lower : 1. - lower);
+    }
     KOKKOS_FUNCTION double gradient(int i) const
     {
         return period ? value(i == 0 ? period - 1 : i - 1, true) - value(i, true) : derivative[i];
@@ -123,6 +138,7 @@ class FormBasisTable
     // Keep the storage referenced by the global cardinal functions alive.
     Kokkos::View<FourierWeight*, Space> m_kernel;
     int m_points = 0;
+    int m_max_nodes = 0;
 
 public:
     FormBasisTable() = default;
@@ -180,9 +196,15 @@ public:
                     line.kernel = m_kernel.data() + q * cells;
                 } else
                     line = FormBasisLine::evaluate(spans[i], i, dx, offsets[q]);
+                m_max_nodes = std::max(m_max_nodes, line.count(false));
             }
         }
         Kokkos::deep_copy(m_lines, host);
+    }
+
+    int max_nodes() const
+    {
+        return m_max_nodes;
     }
 
     bool global() const
@@ -223,6 +245,18 @@ KOKKOS_FUNCTION void for_each_form_weight(Lines const& lines, int mask, Visit co
     }
 }
 
+// Nonzero entries (face component, tensor channel, coefficient) of the
+// Whitney trace on the first radial cell. Channel 3 carries the angular
+// derivative of the theta-normal face. Reversing the indices gives its adjoint.
+template <class Visit>
+KOKKOS_FUNCTION void for_each_face_trace(double r, Visit const& visit)
+{
+    visit(0, 0, r);
+    visit(0, 3, -r * (1. - r));
+    visit(1, 1, 2. * r);
+    visit(2, 2, 1.);
+}
+
 // Components on the collapsed structured grid use cyclic order.
 template <int Degree>
 KOKKOS_FUNCTION std::array<double, Degree == 0 || Degree == 3 ? 1 : 3> form_weight(
@@ -246,12 +280,15 @@ KOKKOS_FUNCTION std::array<double, Degree == 0 || Degree == 3 ? 1 : 3> form_weig
             if (axis == 0)
                 w[2] = r * (1. - r) * line[1]->value(local[1], false) * line[2]->gradient(local[2]);
         } else if constexpr (Degree == 2) {
-            if (axis == 0)
-                w[0] *= r;
-            if (axis == 1)
-                w[1] *= 2 * r;
-            if (axis == 2)
-                w[0] = -r * (1. - r) * line[1]->value(local[1], true) * line[2]->gradient(local[2]);
+            double const angular
+                    = axis == 2 ? line[1]->value(local[1], true) * line[2]->gradient(local[2]) : 0.;
+            w = {};
+            for_each_face_trace(r, [&](int component, int channel, double factor) {
+                if (channel == axis)
+                    w[component] += factor * value;
+                else if (channel == 3)
+                    w[component] += factor * angular;
+            });
         } else if constexpr (Degree == 3) {
             // The volume inherits the radial-angular face factor.
             // Its integral over the unit radius is one.

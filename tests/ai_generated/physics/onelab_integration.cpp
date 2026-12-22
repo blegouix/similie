@@ -720,6 +720,38 @@ TEST(OnelabIntegration, FormQuadratureUsesDegreeOrExplicitPointCount)
                 std::invalid_argument);
 }
 
+void check_staged_curl(sil::exterior::FormQuadrature3D<Kokkos::HostSpace> const& rule)
+{
+    using namespace sil::exterior;
+    using Stencil = QuadratureStencil<Kokkos::HostSpace, StructuredFormWeights<2>>;
+    auto const incidence = magnetostatics::detail::magnetostatics_local::potential_coboundary<
+            Kokkos::HostSpace>(rule.grid(), false);
+    Kokkos::DefaultHostExecutionSpace const exec;
+    Kokkos::View<double**, Kokkos::HostSpace> edges("edges", rule.grid().size(), 1);
+    for (int i = 0; i < rule.grid().size(); ++i)
+        edges(i, 0) = std::sin(.23 * i);
+    auto const faces = incidence(exec, edges);
+    Stencil stencil;
+    stencil.build(rule, incidence);
+    int visited = 0;
+    stencil.for_each_batch(rule, incidence, [&](Stencil const& batch, int begin, int length) {
+        exec.fence();
+        ASSERT_EQ(batch.capacity(), rule.column_capacity());
+        for (int q = begin; q < begin + length; ++q) {
+            auto const expected = StructuredFormReconstruction<2> {}(rule.point(q), faces);
+            MapSample3D::Field actual {};
+            batch.for_each(q, rule, incidence, [&](Stencil::Entry const& entry) {
+                for (int d = 0; d < 3; ++d)
+                    actual[d] += entry.weight[d] * edges(entry.row, 0);
+            });
+            for (int d = 0; d < 3; ++d)
+                EXPECT_NEAR(actual[d], expected[d], 1.e-11) << q;
+            ++visited;
+        }
+    });
+    EXPECT_EQ(visited, rule.size());
+}
+
 TEST(OnelabIntegration, FormQuadratureLayoutsAgree)
 {
     using namespace sil::exterior;
@@ -739,6 +771,8 @@ TEST(OnelabIntegration, FormQuadratureLayoutsAgree)
             structured(basis, axes[0], axes[1], axes[2], {}, {}, GridTopology3D::Open, 2);
     ASSERT_EQ(general.size(), 2 * 3 * 4 * 8);
     ASSERT_EQ(structured.size(), general.size());
+    EXPECT_EQ(structured.column_capacity(), 2 * 2 * 4 + 3 * 1 * 4 + 3 * 2 * 3);
+    check_staged_curl(structured);
     for (int q = 0; q < general.size(); ++q) {
         auto const point = general.point(q);
         auto const& [i, j, k] = point.cell;
@@ -774,6 +808,17 @@ TEST(OnelabIntegration, RejectsOverflowingFormQuadrature)
             std::invalid_argument);
 }
 
+struct PrescribedFlux
+{
+    using Field = sil::exterior::MapSample3D::Field;
+    Kokkos::View<double*, Kokkos::HostSpace> values;
+
+    KOKKOS_FUNCTION Field operator()(int q, Field const&, Field const&) const
+    {
+        return {values(q), values(q), values(q)};
+    }
+};
+
 TEST(OnelabIntegration, TensorProductDualFourierProjection)
 {
     using namespace sil::exterior;
@@ -788,13 +833,21 @@ TEST(OnelabIntegration, TensorProductDualFourierProjection)
     FormQuadrature3D<Kokkos::HostSpace> const
             rule(mixed, x, x, x, {}, {}, GridTopology3D::Open, 0, {true, true, false});
     Kokkos::View<double**, Kokkos::HostSpace> dual("dual", rule.grid().size(), 1);
+    PrescribedFlux const flux {Kokkos::View<double*, Kokkos::HostSpace>("flux", rule.size())};
     for (int q = 0; q < rule.size(); ++q) {
         auto const point = rule.point(q);
         auto const xi = rule.reference_point(q);
         double const value
                 = std::cos(omega * (point.i + xi[0])) * std::cos(omega * (point.j + xi[1]));
+        flux.values(q) = value;
         reduce_dual_edges(dual, point, MapSample3D::Field {value, value, value});
     }
+    Kokkos::DefaultHostExecutionSpace const exec;
+    Kokkos::View<double**, Kokkos::HostSpace> const zero("zero", rule.grid().size(), 1);
+    auto const factored = factored_face_hodge(exec, rule, zero, {}, flux, false);
+    exec.fence();
+    for (int row = 0; row < rule.grid().size(); ++row)
+        EXPECT_NEAR(factored(row, 0), dual(row, 0), 1.e-12) << row;
     for (int j = 0; j < n; ++j)
         for (int i = 0; i < n; ++i) {
             double const average = 2. * std::sin(.5 * omega) / omega;
@@ -947,6 +1000,40 @@ TEST(OnelabIntegration, MappedFormsAndCylindricalCurl)
                               - potential(i, j, k);
     using Method = sil::basis_function::Reconstruction;
     using Basis = sil::basis_function::TensorProductBasis<3>;
+    // A global axial factor selects batched assembly. Local angular
+    // supports far from the seam still meet the same edge on the axis.
+    for (Method angular : {Method::Lagrange1, Method::Spline3}) {
+        Quadrature const
+                rule(Basis({Method::Lagrange1, Method::Fourier, angular}),
+                     r,
+                     y,
+                     theta,
+                     {},
+                     geometry,
+                     GridTopology3D::Cylindrical,
+                     2,
+                     {false, true, false});
+        auto const incidence = magnetostatics::detail::magnetostatics_local::potential_coboundary<
+                Kokkos::HostSpace>(rule.grid(), false);
+        using Weights = StructuredFormWeights<2>;
+        ASSERT_GT(rule.global_capacity(), 0);
+        check_staged_curl(rule);
+        std::vector<int> columns(rule.global_capacity());
+        for (int q = 0; q < rule.size(); q += rule.points_per_cell()) {
+            auto const point = rule.point(q);
+            std::fill(columns.begin(), columns.end(), -1);
+            Weights::for_each_weight(point, [&](int face, auto const&) {
+                incidence.for_each(face, [&](int col, double) {
+                    int const slot = Weights::column_slot(point, col);
+                    ASSERT_GE(slot, 0);
+                    ASSERT_LT(slot, rule.global_capacity());
+                    if (columns[slot] < 0)
+                        columns[slot] = col;
+                    EXPECT_EQ(columns[slot], col);
+                });
+            });
+        }
+    }
     Basis const mixed({Method::Lagrange2, Method::Spline3, Method::Fourier});
     EXPECT_THROW(Quadrature(mixed, r, y, theta), std::invalid_argument);
     theta(2) += .1;

@@ -105,6 +105,9 @@ struct StructuredFormWeights
 {
     using Field = Form<std::array<double, StructuredComplex3D::Space<Degree>::components>>;
     static constexpr int dimension = 3;
+    // The local scratch buffer holds all edges of the largest polynomial patch.
+    static constexpr int max_nodes = basis_function::FormBasisLine {}.nodal.size();
+    static constexpr int max_columns = dimension * (max_nodes - 1) * max_nodes * max_nodes;
 
     // Index the edges in the boundary of the supported faces. A global
     // line uses the canonical periodic index, including collapsed edges.
@@ -119,14 +122,16 @@ struct StructuredFormWeights
         int slot = 0;
         for (int d = 2; d >= 0; --d) {
             auto const& line = *point.line[d];
-            int offset = coords[d] - (line.period ? 0 : line.first);
-            if (!line.period && point.grid.periodic(d)) {
-                int const period = (d == 0   ? point.grid.nx
-                                    : d == 1 ? point.grid.ny
-                                             : point.grid.nz)
-                                   - 1;
-                offset = (offset + period) % period;
-            }
+            // All angular copies of an axial edge share one local slot,
+            // even when the support does not contain angular index zero.
+            bool const collapsed
+                    = d == 2
+                      && point.grid
+                                 .on_axis(coords[0], StructuredComplex3D::Space<1>::mask(col % 3));
+            int const offset = collapsed ? 0
+                               : line.period
+                                       ? coords[d]
+                                       : point.grid.canonical_index(d, coords[d] - line.first);
             slot = slot * line.count(false) + offset;
         }
         return 3 * slot + col % 3;
