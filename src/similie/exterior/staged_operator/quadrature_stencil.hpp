@@ -6,9 +6,74 @@
 
 #include <algorithm>
 
+#include <similie/exterior/structured_complex.hpp>
+
 #include <Kokkos_Core.hpp>
 
 namespace sil::exterior {
+
+// Row-relative storage for bilinear products of structured edge stencils.
+// A global line spans its period. Local support may also cover a short
+// period, in which case opposite offsets share one canonical slot.
+class EdgeStencilLayout
+{
+    StructuredComplex3D m_grid;
+    std::array<int, 3> m_extent, m_radius, m_width;
+
+public:
+    template <class Rule>
+    explicit EdgeStencilLayout(Rule const& rule)
+        : m_grid(rule.grid())
+        , m_extent {m_grid.nx, m_grid.ny, m_grid.nz}
+    {
+        for (int d = 0; d < 3; ++d) {
+            m_radius[d] = rule.support_nodes(d) - 1;
+            m_width[d] = 2 * m_radius[d] + 1;
+            if (m_grid.periodic(d))
+                m_width[d] = std::min(m_width[d], m_extent[d] - 1);
+        }
+    }
+
+    int size() const
+    {
+        return 3 * m_width[0] * m_width[1] * m_width[2];
+    }
+
+    KOKKOS_FUNCTION int slot(int row, int col) const
+    {
+        int result = col % 3, stride = 3;
+        row /= 3;
+        col /= 3;
+        for (int d = 0; d < 3; ++d) {
+            int const delta = col % m_extent[d] - row % m_extent[d];
+            int const offset = m_grid.canonical_index(d, delta + m_radius[d]);
+            KOKKOS_ASSERT(offset >= 0 && offset < m_width[d]);
+            result += stride * offset;
+            stride *= m_width[d];
+            row /= m_extent[d];
+            col /= m_extent[d];
+        }
+        return result;
+    }
+
+    int column(int row, int slot) const
+    {
+        // Inactive rows, including seam duplicates, contain only identity.
+        if (!m_grid.active<1>(row))
+            return row;
+        int result = slot % 3, stride = 3;
+        row /= 3;
+        slot /= 3;
+        for (int d = 0; d < 3; ++d) {
+            int const delta = slot % m_width[d] - m_radius[d];
+            result += stride * m_grid.canonical_index(d, row % m_extent[d] + delta);
+            stride *= m_extent[d];
+            row /= m_extent[d];
+            slot /= m_width[d];
+        }
+        return result;
+    }
+};
 
 // Stage a reconstruction composed with an incidence operator. Combine
 // coincident columns before forming a diagonal or a bilinear product.

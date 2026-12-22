@@ -5,6 +5,7 @@
 #pragma once
 
 #include <similie/basis_function/patch.hpp>
+#include <similie/exterior/structured_complex.hpp>
 
 namespace sil::exterior {
 
@@ -60,6 +61,121 @@ struct LumpedHodge3D
     KOKKOS_FUNCTION double volume(int i, int j, int k) const
     {
         return face(0, i, j, k) * edge(0, i, j, k);
+    }
+
+    // On an open tensor grid a transverse direction contributes the
+    // integrated nodal weight, a spanned direction the inverse edge length.
+    template <int Degree, class Coordinates>
+    KOKKOS_FUNCTION double mass(
+            int component,
+            std::array<int, 3> const& index,
+            std::array<Coordinates, 3> const& coordinates) const
+    {
+        int const mask = StructuredComplex3D::Space<Degree>::mask(component);
+        double result = 1.;
+        for (int d = 0; d < 3; ++d) {
+            auto const& x = coordinates[d];
+            int const i = index[d];
+            if (mask & (1 << d))
+                result /= x(i + 1) - x(i);
+            else {
+                int const lo = i == 0 ? i : i - 1;
+                int const hi = i + 1 == x.extent_int(0) ? i : i + 1;
+                result *= .5 * (x(hi) - x(lo)) * face(d, index[0], index[1], index[2]);
+            }
+        }
+        return result;
+    }
+};
+
+// Rows of G^T M1 and the inverse vertex mass for the lumped
+// codifferential M0^{-1} G^T M1 on an open tensor grid.
+template <class MemorySpace>
+class LumpedGradientTranspose
+{
+    Kokkos::View<int* [6], MemorySpace> m_columns;
+    Kokkos::View<double* [6], MemorySpace> m_weights;
+    Kokkos::View<double*, MemorySpace> m_inverse_mass;
+
+public:
+    template <class Coordinates>
+    void build(
+            StructuredComplex3D const& grid,
+            LumpedHodge3D const& hodge,
+            std::array<Coordinates, 3> const& coordinates)
+    {
+        if (grid.periodic(0) || grid.periodic(1) || grid.periodic(2))
+            throw std::invalid_argument("Open axes required for lumped vertex weights");
+        int const vertices = grid.space<0>().size();
+        m_columns = decltype(m_columns)("incident edges", vertices);
+        m_weights = decltype(m_weights)("weighted incidence", vertices);
+        m_inverse_mass = decltype(m_inverse_mass)("inverse vertex mass", vertices);
+        using Exec = typename MemorySpace::execution_space;
+        Exec const exec;
+        auto const rows = *this;
+        Kokkos::parallel_for(
+                "lumped gradient transpose",
+                Kokkos::RangePolicy<Exec>(exec, 0, size()),
+                KOKKOS_LAMBDA(int n) {
+                    std::array<int, 3> const
+                            node {n % grid.nx, n / grid.nx % grid.ny, n / (grid.nx * grid.ny)};
+                    rows.m_inverse_mass(n) = 1. / hodge.mass<0>(0, node, coordinates);
+                    for (int d = 0; d < 3; ++d) {
+                        int const edge = grid.space<1>().row(d, node);
+                        if (edge < 0)
+                            continue;
+                        double const mass = hodge.mass<1>(d, node, coordinates);
+                        grid.boundary<0>(edge, [&](int vertex, double sign) {
+                            // Each end owns a distinct slot, so adjacent
+                            // edges can fill the transpose concurrently.
+                            int const slot = 2 * d + int(sign > 0.);
+                            rows.m_columns(vertex, slot) = edge;
+                            rows.m_weights(vertex, slot) = sign * mass;
+                        });
+                    }
+                });
+        exec.fence();
+    }
+
+    KOKKOS_FUNCTION int size() const
+    {
+        return m_inverse_mass.extent_int(0);
+    }
+    KOKKOS_FUNCTION double inverse_mass(int vertex) const
+    {
+        return m_inverse_mass(vertex);
+    }
+
+    template <class Visit>
+    KOKKOS_FUNCTION void for_each(int vertex, Visit const& visit) const
+    {
+        for (int slot = 0; slot < 6; ++slot) {
+            double const weight = m_weights(vertex, slot);
+            if (weight != 0.)
+                visit(m_columns(vertex, slot), weight);
+        }
+    }
+
+    // Apply one vertex contribution of M1 G M0^{-1} G^T M1.
+    template <class Input, class Add>
+    KOKKOS_FUNCTION void apply_row(int vertex, Input const& input, Add const& add) const
+    {
+        double value = 0.;
+        for_each(vertex, [&](int edge, double w) { value += w * input(edge); });
+        value *= inverse_mass(vertex);
+        for_each(vertex, [&](int edge, double w) { add(edge, w * value); });
+    }
+
+    template <bool DiagonalOnly, class Add>
+    KOKKOS_FUNCTION void assemble_row(int vertex, Add const& add) const
+    {
+        double const scale = inverse_mass(vertex);
+        for_each(vertex, [&](int row, double w) {
+            if constexpr (DiagonalOnly)
+                add(row, row, scale * w * w);
+            else
+                for_each(vertex, [&](int col, double v) { add(row, col, scale * w * v); });
+        });
     }
 };
 

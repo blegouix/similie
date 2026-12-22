@@ -394,6 +394,44 @@ TEST(OnelabIntegration, MultigridPreconditionerControlRoundTrip)
             similie::solvers::PreconditionerType::Multigrid);
 }
 
+TEST(OnelabIntegration, LumpedGradientTranspose)
+{
+    using namespace sil::exterior;
+    using Host = Kokkos::HostSpace;
+    using Line = Kokkos::View<double*, Host>;
+    StructuredComplex3D const grid {5, 4, 6, GridTopology3D::Open};
+    std::array<Line, 3> const coords {Line("x", grid.nx), Line("y", grid.ny), Line("z", grid.nz)};
+    for (int d = 0; d < 3; ++d)
+        for (int i = 0; i < coords[d].extent_int(0); ++i)
+            coords[d](i) = (d + 1.) * i + (i == 0 ? -.25 : 0.);
+    for (int degree : {1, 2, 3}) {
+        LumpedHodge3D const mass(degree, coords[0], coords[1], coords[2]);
+        LumpedGradientTranspose<Host> rows;
+        rows.build(grid, mass, coords);
+        Line weighted("weighted edges", grid.size()), expected("load", grid.space<0>().size());
+        for (int edge = 0; edge < grid.size(); ++edge) {
+            if (!grid.active<1>(edge))
+                continue;
+            int const n = edge / 3;
+            weighted(edge) = std::sin(.23 * edge)
+                             * mass.mass<1>(
+                                     edge % 3,
+                                     {n % grid.nx, n / grid.nx % grid.ny, n / (grid.nx * grid.ny)},
+                                     coords);
+        }
+        Kokkos::DefaultHostExecutionSpace const exec;
+        Incidence<0, StructuredComplex3D> {grid}.adjoint(exec, expected, weighted);
+        exec.fence();
+        for (int n = 0; n < rows.size(); ++n) {
+            double result = 0.;
+            rows.for_each(n, [&](int edge, double weight) {
+                result += weight * std::sin(.23 * edge);
+            });
+            EXPECT_NEAR(result, expected(n), 1.e-12);
+        }
+    }
+}
+
 TEST(OnelabIntegration, LumpedHodgePreservesIntegratedConstants)
 {
     for (int degree : {1, 2, 3}) {
@@ -403,7 +441,9 @@ TEST(OnelabIntegration, LumpedHodgePreservesIntegratedConstants)
                 x(i) = i;
             return x;
         };
-        sil::exterior::LumpedHodge3D const hodge(degree, line(9), line(8), line(7));
+        std::array const coordinates {line(9), line(8), line(7)};
+        sil::exterior::LumpedHodge3D const
+                hodge(degree, coordinates[0], coordinates[1], coordinates[2]);
         double volume = 0.;
         for (int i = 0; i < 9; ++i)
             for (int j = 0; j < 8; ++j)
@@ -411,8 +451,17 @@ TEST(OnelabIntegration, LumpedHodgePreservesIntegratedConstants)
                     double const weight = hodge.volume(i, j, k);
                     EXPECT_GT(weight, 0.);
                     EXPECT_NEAR(weight, hodge.face(1, i, j, k) * hodge.edge(1, i, j, k), 1.e-14);
-                    volume += weight * (i == 0 || i == 8 ? .5 : 1.) * (j == 0 || j == 7 ? .5 : 1.)
-                              * (k == 0 || k == 6 ? .5 : 1.);
+                    double const vx = i == 0 || i == 8 ? .5 : 1.;
+                    double const vy = j == 0 || j == 7 ? .5 : 1.;
+                    double const vz = k == 0 || k == 6 ? .5 : 1.;
+                    double const mass = hodge.mass<0>(0, {i, j, k}, coordinates);
+                    EXPECT_NEAR(mass, weight * vx * vy * vz, 1.e-14);
+                    if (i < 8)
+                        EXPECT_NEAR(
+                                hodge.mass<1>(0, {i, j, k}, coordinates),
+                                hodge.edge(0, i, j, k) * vy * vz,
+                                1.e-14);
+                    volume += mass;
                 }
         EXPECT_NEAR(volume, 8. * 7. * 6., 1.e-10);
     }
@@ -647,6 +696,19 @@ TEST(OnelabIntegration, NonlinearMagneticEnergyHessian3D)
             for (int i = 0; i < size; ++i)
                 penalty += g(i, 0) * gradient(i, 0);
             EXPECT_GT(penalty, 0.);
+            // A pure gradient isolates the gauge action in the tangent.
+            auto const gauged_matrix = gauged.assemble(state);
+            auto const gauged_diagonal = gauged.assemble_diagonal(state);
+            std::vector<double> gauge_product(size), diagonal(size);
+            for (auto const& e : gauged_matrix.nonzeros) {
+                gauge_product[e.row] += e.value * gradient(e.column, 0);
+                if (e.column == e.row)
+                    diagonal[e.row] += e.value;
+            }
+            for (int i = 0; i < size; ++i)
+                EXPECT_NEAR(gauge_product[i], g(i, 0), 1.e-10);
+            for (auto const& e : gauged_diagonal.nonzeros)
+                EXPECT_NEAR(diagonal[e.row], e.value, 1.e-10);
         }
 }
 
@@ -771,6 +833,7 @@ TEST(OnelabIntegration, FormQuadratureLayoutsAgree)
             structured(basis, axes[0], axes[1], axes[2], {}, {}, GridTopology3D::Open, 2);
     ASSERT_EQ(general.size(), 2 * 3 * 4 * 8);
     ASSERT_EQ(structured.size(), general.size());
+    EXPECT_EQ(EdgeStencilLayout(structured).size(), 3 * 5 * 3 * 7);
     EXPECT_EQ(structured.column_capacity(), 2 * 2 * 4 + 3 * 1 * 4 + 3 * 2 * 3);
     check_staged_curl(structured);
     for (int q = 0; q < general.size(); ++q) {
@@ -833,6 +896,18 @@ TEST(OnelabIntegration, TensorProductDualFourierProjection)
     FormQuadrature3D<Kokkos::HostSpace> const
             rule(mixed, x, x, x, {}, {}, GridTopology3D::Open, 0, {true, true, false});
     Kokkos::View<double**, Kokkos::HostSpace> dual("dual", rule.grid().size(), 1);
+    EdgeStencilLayout const layout(rule);
+    EXPECT_EQ(layout.size(), 3 * n * n * 5);
+    for (int row = 0; row < rule.grid().size(); ++row) {
+        EXPECT_EQ(layout.column(row, layout.slot(row, row)), row);
+        if (!rule.grid().active<1>(row))
+            continue;
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j) {
+                int const col = rule.grid().row<1>(row % 3, i, j, row / (3 * (n + 1) * (n + 1)));
+                EXPECT_EQ(layout.column(row, layout.slot(row, col)), col);
+            }
+    }
     PrescribedFlux const flux {Kokkos::View<double*, Kokkos::HostSpace>("flux", rule.size())};
     for (int q = 0; q < rule.size(); ++q) {
         auto const point = rule.point(q);

@@ -340,6 +340,10 @@ public:
             Kokkos::deep_copy(m_maps, host);
         }
     }
+    int support_nodes(int axis) const
+    {
+        return m_table.lines[axis].max_nodes();
+    }
     int column_capacity() const
     {
         return m_column_capacity;
