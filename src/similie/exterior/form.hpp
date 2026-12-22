@@ -109,6 +109,32 @@ public:
     }
 };
 
+// The coefficients must already be in paired bases. Any metric, orientation
+// signs or volume factors belong to the map that produces the dual form.
+template <std::size_t N>
+KOKKOS_FUNCTION double coefficient_pairing(
+        std::array<double, N> const& test,
+        std::array<double, N> const& value)
+{
+    double result = 0.;
+    for (std::size_t i = 0; i < N; ++i)
+        result += test[i] * value[i];
+    return result;
+}
+
+// Pointwise linear response, with the output component indexing rows.
+template <std::size_t N>
+KOKKOS_FUNCTION Form<std::array<double, N>> apply_form_matrix(
+        std::array<double, N * N> const& matrix,
+        Form<std::array<double, N>> const& input)
+{
+    Form<std::array<double, N>> output {};
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j < N; ++j)
+            output[i] += matrix[N * i + j] * input[j];
+    return output;
+}
+
 // A scalar physical field is a zero-form. Arithmetic reads its pointwise
 // coefficient; constructing one from an unclassified number remains explicit.
 template <>

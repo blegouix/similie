@@ -1411,10 +1411,10 @@ public:
                 "B dot H",
                 m_quadrature.size(),
                 KOKKOS_LAMBDA(int q, double& sum) {
-                    auto const b = Reconstruction {}(op.m_quadrature.point(q), faces);
-                    auto const h = op.field(op.m_quadrature.point(q), b);
-                    for (int d = 0; d < 3; ++d)
-                        sum += op.m_quadrature.point(q).weight() * b[d] * h[d];
+                    auto const point = op.m_quadrature.point(q);
+                    auto const b = Reconstruction {}(point, faces);
+                    sum += point.weight()
+                           * sil::exterior::coefficient_pairing(b, op.field(point, b));
                 },
                 integral);
         return integral;
@@ -1463,31 +1463,12 @@ public:
                 KOKKOS_LAMBDA(int q, Field const& b0, Field const& b) {
                     static_cast<void>(op);
                     if constexpr (Tangent) {
-                        auto const jac = op.material_tangent(q, b0);
-                        Field h {};
-                        for (int i = 0; i < 3; ++i)
-                            for (int j = 0; j < 3; ++j)
-                                h[i] += jac[3 * i + j] * b[j];
-                        return h;
+                        return sil::exterior::apply_form_matrix(op.material_tangent(q, b0), b);
                     } else
                         return op.field(op.m_quadrature.point(q), b);
                 },
                 galerkin);
         m_d.adjoint(exec, output, dual);
-    }
-
-    template <class Action>
-    KOKKOS_FUNCTION void dual_rows(int q, Action const& action) const
-    {
-        sil::exterior::
-                for_each_dual_edge(m_quadrature.point(q), [&](int face, Field const& weight) {
-                    m_d.for_each(face, [&](int row, double sign) {
-                        Field w = weight;
-                        for (double& v : w)
-                            v *= sign;
-                        action(row, w);
-                    });
-                });
     }
 
     // Scalar Jacobi only needs the diagonal of the material tangent.
@@ -1508,39 +1489,16 @@ public:
                                     Kokkos::atomic_add(&values(row), op.m_gauge_penalty * value);
                                 });
                     });
-        m_stencil.for_each_batch(
+        sil::exterior::assemble_face_hodge<true>(
+                typename MemorySpace::execution_space(),
                 m_quadrature,
                 m_d,
-                [&](Stencil const& stencil, int begin, int length) {
-                    Kokkos::parallel_for(
-                            "magnetic diagonal",
-                            Kokkos::RangePolicy<
-                                    typename MemorySpace::execution_space>(begin, begin + length),
-                            KOKKOS_LAMBDA(int q) {
-                                auto const jac = op.tangent(q, base);
-                                double const w
-                                        = op.m_galerkin ? op.m_quadrature.point(q).weight() : 1.;
-                                stencil.for_each(
-                                        q,
-                                        op.m_quadrature,
-                                        op.m_d,
-                                        [&](typename Stencil::Entry const& e) {
-                                            auto const accumulate = [&](int row,
-                                                                        Field const& test) {
-                                                if (row != e.row)
-                                                    return;
-                                                double v = 0.;
-                                                for (int i = 0; i < 3; ++i)
-                                                    for (int j = 0; j < 3; ++j)
-                                                        v += test[i] * jac[3 * i + j] * e.weight[j];
-                                                Kokkos::atomic_add(&values(row), w * v);
-                                            };
-                                            if (op.m_galerkin)
-                                                accumulate(e.row, e.weight);
-                                            else
-                                                op.dual_rows(q, accumulate);
-                                        });
-                            });
+                m_stencil,
+                KOKKOS_LAMBDA(int q) { return op.tangent(q, base); },
+                m_galerkin,
+                false,
+                KOKKOS_LAMBDA(int row, int, double value) {
+                    Kokkos::atomic_add(&values(row), value);
                 });
         auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), values);
         gko::matrix_data<double, gko::int32> matrix(gko::dim<2>(size(), size()));
@@ -1553,8 +1511,7 @@ public:
     template <class State>
     gko::matrix_data<double, gko::int32> assemble(State const& state) const
     {
-        auto op = *this;
-        op.m_stencil.build(m_quadrature, m_d);
+        auto const op = *this;
         auto const base = linearization(typename MemorySpace::execution_space(), state);
         sil::exterior::EdgeStencilLayout const layout(m_quadrature);
         int const slots = layout.size();
@@ -1577,51 +1534,15 @@ public:
                                     add(i, j, op.m_gauge_penalty * value);
                                 });
                 });
-        Kokkos::View<double* [9], MemorySpace> jac("material tangent", m_quadrature.size());
-        Kokkos::parallel_for(
-                "material tangent",
-                m_quadrature.size(),
-                KOKKOS_LAMBDA(int q) {
-                    auto const t = op.tangent(q, base);
-                    double const w = op.m_galerkin ? op.m_quadrature.point(q).weight() : 1.;
-                    for (int i = 0; i < 9; ++i)
-                        jac(q, i) = w * t[i];
-                });
-        op.m_stencil
-                .for_each_batch(m_quadrature, m_d, [&](Stencil const& stencil, int begin, int nq) {
-                    Kokkos::parallel_for(
-                            "magnetic tangent assembly",
-                            nq * stencil.capacity(),
-                            KOKKOS_LAMBDA(int index) {
-                                int const q = begin + index % nq, a = index / nq;
-                                if (a >= stencil.count(q))
-                                    return;
-                                auto const& e = stencil.entry(q, a);
-                                if (!op.m_galerkin) {
-                                    op.dual_rows(q, [&](int row, Field const& test) {
-                                        double value = 0.;
-                                        for (int i = 0; i < 3; ++i)
-                                            for (int j = 0; j < 3; ++j)
-                                                value += test[i] * jac(q, 3 * i + j) * e.weight[j];
-                                        add(row, e.row, value);
-                                    });
-                                    return;
-                                }
-                                std::array<double, 3> h {};
-                                for (int i = 0; i < 3; ++i)
-                                    for (int j = 0; j < 3; ++j)
-                                        h[j] += e.weight[i] * jac(q, 3 * i + j);
-                                for (int b = 0; b < stencil.count(q); ++b) {
-                                    auto const& f = stencil.entry(q, b);
-                                    if (f.row < e.row)
-                                        continue;
-                                    double v = 0.;
-                                    for (int j = 0; j < 3; ++j)
-                                        v += h[j] * f.weight[j];
-                                    add(e.row, f.row, v);
-                                }
-                            });
-                });
+        sil::exterior::assemble_face_hodge<false>(
+                typename MemorySpace::execution_space(),
+                m_quadrature,
+                m_d,
+                m_stencil,
+                KOKKOS_LAMBDA(int q) { return op.tangent(q, base); },
+                m_galerkin,
+                is_symmetric(),
+                add);
         auto const host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), entries);
         gko::matrix_data<double, gko::int32> matrix(gko::dim<2>(size(), size()));
         for (int row = 0; row < size(); ++row)

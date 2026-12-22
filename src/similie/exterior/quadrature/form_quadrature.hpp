@@ -213,7 +213,6 @@ class FormQuadrature3D
     Kokkos::View<MapSample3D*, MemorySpace> m_maps;
     StructuredComplex3D m_grid;
     int m_points;
-    int m_column_capacity = 3;
     std::array<double, 4> m_nodes {}, m_weights {}, m_lower {};
 
     template <int N>
@@ -287,7 +286,6 @@ public:
             throw std::invalid_argument("Expected 0 (automatic), 2, 3 or 4 Gauss points per axis");
         }
         std::array<std::vector<double>, 3> widths;
-        TensorProductComplex<3> support {};
         int axis = 0;
         for (auto const& coords : {x, y, z}) {
             int const cells = coords.extent_int(0) - 1;
@@ -309,9 +307,6 @@ public:
                     coords,
                     {m_nodes.data(), static_cast<std::size_t>(m_points)},
                     breaks);
-            int const nodes = m_table.lines[axis].max_nodes();
-            support.cells[axis] = nodes - 1;
-            m_column_capacity *= nodes;
             if (!geometry.empty()) {
                 auto const h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), coords);
                 for (int i = 0; i < cells; ++i)
@@ -319,10 +314,6 @@ public:
             }
             ++axis;
         }
-        // Local stencils store only edges in the support. Batched global
-        // assembly also addresses every component of each nodal slot.
-        if (!global(0) && !global(1) && !global(2))
-            m_column_capacity = support.space<1>().size();
         if (!geometry.empty()) {
             if (geometry.size() != size() / points_per_cell())
                 throw std::invalid_argument("Wrong mapped grid size");
@@ -344,13 +335,22 @@ public:
     {
         return m_table.lines[axis].max_nodes();
     }
+    // A global support is a whole circle. A local support is an
+    // interval even when the patch crosses a periodic seam.
+    template <int K = 1>
     int column_capacity() const
     {
-        return m_column_capacity;
+        TensorProductComplex<3> support {};
+        for (int d = 0; d < 3; ++d) {
+            support.periodic[d] = global(d);
+            support.cells[d] = support_nodes(d) - int(!global(d));
+        }
+        return support.space<K>().size();
     }
+    template <int K = 1>
     int global_capacity() const
     {
-        return global(0) || global(1) || global(2) ? m_column_capacity : 0;
+        return global(0) || global(1) || global(2) ? column_capacity<K>() : 0;
     }
     bool global(int axis) const
     {

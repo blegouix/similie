@@ -5,7 +5,9 @@
 #pragma once
 
 #include <algorithm>
+#include <stdexcept>
 
+#include <similie/exterior/form.hpp>
 #include <similie/exterior/structured_complex.hpp>
 
 #include <Kokkos_Core.hpp>
@@ -80,9 +82,10 @@ public:
 template <class MemorySpace, class Weights, int MaxColumns = Weights::max_columns>
 class QuadratureStencil
 {
-    using Field = typename Weights::Field;
-
 public:
+    using Field = typename Weights::Field;
+    static constexpr int components = Field {}.size();
+    static constexpr int source_degree = Weights::source_degree;
     struct Entry
     {
         int row;
@@ -136,23 +139,32 @@ public:
     template <class Quadrature, class Incidence>
     void build(Quadrature const& quadrature, Incidence const& incidence)
     {
-        build(quadrature, incidence, quadrature.column_capacity());
+        build(quadrature, incidence, quadrature.template column_capacity<source_degree>());
     }
 
-    template <class Quadrature, class Incidence>
-    void build(Quadrature const& quadrature, Incidence const& incidence, int capacity)
+    template <class Quadrature, class Incidence, class Exec = typename MemorySpace::execution_space>
+    void build(
+            Quadrature const& quadrature,
+            Incidence const& incidence,
+            int capacity,
+            Exec const& exec = {})
     {
-        if (cached() || quadrature.global_capacity())
+        if (cached() || quadrature.template global_capacity<source_degree>())
             return;
-        m_counts = decltype(m_counts)("stencil counts", quadrature.size());
+        int const required = quadrature.template column_capacity<source_degree>();
+        if (capacity < required || MaxColumns < required)
+            throw std::invalid_argument("Local stencil storage is smaller than the basis support");
+        m_counts = decltype(m_counts)(
+                Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "stencil counts"),
+                quadrature.size());
         m_entries = decltype(m_entries)(
-                Kokkos::view_alloc(Kokkos::WithoutInitializing, "quadrature stencils"),
+                Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "quadrature stencils"),
                 quadrature.size(),
                 capacity);
         auto const self = *this;
         Kokkos::parallel_for(
                 "stage reconstruction and incidence",
-                Kokkos::RangePolicy<typename MemorySpace::execution_space>(0, quadrature.size()),
+                Kokkos::RangePolicy<Exec>(exec, 0, quadrature.size()),
                 KOKKOS_LAMBDA(int q) {
                     int count = 0;
                     compose(quadrature.point(q), incidence, [&](Entry const& e) {
@@ -162,51 +174,80 @@ public:
                     self.m_counts(q) = count;
                 });
     }
-    template <class Quadrature, class Incidence, class Action>
+
+    // Include caller-owned per-point scratch in the batch estimate. The
+    // permanent local cache is independent of this temporary storage.
+    template <
+            bool RequireEntries = false,
+            class Quadrature,
+            class Incidence,
+            class Action,
+            class Exec = typename MemorySpace::execution_space>
     void for_each_batch(
             Quadrature const& quadrature,
             Incidence const& incidence,
-            Action const& action) const
+            Action const& action,
+            Exec const& exec = {},
+            std::size_t extra_bytes = 0,
+            std::size_t budget = 128u << 20) const
     {
-        int const capacity = quadrature.global_capacity();
-        if (!capacity) {
-            action(*this, 0, quadrature.size());
-            return;
-        }
-        // Keep the temporary column map and weights within 128 MiB.
-        int const batch
-                = std::max(1, int((128u << 20) / (capacity * (sizeof(Entry) + sizeof(int)))));
-        for (int begin = 0; begin < quadrature.size(); begin += batch) {
+        // An explicitly cached local stencil can be reused. Otherwise
+        // full assembly needs columns only for the current batch, while
+        // a local diagonal can still compose each point locally.
+        int const required = quadrature.template column_capacity<source_degree>();
+        bool const stage = !cached()
+                           && (RequireEntries || required > MaxColumns
+                               || quadrature.template global_capacity<source_degree>());
+        int const capacity = stage ? required : 0;
+        std::size_t const bytes
+                = extra_bytes
+                  + (capacity ? sizeof(int) + capacity * (sizeof(Entry) + sizeof(int)) : 0);
+        int const batch = bytes ? int(std::min<std::size_t>(
+                                          quadrature.size(),
+                                          std::max<std::size_t>(1, budget / bytes)))
+                                : quadrature.size();
+        for (int begin = 0; begin < quadrature.size();) {
             int const length = std::min(batch, quadrature.size() - begin);
-            QuadratureStencil stencil;
-            stencil.build_batch(quadrature, incidence, begin, length, capacity);
-            action(stencil, begin, length);
+            if (capacity) {
+                QuadratureStencil stencil;
+                stencil.build_batch(quadrature, incidence, begin, length, capacity, exec);
+                action(stencil, begin, length);
+            } else {
+                action(*this, begin, length);
+            }
+            begin += length;
         }
     }
 
-    // A nonlocal factor can couple every plane of the grid. Compose in
-    // bounded batches and use a direct column index instead of a fixed
-    // thread-local list. Each thread owns one quadrature point.
-    template <class Quadrature, class Incidence>
+    // Compose in bounded batches using a direct column index. Each
+    // thread owns one quadrature point, including for nonlocal factors.
+    template <class Quadrature, class Incidence, class Exec = typename MemorySpace::execution_space>
     void build_batch(
             Quadrature const& quadrature,
             Incidence const& incidence,
             int begin,
             int length,
-            int capacity)
+            int capacity,
+            Exec const& exec = {})
     {
+        if (begin < 0 || length < 0 || length > quadrature.size()
+            || begin > quadrature.size() - length
+            || capacity < quadrature.template column_capacity<source_degree>())
+            throw std::invalid_argument("Invalid stencil batch range or capacity");
         m_begin = begin;
-        m_counts = decltype(m_counts)("batch counts", length);
+        m_counts = decltype(m_counts)(
+                Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "batch counts"),
+                length);
         m_entries = decltype(m_entries)(
-                Kokkos::view_alloc(Kokkos::WithoutInitializing, "batch stencils"),
+                Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "batch stencils"),
                 length,
                 capacity);
         Kokkos::View<int**, Kokkos::LayoutLeft, MemorySpace>
-                indices("column positions", length, capacity);
+                indices(Kokkos::view_alloc(exec, "column positions"), length, capacity);
         auto const self = *this;
         Kokkos::parallel_for(
                 "stage global basis",
-                Kokkos::RangePolicy<typename MemorySpace::execution_space>(0, length),
+                Kokkos::RangePolicy<Exec>(exec, 0, length),
                 KOKKOS_LAMBDA(int q) {
                     auto const point = quadrature.point(begin + q);
                     int count = 0;
@@ -256,4 +297,84 @@ public:
             compose(quadrature.point(q), incidence, action);
     }
 };
+
+// The diagonal needs only one pass over trial entries per point. Full
+// assembly shares the material tangent across all columns at that point.
+template <
+        bool DiagonalOnly,
+        class Exec,
+        class Rule,
+        class Incidence,
+        class Stencil,
+        class Tangent,
+        class Visit>
+void for_each_stencil_response(
+        Exec const& exec,
+        Rule const& rule,
+        Incidence const& incidence,
+        Stencil const& stencil,
+        Tangent const& tangent,
+        Visit const& visit,
+        std::size_t budget = 128u << 20)
+{
+    constexpr int entries = Stencil::components * Stencil::components;
+    stencil.template for_each_batch<!DiagonalOnly>(
+            rule,
+            incidence,
+            [&](Stencil const& batch, int begin, int length) {
+                if constexpr (DiagonalOnly) {
+                    Kokkos::parallel_for(
+                            "stencil diagonal",
+                            Kokkos::RangePolicy<Exec>(exec, begin, begin + length),
+                            KOKKOS_LAMBDA(int q) {
+                                auto const matrix = tangent(q);
+                                batch.for_each(
+                                        q,
+                                        rule,
+                                        incidence,
+                                        [&](typename Stencil::Entry const& trial) {
+                                            visit(batch,
+                                                  q,
+                                                  trial,
+                                                  apply_form_matrix(matrix, trial.weight));
+                                        });
+                            });
+                } else {
+                    Kokkos::View<double* [entries], typename Exec::memory_space> matrices(
+                            Kokkos::view_alloc(
+                                    exec,
+                                    Kokkos::WithoutInitializing,
+                                    "material tangent"),
+                            length);
+                    Kokkos::parallel_for(
+                            "material tangent",
+                            Kokkos::RangePolicy<Exec>(exec, 0, length),
+                            KOKKOS_LAMBDA(int local) {
+                                auto const matrix = tangent(begin + local);
+                                for (int i = 0; i < entries; ++i)
+                                    matrices(local, i) = matrix[i];
+                            });
+                    Kokkos::parallel_for(
+                            "stencil assembly",
+                            Kokkos::RangePolicy<Exec, Kokkos::IndexType<std::size_t>>(
+                                    exec,
+                                    0,
+                                    std::size_t(length) * batch.capacity()),
+                            KOKKOS_LAMBDA(std::size_t index) {
+                                int const q = begin + index % length, a = index / length;
+                                if (a >= batch.count(q))
+                                    return;
+                                std::array<double, entries> matrix;
+                                for (int i = 0; i < entries; ++i)
+                                    matrix[i] = matrices(q - begin, i);
+                                auto const& trial = batch.entry(q, a);
+                                visit(batch, q, trial, apply_form_matrix(matrix, trial.weight));
+                            });
+                }
+            },
+            exec,
+            DiagonalOnly ? 0 : entries * sizeof(double),
+            budget);
+}
+
 } // namespace sil::exterior

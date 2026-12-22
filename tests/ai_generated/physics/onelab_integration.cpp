@@ -923,6 +923,19 @@ TEST(OnelabIntegration, TensorProductDualFourierProjection)
     exec.fence();
     for (int row = 0; row < rule.grid().size(); ++row)
         EXPECT_NEAR(factored(row, 0), dual(row, 0), 1.e-12) << row;
+    auto const incidence = magnetostatics::detail::magnetostatics_local::potential_coboundary<
+            Kokkos::HostSpace>(rule.grid(), false);
+    auto const load = Kokkos::create_mirror(dual);
+    incidence.adjoint(exec, load, dual);
+    exec.fence();
+    std::vector<double> composed(rule.grid().size());
+    for (int q = 0; q < rule.size(); ++q)
+        for_each_dual_boundary(rule.point(q), incidence, [&](int row, auto const& weight) {
+            for (double coefficient : weight)
+                composed[row] += coefficient * flux.values(q);
+        });
+    for (int row = 0; row < rule.grid().size(); ++row)
+        EXPECT_NEAR(composed[row], load(row, 0), 1.e-12);
     for (int j = 0; j < n; ++j)
         for (int i = 0; i < n; ++i) {
             double const average = 2. * std::sin(.5 * omega) / omega;

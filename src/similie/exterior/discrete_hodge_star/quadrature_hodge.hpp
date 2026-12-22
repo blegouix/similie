@@ -7,6 +7,7 @@
 #include <type_traits>
 
 #include <similie/exterior/reduction_and_reconstruction/structured_form.hpp>
+#include <similie/exterior/staged_operator/quadrature_stencil.hpp>
 
 #include <Kokkos_Core.hpp>
 
@@ -47,14 +48,85 @@ KOKKOS_FUNCTION void for_each_dual_edge(Point const& point, Action const& action
     }
 }
 
+// Compose dual-edge integration with the transpose incidence. Each
+// signed contribution is visited separately, including shared edges.
+template <class Point, class Incidence, class Action>
+KOKKOS_FUNCTION void for_each_dual_boundary(
+        Point const& point,
+        Incidence const& incidence,
+        Action const& action)
+{
+    for_each_dual_edge(point, [&](int face, auto const& weight) {
+        incidence.for_each(face, [&](int row, double sign) {
+            auto oriented = weight;
+            for (double& value : oriented)
+                value *= sign;
+            action(row, oriented);
+        });
+    });
+}
+
+// A Galerkin test uses the same weighted basis. A strong test instead
+// integrates along the dual boundary of the trial space.
+template <
+        bool DiagonalOnly,
+        class Exec,
+        class Rule,
+        class Incidence,
+        class Stencil,
+        class Tangent,
+        class Add>
+void assemble_face_hodge(
+        Exec const& exec,
+        Rule const& rule,
+        Incidence const& incidence,
+        Stencil stencil,
+        Tangent const& tangent,
+        bool galerkin,
+        bool upper_triangle,
+        Add const& add,
+        std::size_t budget = 128u << 20)
+{
+    for_each_stencil_response<DiagonalOnly>(
+            exec,
+            rule,
+            incidence,
+            stencil,
+            tangent,
+            KOKKOS_LAMBDA(
+                    Stencil const& batch,
+                    int q,
+                    typename Stencil::Entry const& trial,
+                    typename Stencil::Field const& response) {
+                auto const point = rule.point(q);
+                if (!galerkin) {
+                    for_each_dual_boundary(point, incidence, [&](int row, auto const& test) {
+                        if ((!DiagonalOnly || row == trial.row)
+                            && (!upper_triangle || row <= trial.row))
+                            add(row, trial.row, coefficient_pairing(test, response));
+                    });
+                } else if constexpr (DiagonalOnly) {
+                    add(trial.row,
+                        trial.row,
+                        point.weight() * coefficient_pairing(trial.weight, response));
+                } else {
+                    for (int i = 0; i < batch.count(q); ++i) {
+                        auto const& test = batch.entry(q, i);
+                        if (!upper_triangle || test.row <= trial.row)
+                            add(test.row,
+                                trial.row,
+                                point.weight() * coefficient_pairing(test.weight, response));
+                    }
+                }
+            },
+            budget);
+}
+
 template <class Output, class Point, class Field>
 KOKKOS_FUNCTION void reduce_dual_edges(Output const& output, Point const& point, Field const& value)
 {
     for_each_dual_edge(point, [&](int face, Field const& weight) {
-        double work = 0.;
-        for (int d = 0; d < 3; ++d)
-            work += weight[d] * value[d];
-        Kokkos::atomic_add(&output(face, 0), work);
+        Kokkos::atomic_add(&output(face, 0), coefficient_pairing(weight, value));
     });
 }
 

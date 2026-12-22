@@ -344,6 +344,112 @@ void check_form_transform(MapSample3D const& map)
         EXPECT_NEAR(physical[i], mass[i], 1.e-12);
 }
 
+// Compare each staged derivative with incidence followed by direct
+// reconstruction. Vary the tangent by point to detect index shifts.
+template <int Degree, bool DiagonalOnly>
+void check_stencil_response(FormQuadrature3D<Exec::memory_space> const& rule)
+{
+    using Stencil = QuadratureStencil<Exec::memory_space, StructuredFormWeights<Degree>>;
+    constexpr int n = Stencil::components;
+    Exec const exec;
+    auto const grid = rule.grid();
+    Block input("input", grid.space<Degree - 1>().size()),
+            derivative("derivative", grid.space<Degree>().size()),
+            actual("staged", n * rule.size()), expected("direct", n * rule.size());
+    Kokkos::parallel_for(
+            "input",
+            Kokkos::RangePolicy<Exec>(exec, 0, input.size()),
+            KOKKOS_LAMBDA(int row) { input(row) = Kokkos::sin(.43 * row); });
+    Incidence<Degree - 1, StructuredComplex3D> {grid}(exec, derivative, input);
+    Kokkos::parallel_for(
+            "direct derivative",
+            Kokkos::RangePolicy<Exec>(exec, 0, rule.size()),
+            KOKKOS_LAMBDA(int q) {
+                auto const value
+                        = StructuredFormReconstruction<Degree> {}(rule.point(q), derivative);
+                for (int d = 0; d < n; ++d)
+                    expected(n * q + d) = (1. + .01 * q + d) * value[d];
+            });
+    // Leave a partial final batch for both the scalar and vector cases.
+    for_each_stencil_response<DiagonalOnly>(
+            exec,
+            rule,
+            sil::exterior::detail::BoundaryRows<Degree - 1, StructuredComplex3D> {grid},
+            Stencil {},
+            KOKKOS_LAMBDA(int q) {
+                std::array<double, n * n> matrix {};
+                for (int d = 0; d < n; ++d)
+                    matrix[d * n + d] = 1. + .01 * q + d;
+                return matrix;
+            },
+            KOKKOS_LAMBDA(
+                    Stencil const&,
+                    int q,
+                    typename Stencil::Entry const& trial,
+                    typename Stencil::Field const& response) {
+                for (int d = 0; d < n; ++d)
+                    Kokkos::atomic_add(&actual(n * q + d), input(trial.row) * response[d]);
+            },
+            7
+                    * (sizeof(int)
+                       + rule.column_capacity<Degree - 1>()
+                                 * (sizeof(typename Stencil::Entry) + sizeof(int))
+                       + (DiagonalOnly ? 0 : n * n * sizeof(double))));
+    auto const a = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), actual);
+    auto const b = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), expected);
+    for (int i = 0; i < actual.size(); ++i)
+        EXPECT_NEAR(a(i), b(i), 1.e-11) << i;
+}
+
+TEST(FormSpace, BatchedFormResponses)
+{
+    static_assert(StructuredFormWeights<1>::max_columns == 64);
+    static_assert(StructuredFormWeights<2>::max_columns == 144);
+    static_assert(StructuredFormWeights<3>::max_columns == 108);
+    for (bool periodic : {false, true}) {
+        sil::basis_function::TensorProductBasis<3> const basis(
+                {periodic ? Method::Fourier : Method::Lagrange2,
+                 Method::Lagrange1,
+                 Method::Spline3});
+        FormQuadrature3D<Exec::memory_space> const
+                rule(basis,
+                     axis(5, 2.),
+                     axis(2, 1.),
+                     axis(3, 3.),
+                     {},
+                     {},
+                     GridTopology3D::Open,
+                     2,
+                     {periodic, false, false});
+        EXPECT_EQ(rule.column_capacity<0>(), periodic ? 40 : 24);
+        EXPECT_EQ(rule.column_capacity<1>(), periodic ? 90 : 46);
+        EXPECT_EQ(rule.column_capacity<2>(), periodic ? 65 : 29);
+        QuadratureStencil<Exec::memory_space, StructuredFormWeights<1>> stencil;
+        sil::exterior::detail::BoundaryRows<0, StructuredComplex3D> const rows {rule.grid()};
+        EXPECT_THROW(
+                stencil.build_batch(rule, rows, 0, 1, rule.column_capacity<0>() - 1),
+                std::invalid_argument);
+        EXPECT_THROW(
+                stencil.build_batch(rule, rows, rule.size(), 1, rule.column_capacity<0>()),
+                std::invalid_argument);
+        check_stencil_response<1, false>(rule);
+        check_stencil_response<1, true>(rule);
+        check_stencil_response<2, false>(rule);
+        check_stencil_response<2, true>(rule);
+        check_stencil_response<3, false>(rule);
+        check_stencil_response<3, true>(rule);
+    }
+}
+
+TEST(FormSpace, PointwiseResponseUsesTrialColumns)
+{
+    Form<std::array<double, 2>> const trial {2., -1.}, test {3., 4.};
+    auto const response = apply_form_matrix({1., 5., 2., 3.}, trial);
+    EXPECT_DOUBLE_EQ(response[0], -3.);
+    EXPECT_DOUBLE_EQ(response[1], 1.);
+    EXPECT_DOUBLE_EQ(coefficient_pairing(test, response), -5.);
+}
+
 TEST(FormSpace, PhysicalTransformAndWeightedTranspose)
 {
     MapSample3D map = Oblique {}({}, {});

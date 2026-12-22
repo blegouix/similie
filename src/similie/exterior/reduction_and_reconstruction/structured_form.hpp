@@ -105,36 +105,43 @@ struct StructuredFormWeights
 {
     using Field = Form<std::array<double, StructuredComplex3D::Space<Degree>::components>>;
     static constexpr int dimension = 3;
-    // The local scratch buffer holds all edges of the largest polynomial patch.
-    static constexpr int max_nodes = basis_function::FormBasisLine {}.nodal.size();
-    static constexpr int max_columns = dimension * (max_nodes - 1) * max_nodes * max_nodes;
+    static constexpr int source_degree = Degree - 1;
+    // A polynomial patch needs at most one entry per boundary-space cell.
+    static constexpr int max_columns = [] {
+        constexpr int p = basis_function::FormBasisLine {}.nodal.size() - 1;
+        if constexpr (Degree == 0)
+            return 0;
+        else
+            return TensorProductComplex<3> {{p, p, p}, {}}.space<source_degree>().size();
+    }();
 
-    // Index the edges in the boundary of the supported faces. A global
-    // line uses the canonical periodic index, including collapsed edges.
+    // Columns belong to the boundary space of the reconstructed form.
+    // Global lines use the canonical periodic index.
     template <class Point>
     KOKKOS_FUNCTION static int column_slot(Point const& point, int col)
     {
-        int const node = col / 3;
+        using Lower = StructuredComplex3D::Space<Degree - 1>;
+        int const node = col / Lower::components;
+        int const component = col % Lower::components;
         int const coords[]
                 = {node % point.grid.nx,
                    node / point.grid.nx % point.grid.ny,
                    node / (point.grid.nx * point.grid.ny)};
-        int slot = 0;
-        for (int d = 2; d >= 0; --d) {
+        TensorProductComplex<3> support {};
+        std::array<int, 3> index {};
+        int const mask = Lower::mask(component);
+        for (int d = 0; d < 3; ++d) {
             auto const& line = *point.line[d];
-            // All angular copies of an axial edge share one local slot,
-            // even when the support does not contain angular index zero.
-            bool const collapsed
-                    = d == 2
-                      && point.grid
-                                 .on_axis(coords[0], StructuredComplex3D::Space<1>::mask(col % 3));
-            int const offset = collapsed ? 0
-                               : line.period
-                                       ? coords[d]
-                                       : point.grid.canonical_index(d, coords[d] - line.first);
-            slot = slot * line.count(false) + offset;
+            support.cells[d] = line.count(true);
+            support.periodic[d] = line.period != 0;
+            // All angular copies on the axis share one local slot.
+            if (d == 2 && point.grid.on_axis(coords[0], mask))
+                continue;
+            index[d] = line.period ? coords[d]
+                                   : point.grid.canonical_index(d, coords[d] - line.first);
         }
-        return 3 * slot + col % 3;
+        auto const space = support.space<Degree - 1>();
+        return space.row(detail::component_for_mask<decltype(space)>(mask), index);
     }
     template <class Point, class Action>
     KOKKOS_FUNCTION static void for_each_weight(Point const& point, Action const& action)

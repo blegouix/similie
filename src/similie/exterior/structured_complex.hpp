@@ -41,6 +41,16 @@ KOKKOS_FUNCTION inline int periodic_index(int index, int period)
     return remainder < 0 ? remainder + period : remainder;
 }
 
+// Match the spanned directions across different component orderings.
+template <DiscreteFormSpaceConcept Space>
+KOKKOS_FUNCTION constexpr int component_for_mask(int mask)
+{
+    for (int c = 0; c < Space::components; ++c)
+        if (Space::mask(c) == mask)
+            return c;
+    Kokkos::abort("No form component spans the requested directions");
+}
+
 // Delete each oriented axis in turn. Its two endpoints have opposite
 // signs. The lower space identifies seams and omits collapsed cells.
 template <DiscreteFormSpaceConcept Lower, class Action>
@@ -54,9 +64,7 @@ KOKKOS_FUNCTION void oriented_boundary(
     for (int d = 0; d < Lower::dimension; ++d) {
         if (!(mask & (1 << d)))
             continue;
-        int component = 0;
-        while (lower.mask(component) != (mask ^ (1 << d)))
-            ++component;
+        int const component = component_for_mask<Lower>(mask ^ (1 << d));
         int const low = lower.row(component, index);
         if (low >= 0)
             visit(low, -sign);
@@ -104,11 +112,11 @@ struct TensorProductComplex
                 result |= 1 << d;
             return result;
         }
-        KOKKOS_FUNCTION int extent(int component, int d) const
+        KOKKOS_FUNCTION constexpr int extent(int component, int d) const
         {
             return cells[d] + int(!periodic[d] && !(mask(component) & (1 << d)));
         }
-        KOKKOS_FUNCTION int offset(int component) const
+        KOKKOS_FUNCTION constexpr int offset(int component) const
         {
             int result = 0;
             for (int c = 0; c < component; ++c) {
@@ -119,7 +127,7 @@ struct TensorProductComplex
             }
             return result;
         }
-        KOKKOS_FUNCTION int size() const
+        KOKKOS_FUNCTION constexpr int size() const
         {
             return offset(components);
         }
@@ -137,7 +145,7 @@ struct TensorProductComplex
     };
 
     template <int K>
-    KOKKOS_FUNCTION Space<K> space() const
+    KOKKOS_FUNCTION constexpr Space<K> space() const
     {
         return {cells, periodic};
     }
